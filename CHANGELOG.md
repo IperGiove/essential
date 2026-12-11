@@ -1,5 +1,66 @@
 # Changelog
 
+## Unreleased
+
+### `AsyncDB`: the write path no longer blocks the event loop, and is ~10x cheaper
+
+- **Lock waits leave the loop.** The writer now runs with `busy_timeout=0`
+  and waits for another process's write lock with `asyncio.sleep` (SQLite's
+  own schedule of pauses), instead of inside SQLite on the event loop. Before,
+  a worker blocked by another process — a second uvicorn worker, a cron job —
+  stopped serving every request, reads included, for up to 30 s per attempt
+  (up to ~90 s with the 3 retries). The wait now has a 30 s deadline for the
+  whole call. Covers point writes, batches, `update_many`/`delete_many`,
+  `transaction()` and schema init.
+- **Point writes skip the SQL compiler.** `save`, `update_fields` and
+  `delete` run a statement compiled once per shape on the raw sqlite3
+  connection. The upsert was being rebuilt and recompiled on every call,
+  because SQLAlchemy cannot cache `ON CONFLICT DO UPDATE`. Stored bytes are
+  unchanged (same bind processors), and so are exception types (wrapped back
+  into `sqlalchemy.exc`).
+- **Group commit.** Point writes that find the writer busy queue per file
+  and are committed as one transaction, each in its own SAVEPOINT; a write
+  returns after its COMMIT. Uncontended writes still run at once.
+- **`AsyncDB(..., synchronous="FULL")`**: durable commits, with the disk
+  wait off the loop and paid once per group. Default stays `"NORMAL"`.
+- `update_many` / `delete_many` with a filter no index bounds now run in a
+  thread, as unbounded reads already did. `list_migrations()` reads through
+  the reader.
+
+Measured (same scripts, before → after):
+
+| | before | after |
+|---|---|---|
+| `save` / `update_fields` / `delete`, µs, no contention | 400 / 148 / 107 | 42 / 15 / 14 |
+| 6 processes × 1000 `save`, writes/s | ~2,280 | ~17,100 |
+| ...longest event-loop stall in a worker | 740–836 ms | 2.1 ms |
+| `synchronous=FULL`, real disk, 64 / 256 concurrent writers, writes/s | 681 / 634 | 13,579 / 22,648 |
+
+Behaviour changes to know about:
+
+- SQLAlchemy engine events (`before_cursor_execute`, `commit`, `echo`) no
+  longer see `save` / `update_fields` / `delete` outside a `transaction()`.
+- In a group, a failed COMMIT (disk full, I/O error) fails every write in it.
+- A write cancelled while it waits in the queue is not written; one
+  cancelled after its group started may still commit.
+- `max_retries` on point writes is accepted but no longer counts lock waits:
+  those are bounded by the 30 s deadline.
+- The writer connection reports `PRAGMA busy_timeout` = 0 (the reader keeps
+  30000).
+
+### `AsyncDB`: several processes can create the same database file at once
+
+Switching a new file to WAL needs the write lock, and SQLite refuses that
+lock at once, ignoring `busy_timeout`, to a connection that already holds a
+read lock, which is the case inside `PRAGMA journal_mode=WAL`. When several
+processes opened a file that did not exist yet, all but one could fail on the
+first operation with "database is locked". This already happened before the
+write-path rework above. Measured with 6 processes starting together: 15–26
+failed opens out of 360. Now the switch to WAL happens before the first
+connection, waiting for the lock on the event loop within the same 30 s.
+After the fix: 0 failed opens out of 240. A file already in WAL is recognised
+from its header with no extra connection.
+
 ## 0.18.0 — 2026-11-25
 
 ### `esuls-probe`: drop the `subdomains` check

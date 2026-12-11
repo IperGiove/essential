@@ -7,6 +7,10 @@ parameter binding, type roundtripping, and connection pooling.
 
 SQLite-specific concerns kept custom:
   - Write serialisation lock (SQLite is single-writer)
+  - The wait for another process's write lock runs on the event loop
+    (writer `busy_timeout=0` + `_begin_immediate`), with a 30 s deadline
+  - Point writes on precompiled statements, committed in groups when they
+    queue (`_FastStmt`, `_drain_writes`); `synchronous` NORMAL or FULL
   - BUSY/LOCKED retry policy with exponential backoff
   - PRAGMA setup via SQLA `connect` event hook (foreign_keys=ON, WAL,
     mmap_size, temp_store=MEMORY, wal_autocheckpoint, ...)
@@ -22,6 +26,7 @@ SQLite-specific concerns kept custom:
 """
 import asyncio
 import base64
+import collections
 import contextlib
 import dataclasses
 import enum
@@ -343,6 +348,8 @@ def _db_loop_state() -> dict:
 
     Keys:
       - "locks"            dict[str, asyncio.Lock]   per-db-path write lock
+      - "lock_owners"      dict[str, asyncio.Task]   task inside `transaction()`
+      - "queues"           dict[str, _WriteQueue]    per-db-path point writes
       - "schema_init_lock" asyncio.Lock              serialises schema init
       - "read_conns"       dict[str, Connection]     shared read connection
     """
@@ -350,7 +357,10 @@ def _db_loop_state() -> dict:
     with _db_state_guard:
         state = _db_state_by_loop.get(loop)
         if state is None:
-            state = {"locks": {}, "schema_init_lock": asyncio.Lock(), "read_conns": {}}
+            state = {
+                "locks": {}, "lock_owners": {}, "queues": {},
+                "schema_init_lock": asyncio.Lock(), "read_conns": {},
+            }
             _db_state_by_loop[loop] = state
         return state
 
@@ -360,6 +370,7 @@ def _drop_engines(db_path: Path) -> None:
     key = str(db_path)
     with _db_state_guard:
         _engines_by_path.pop(key, None)
+        _wal_files.discard(key)
         for k in [k for k in _initialized_dbs if k.startswith(key)]:
             _initialized_dbs.discard(k)
 
@@ -820,17 +831,41 @@ def _table_from_schema(metadata: MetaData, table_name: str, schema_class: type) 
 
 _PRAGMAS: tuple[str, ...] = (
     "PRAGMA journal_mode=WAL",
-    "PRAGMA synchronous=NORMAL",
     "PRAGMA foreign_keys=ON",
     "PRAGMA mmap_size=268435456",     # 256 MB memory-mapped reads
     "PRAGMA temp_store=MEMORY",
     "PRAGMA cache_size=-65536",       # 64 MB (negative = KiB)
-    "PRAGMA busy_timeout=30000",
     "PRAGMA wal_autocheckpoint=1000",
 )
 
+# How long a write waits for ANOTHER PROCESS to release the file's write lock
+# before giving up, in total. It is the old `busy_timeout=30000`, moved out of
+# SQLite and onto the event loop — see `_begin_immediate`.
+_WRITE_LOCK_TIMEOUT = 30.0
+_BUSY_TIMEOUT_MS = int(_WRITE_LOCK_TIMEOUT * 1000)
 
-def _attach_pragmas(engine: Engine, *, begin: str = "BEGIN") -> None:
+# The pauses between attempts at the lock: the schedule SQLite's own busy
+# handler uses (sqliteDefaultBusyCallback), so waiting on the loop instead of
+# inside SQLite costs no extra latency when the lock frees up.
+_BUSY_DELAYS: tuple[float, ...] = (
+    0.001, 0.002, 0.005, 0.010, 0.015, 0.020, 0.025, 0.025, 0.025, 0.050, 0.050, 0.100,
+)
+
+_SYNCHRONOUS_MODES = ("NORMAL", "FULL")
+
+# Writer connections whose `BEGIN IMMEDIATE` was already taken by
+# `_begin_immediate`, keyed by id() (sqlite3.Connection takes no weakref). The
+# `begin` listener consumes the mark instead of beginning a second time.
+_pre_begun: "set[int]" = set()
+
+
+def _attach_pragmas(
+    engine: Engine,
+    *,
+    begin: str = "BEGIN",
+    busy_timeout_ms: int = _BUSY_TIMEOUT_MS,
+    synchronous: str = "NORMAL",
+) -> None:
     """Install `connect` + `begin` event listeners on the engine.
 
     The `connect` listener sets all PRAGMAs on each new physical SQLite
@@ -869,6 +904,22 @@ def _attach_pragmas(engine: Engine, *, begin: str = "BEGIN") -> None:
 
     The reader keeps the deferred `BEGIN`: it never upgrades, and a
     deferred read is what lets WAL readers run beside the writer.
+
+    ── Why the writer has `busy_timeout=0` ──────────────────────────────
+    `busy_timeout` makes SQLite wait for the lock INSIDE the call, and on
+    this layer that call runs on the event loop: while another process held
+    the file, the whole worker — every request it was serving, reads
+    included — stood still for up to 30 seconds (measured: a 3 s lock held
+    elsewhere froze the loop for 3.04 s). So the writer fails fast instead,
+    and `_begin_immediate` does the waiting with `asyncio.sleep`, on the
+    same schedule SQLite would have used. The writer paths take the lock
+    there first and mark the connection in `_pre_begun`; this listener
+    then has nothing left to begin.
+
+    A writer path that did NOT take the lock first (`close()`, or a caller
+    who commits inside `transaction()` and keeps going) still works: it
+    falls back to the old blocking wait for that one BEGIN, rather than
+    failing on the first contention.
     """
 
     @event.listens_for(engine, "connect")
@@ -877,6 +928,9 @@ def _attach_pragmas(engine: Engine, *, begin: str = "BEGIN") -> None:
         try:
             for sql in _PRAGMAS:
                 cur.execute(sql)
+            cur.execute(f"PRAGMA synchronous={synchronous}")
+            # Last, so the PRAGMAs above still wait like any connection does.
+            cur.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
         finally:
             cur.close()
         # Make DDL transactional. See SQLA "Serializable isolation /
@@ -890,7 +944,18 @@ def _attach_pragmas(engine: Engine, *, begin: str = "BEGIN") -> None:
     def _do_begin(conn):
         # With isolation_level=None we issue BEGIN ourselves so SQLA's
         # transactional semantics work for DDL too.
-        conn.exec_driver_sql(begin)
+        dbapi = conn.connection.dbapi_connection
+        if id(dbapi) in _pre_begun:
+            _pre_begun.discard(id(dbapi))      # `_begin_immediate` already did it
+            return
+        if busy_timeout_ms:
+            conn.exec_driver_sql(begin)
+            return
+        dbapi.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+        try:
+            conn.exec_driver_sql(begin)
+        finally:
+            dbapi.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
 
 
 class _EngineDisposalMarker:
@@ -952,6 +1017,8 @@ def _get_engines(db_path: Path) -> tuple[Engine, Engine]:
             return pair
 
     url = f"sqlite:///{db_path}"
+    with _db_state_guard:
+        synchronous = _synchronous_by_path.get(key, "NORMAL")
     writer = create_engine(
         url,
         poolclass=StaticPool,           # one underlying conn; write lock serialises
@@ -965,10 +1032,13 @@ def _get_engines(db_path: Path) -> tuple[Engine, Engine]:
         pool_recycle=3600,
         connect_args={"timeout": 30.0, "check_same_thread": False},
     )
-    # The writer takes its lock up front (see `_attach_pragmas`); the reader
-    # stays deferred so WAL readers keep running beside it.
-    _attach_pragmas(writer, begin="BEGIN IMMEDIATE")
-    _attach_pragmas(reader)
+    # The writer takes its lock up front and waits for it on the event loop,
+    # not inside SQLite (see `_attach_pragmas`); the reader stays deferred so
+    # WAL readers keep running beside it.
+    _attach_pragmas(writer, begin="BEGIN IMMEDIATE", busy_timeout_ms=0,
+                    synchronous=synchronous)
+    _attach_pragmas(reader, synchronous=synchronous)
+    _writer_synchronous[writer] = synchronous
 
     # Attach a disposal marker per engine via a WeakKeyDictionary. The
     # finalizer captures the marker in its arg list so it survives even
@@ -988,6 +1058,481 @@ def _get_engines(db_path: Path) -> tuple[Engine, Engine]:
             return existing
         _engines_by_path[key] = (writer, reader)
     return writer, reader
+
+
+# ─── the write path: lock wait, precompiled statements, group commit ─────
+#
+# Three things happen here, each one measured before it was written:
+#
+# 1. The wait for ANOTHER PROCESS's write lock happens on the event loop
+#    (`_begin_immediate`), never inside SQLite. A worker waiting for the file
+#    keeps serving everything else.
+#
+# 2. Point writes (`save`, `update_fields`, `delete` by id) run a statement
+#    compiled ONCE per shape (`_FastStmt`) on the raw sqlite3 connection.
+#    SQLAlchemy could not cache the upsert (`ON CONFLICT DO UPDATE` has no cache
+#    key), so it rebuilt and recompiled it on every save: 334 µs per save
+#    against 15 µs for the same upsert + COMMIT in sqlite3. Errors are wrapped
+#    back into the SQLAlchemy exceptions callers already catch.
+#
+# 3. Point writes that find the writer busy queue up per database file, and
+#    the queue commits them as ONE transaction (`_drain_writes`), each inside a
+#    SAVEPOINT so one bad write fails alone. Under `synchronous=FULL` a commit
+#    waits for the disk (~1.1 ms here); one per write capped the file at ~900
+#    writes/s, one per group does not. With nothing in the way a write never
+#    queues: it runs at once, as before (`_try_inline_write`).
+
+# PRAGMA synchronous per database FILE, as declared by `AsyncDB(synchronous=)`.
+_synchronous_by_path: "dict[str, str]" = {}
+# What each writer engine was actually built with.
+_writer_synchronous: "weakref.WeakKeyDictionary[Engine, str]" = weakref.WeakKeyDictionary()
+
+
+def _declare_synchronous(key: str, mode: str) -> None:
+    """Record `PRAGMA synchronous` for a database file, refusing a conflict.
+
+    It is a property of the file's connections, which every AsyncDB on the file
+    shares, so two declarations must agree — and must come before the file is
+    first opened, because an open connection is not reconfigured behind the
+    back of the code already using it.
+    """
+    with _db_state_guard:
+        declared = _synchronous_by_path.get(key)
+        if declared is not None and declared != mode:
+            raise ValueError(
+                f"{key}: synchronous={mode!r} conflicts with synchronous="
+                f"{declared!r} declared by another AsyncDB on the same file"
+            )
+        pair = _engines_by_path.get(key)
+        if pair is not None and _writer_synchronous.get(pair[0], "NORMAL") != mode:
+            raise ValueError(
+                f"{key}: already open with synchronous="
+                f"{_writer_synchronous.get(pair[0], 'NORMAL')!r}; declare "
+                f"synchronous={mode!r} on the AsyncDB instances before first use"
+            )
+        _synchronous_by_path[key] = mode
+
+
+def _is_durable(writer: Engine) -> bool:
+    """True when a COMMIT on this writer waits for the disk (synchronous=FULL).
+
+    Such a commit does not belong on the event loop: it is the one part of a
+    write that is I/O in the sense asyncio means.
+    """
+    return _writer_synchronous.get(writer, "NORMAL") != "NORMAL"
+
+
+# The writer's sqlite3 connection, per engine. A StaticPool holds exactly one,
+# and every SQLAlchemy Connection on the writer wraps that same object, so the
+# point-write path can use it directly — under the write lock, like everyone.
+_writer_dbapis: "weakref.WeakKeyDictionary[Engine, sqlite3.Connection]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _writer_dbapi(writer: Engine) -> sqlite3.Connection:
+    dbapi = _writer_dbapis.get(writer)
+    if dbapi is None:
+        try:
+            # Opening it runs the `connect` PRAGMAs. `raw_connection()` does not
+            # wrap their errors the way `writer.connect()` does, so do it here.
+            proxied = writer.raw_connection()
+        except sqlite3.Error as e:
+            raise _wrap_db_error(e, None, None, writer.dialect) from e
+        try:
+            dbapi = proxied.dbapi_connection
+        finally:
+            proxied.close()            # StaticPool keeps the connection open
+        _writer_dbapis[writer] = dbapi
+    return dbapi
+
+
+def _forget_writer_dbapi(writer: Engine) -> None:
+    """Drop a cached connection that turned out closed (the engine was disposed)."""
+    _writer_dbapis.pop(writer, None)
+
+
+def _rollback_quietly(dbapi) -> None:
+    try:
+        if dbapi.in_transaction:
+            dbapi.rollback()
+    except Exception:
+        pass
+
+
+def _wrap_db_error(exc: BaseException, statement: Optional[str], params, dialect):
+    """The exception SQLAlchemy would have raised for `exc` on `statement`.
+
+    The point-write path talks to sqlite3 directly, and callers catch
+    `sqlalchemy.exc.IntegrityError`, `OperationalError`, `StatementError`…
+    — the tests do too. `DBAPIError.instance` is the factory SQLAlchemy uses
+    itself: a sqlite3 error becomes its typed counterpart with `.orig` set, any
+    other exception (a type processor rejecting a value) a `StatementError`.
+    """
+    if isinstance(exc, sa_exc.SQLAlchemyError):
+        return exc
+    return sa_exc.DBAPIError.instance(
+        statement, params, exc, sqlite3.Error, dialect=dialect,
+    )
+
+
+async def _retry_while_busy(attempt: Callable[[], Any], deadline: float) -> Any:
+    """Run `attempt()` until SQLite stops answering "busy", pausing ON THE LOOP.
+
+    The pauses are SQLite's own schedule (`_BUSY_DELAYS`). Gives up with
+    SQLite's "database is locked" once `deadline` (loop time) has passed —
+    however many attempts that took.
+    """
+    loop = asyncio.get_running_loop()
+    step = 0
+    while True:
+        try:
+            return attempt()
+        except sqlite3.OperationalError as e:
+            if not _is_sqlite_busy(e):
+                raise
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise
+            pause = _BUSY_DELAYS[min(step, len(_BUSY_DELAYS) - 1)]
+            await asyncio.sleep(min(pause, remaining))
+            step += 1
+
+
+async def _begin_immediate(dbapi, deadline: float) -> None:
+    """`BEGIN IMMEDIATE` on the writer, waiting for the lock ON THE LOOP.
+
+    The writer runs with `busy_timeout=0`, so a lock held by another process
+    fails at once instead of freezing the loop for up to 30 s; the wait
+    happens here, in `asyncio.sleep`, on SQLite's own schedule of pauses —
+    30 s in total, see `_retry_while_busy`.
+    """
+    await _retry_while_busy(lambda: dbapi.execute("BEGIN IMMEDIATE"), deadline)
+
+
+# Files this process has seen in WAL mode: `_ensure_wal` checks each one once
+# per engine lifetime (`close()` and `_drop_engines` forget it).
+_wal_files: "set[str]" = set()
+
+
+def _header_says_wal(path: str) -> bool:
+    """Whether the file's header already says WAL: bytes 18-19 are 2 and 2.
+
+    Reading the 100-byte header directly costs microseconds and no SQLite
+    connection — opening and closing one could checkpoint a large WAL left by
+    a crash, on the loop.
+    """
+    try:
+        with open(path, "rb") as f:
+            header = f.read(20)
+    except OSError:
+        return False
+    return len(header) == 20 and header[18] == 2 and header[19] == 2
+
+
+async def _ensure_wal(db_path: Path) -> None:
+    """Put the file in WAL mode before the engines' first connection opens it.
+
+    The `connect` listener runs `PRAGMA journal_mode=WAL` on every connection.
+    On a file already in WAL that only reads the header. On a file NOT yet in
+    WAL — a new file — it rewrites the header, so it needs the write lock, and
+    it asks for it while already holding a read lock: the one case where
+    SQLite answers "database is locked" at once, without waiting, busy_timeout
+    or not (see `_attach_pragmas`). So when several processes created the same
+    file together, all but the first could fail on open — measured: 15-26 of
+    360 opens, with 6 processes starting at once.
+
+    Here the switch is retried on the loop, like any wait for the write lock,
+    within `_WRITE_LOCK_TIMEOUT`. Best effort: any other error, or a lock
+    still busy at the deadline, is left for the engine's own connection to
+    raise, as it always did.
+    """
+    key = str(db_path)
+    with _db_state_guard:
+        if key in _wal_files:
+            return
+    if not _header_says_wal(key):
+        deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
+        try:
+            probe = sqlite3.connect(
+                key, timeout=0, isolation_level=None, check_same_thread=False,
+            )
+        except sqlite3.Error:
+            return
+        try:
+            await _retry_while_busy(
+                lambda: probe.execute("PRAGMA journal_mode=WAL").fetchone(), deadline,
+            )
+        except sqlite3.Error:
+            return
+        finally:
+            probe.close()
+    with _db_state_guard:
+        _wal_files.add(key)
+
+
+async def _open_write(db_path: Path, deadline: float) -> "tuple[Engine, sqlite3.Connection]":
+    """Take the file's write lock: the current writer, with its transaction open.
+
+    Resolves the writer through `_get_engines` on every call, not through an
+    instance's cached pair, so a writer disposed by another AsyncDB's
+    `close()` is replaced instead of reused. Errors are SQLAlchemy's.
+    """
+    for attempt in range(3):
+        writer, _ = _get_engines(db_path)
+        dbapi = _writer_dbapi(writer)
+        try:
+            await _begin_immediate(dbapi, deadline)
+            return writer, dbapi
+        except sqlite3.Error as e:
+            if (
+                attempt < 2
+                and isinstance(e, sqlite3.ProgrammingError)
+                and _is_stale_connection(e)
+            ):
+                _forget_writer_dbapi(writer)
+                continue
+            raise _wrap_db_error(e, "BEGIN IMMEDIATE", None, writer.dialect) from e
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+async def _wait_out(fut: "asyncio.Future") -> bool:
+    """Wait for `fut` even if the caller is cancelled meanwhile.
+
+    For work running in a thread on the writer connection: the thread cannot
+    be stopped, and releasing the write lock while it still runs would hand
+    the connection to a second writer mid-transaction. Returns True if a
+    cancellation arrived; the caller re-raises it once `fut` is done.
+    """
+    cancelled = False
+    while not fut.done():
+        try:
+            await asyncio.wait((fut,))
+        except asyncio.CancelledError:
+            cancelled = True
+    return cancelled
+
+
+async def _thread_holding_writer(fn, *args):
+    """`asyncio.to_thread` for work that owns the writer connection (see `_wait_out`)."""
+    fut = asyncio.ensure_future(asyncio.to_thread(fn, *args))
+    if await _wait_out(fut):
+        if not fut.cancelled():
+            fut.exception()            # retrieved: the cancellation wins
+        raise asyncio.CancelledError()
+    return fut.result()
+
+
+class _FastStmt:
+    """A write statement compiled ONCE, executed with positional parameters.
+
+    The SQL is SQLAlchemy's own compilation of the statement the slow path
+    built, and each value goes through the same bind processor SQLAlchemy would
+    apply (`TypeDecorator.process_bind_param` and the dialect's own), so the
+    bytes stored are identical; only the per-call rebuilding is gone.
+    """
+    __slots__ = ("sql", "keys", "processors", "dialect")
+
+    def __init__(self, compiled, dialect):
+        if compiled.positiontup is None:  # pragma: no cover - sqlite is qmark
+            raise RuntimeError("the fast write path needs a positional dialect")
+        self.sql: str = compiled.string
+        self.keys: tuple[str, ...] = tuple(compiled.positiontup)
+        self.processors = tuple(
+            compiled.binds[k].type.dialect_impl(dialect).bind_processor(dialect)
+            for k in self.keys
+        )
+        self.dialect = dialect
+
+    def bind(self, values: Dict[str, Any]) -> tuple:
+        """The positional parameters for `values`, converted for sqlite3.
+
+        A value its type rejects raises `StatementError`, as it did when
+        SQLAlchemy converted it during execute.
+        """
+        try:
+            return tuple(
+                values[k] if proc is None else proc(values[k])
+                for k, proc in zip(self.keys, self.processors)
+            )
+        except Exception as e:
+            raise _wrap_db_error(e, self.sql, values, self.dialect) from e
+
+
+_NOT_NOW = object()
+
+# Bind name for the primary key in point UPDATE / DELETE. Starts with a digit,
+# so no column can share it (identifiers must start with a letter or `_`):
+# in an UPDATE the SET binds are named after the columns.
+_PK_BIND = "0pk"
+
+
+def _try_inline_write(db_path: Path, stmt: _FastStmt, params: tuple):
+    """The uncontended point write: BEGIN, the statement, COMMIT, right here.
+
+    The caller has checked that nothing in this process holds or awaits the
+    write lock, and nothing below awaits, so nothing can interleave. Returns
+    the rowcount, or `_NOT_NOW` when the write has to queue instead: another
+    process holds the lock, or a durable COMMIT must not run on the loop.
+    """
+    writer, _ = _get_engines(db_path)
+    if _is_durable(writer):
+        return _NOT_NOW
+    dbapi = _writer_dbapi(writer)
+    try:
+        dbapi.execute("BEGIN IMMEDIATE")
+    except sqlite3.Error as e:
+        if isinstance(e, sqlite3.OperationalError) and _is_sqlite_busy(e):
+            return _NOT_NOW
+        if isinstance(e, sqlite3.ProgrammingError) and _is_stale_connection(e):
+            _forget_writer_dbapi(writer)
+            return _NOT_NOW
+        raise _wrap_db_error(e, "BEGIN IMMEDIATE", None, writer.dialect) from e
+    try:
+        rowcount = dbapi.execute(stmt.sql, params).rowcount
+    except Exception as e:
+        _rollback_quietly(dbapi)
+        raise _wrap_db_error(e, stmt.sql, params, stmt.dialect) from e
+    try:
+        dbapi.commit()
+    except Exception as e:
+        _rollback_quietly(dbapi)
+        raise _wrap_db_error(e, "COMMIT", None, stmt.dialect) from e
+    return rowcount
+
+
+# A group's members run on the loop when the commit does (synchronous=NORMAL):
+# the cap bounds how long one group can hold it, at a few µs per member.
+_MAX_GROUP = 256
+
+
+class _WriteQueue:
+    """Point writes waiting for one database file, in one event loop."""
+    __slots__ = ("pending", "task")
+
+    def __init__(self):
+        self.pending: "collections.deque[tuple[_FastStmt, tuple, asyncio.Future]]" = (
+            collections.deque()
+        )
+        self.task: "Optional[asyncio.Task]" = None
+
+
+def _run_group(dbapi, batch: list) -> list:
+    """Run a group of point writes in the open transaction, then COMMIT.
+
+    Returns one `(rowcount, error)` per member. Each member of a multi-write
+    group runs inside its own SAVEPOINT, so a constraint violation undoes that
+    write alone and the rest still commit — the same outcome each caller got
+    when every write had its own transaction. What the members DO share is the
+    COMMIT: if it fails, every write in the group fails with it.
+    """
+    outcomes: list = []
+    if len(batch) == 1:
+        stmt, params, _ = batch[0]
+        try:
+            outcomes.append((dbapi.execute(stmt.sql, params).rowcount, None))
+        except Exception as e:
+            _rollback_quietly(dbapi)
+            return [(None, _wrap_db_error(e, stmt.sql, params, stmt.dialect))]
+    else:
+        for stmt, params, _ in batch:
+            dbapi.execute("SAVEPOINT esuls_write")
+            try:
+                rowcount = dbapi.execute(stmt.sql, params).rowcount
+            except Exception as e:
+                dbapi.execute("ROLLBACK TO esuls_write")
+                outcomes.append((None, _wrap_db_error(e, stmt.sql, params, stmt.dialect)))
+            else:
+                outcomes.append((rowcount, None))
+            dbapi.execute("RELEASE esuls_write")
+    try:
+        dbapi.commit()
+    except Exception as e:
+        _rollback_quietly(dbapi)
+        dialect = batch[0][0].dialect
+        return [
+            (None, own if own is not None else _wrap_db_error(e, "COMMIT", None, dialect))
+            for _, own in outcomes
+        ]
+    return outcomes
+
+
+def _settle(batch: list, outcomes: list) -> None:
+    for (_, _, fut), (result, error) in zip(batch, outcomes):
+        if fut.done():                 # its caller was cancelled meanwhile
+            continue
+        if error is None:
+            fut.set_result(result)
+        else:
+            fut.set_exception(error)
+
+
+async def _drain_writes(queue: _WriteQueue, db_path: Path, lock: asyncio.Lock) -> None:
+    """Commit everything queued for one database file, a group at a time.
+
+    A task of its own, not one of the callers': a caller cancelled while its
+    write waits must not strand the writes queued behind it. A write whose
+    caller was cancelled before its group started is skipped; one cancelled
+    after that may still commit (the caller has stopped listening, the
+    database has not).
+    """
+    loop = asyncio.get_running_loop()
+    batch: list = []
+    try:
+        while queue.pending:
+            async with lock:
+                batch = []
+                while queue.pending and len(batch) < _MAX_GROUP:
+                    item = queue.pending.popleft()
+                    if not item[2].done():
+                        batch.append(item)
+                if not batch:
+                    continue
+                try:
+                    writer, dbapi = await _open_write(
+                        db_path, loop.time() + _WRITE_LOCK_TIMEOUT
+                    )
+                except Exception as e:
+                    _settle(batch, [(None, e)] * len(batch))
+                    batch = []
+                    continue
+                # Again, now that the lock is ours: the wait for it can be long,
+                # and a caller that gave up meanwhile must not be written.
+                batch = [item for item in batch if not item[2].done()]
+                if not batch:
+                    _rollback_quietly(dbapi)
+                    continue
+                cancelled = False
+                try:
+                    if _is_durable(writer):
+                        fut = asyncio.ensure_future(
+                            asyncio.to_thread(_run_group, dbapi, batch)
+                        )
+                        cancelled = await _wait_out(fut)
+                        outcomes = fut.result()
+                    else:
+                        outcomes = _run_group(dbapi, batch)
+                except Exception as e:
+                    _rollback_quietly(dbapi)
+                    err = _wrap_db_error(e, None, None, writer.dialect)
+                    outcomes = [(None, err)] * len(batch)
+                _settle(batch, outcomes)
+                batch = []
+                if cancelled:
+                    raise asyncio.CancelledError()
+    except BaseException as e:
+        # Loop shutting down, or a bug: never leave a caller waiting forever.
+        for _, _, fut in [*batch, *queue.pending]:
+            if fut.done():
+                continue
+            if isinstance(e, Exception):
+                fut.set_exception(e)
+            else:
+                fut.cancel()
+        queue.pending.clear()
+        raise
+    finally:
+        queue.task = None
 
 
 # ─── schema versioning (tier 2): file-based migrations ────────────────────
@@ -1312,6 +1857,7 @@ class AsyncDB(Generic[SchemaType]):
         schema_class: Type[SchemaType],
         *,
         strict_schema: bool = False,
+        synchronous: Optional[str] = None,
     ):
         """
         `strict_schema=True` promotes schema-drift warnings (type mismatch
@@ -1319,11 +1865,30 @@ class AsyncDB(Generic[SchemaType]):
         columns in the DB) into `RuntimeError`. Default is to log a
         warning and proceed — useful for dev/iteration but a footgun in
         prod, hence the opt-in strict mode.
+
+        `synchronous` sets SQLite's `PRAGMA synchronous` for the FILE:
+        `"NORMAL"` (the default) or `"FULL"`. Both keep the database
+        consistent; they differ on a power cut or an OS crash, where NORMAL
+        can lose the last transactions it had already reported committed
+        and FULL cannot, because each COMMIT waits for the disk. Under FULL
+        that wait leaves the event loop, and concurrent point writes share
+        one COMMIT (see `save`), so the cost is paid per group, not per
+        write. Every AsyncDB on the same file shares its connections, so
+        their declarations must agree and must precede the file's first use;
+        `None` takes whatever the file was declared with.
         """
         if not is_dataclass(schema_class):
             raise TypeError(f"Schema must be a dataclass, got {schema_class}")
+        if synchronous is not None:
+            synchronous = str(synchronous).upper()
+            if synchronous not in _SYNCHRONOUS_MODES:
+                raise ValueError(
+                    f"synchronous={synchronous!r}: expected one of {_SYNCHRONOUS_MODES}"
+                )
 
         self.db_path = Path(db_path).resolve()
+        if synchronous is not None:
+            _declare_synchronous(str(self.db_path), synchronous)
         self.schema_class = schema_class
         self.table_name = _validate_identifier(table_name)
         self.strict_schema = strict_schema
@@ -1372,6 +1937,8 @@ class AsyncDB(Generic[SchemaType]):
         # bookkeeping is not a rounding error.
         self._engines: Optional[tuple[Engine, Engine]] = None
         self._schema_ready = False
+        # Point-write statements compiled once per shape (see `_FastStmt`).
+        self._fast_cache: Dict[tuple, _FastStmt] = {}
         # Columns a query can be BOUNDED by: the primary key and anything
         # declared `index` or `unique`. `_bounded()` reads this to decide
         # whether a read runs inline or goes to a thread.
@@ -1501,7 +2068,9 @@ class AsyncDB(Generic[SchemaType]):
         the loop cannot interleave two of them — but `transaction()` yields to
         caller code that awaits, and that is where writers must queue.
         """
-        state = _db_loop_state()
+        return self._write_lock_in(_db_loop_state())
+
+    def _write_lock_in(self, state: dict) -> asyncio.Lock:
         locks = state["locks"]
         key = str(self.db_path)
         lock = locks.get(key)
@@ -1513,6 +2082,7 @@ class AsyncDB(Generic[SchemaType]):
     async def _ensure_engines(self) -> tuple[Engine, Engine]:
         """Get/create the (writer, reader) pair; run schema init if needed."""
         if self._engines is None:
+            await _ensure_wal(self.db_path)     # before the first connection opens it
             self._engines = _get_engines(self.db_path)
         if not self._schema_ready:
             await self._ensure_schema_initialized()
@@ -1540,24 +2110,48 @@ class AsyncDB(Generic[SchemaType]):
         if self._db_key in _initialized_dbs:
             self._schema_ready = True
             return
+        if conn is not None:
+            # Inline path: schema-init runs on the caller's conn so it's
+            # atomic with the rest of their transaction. We deliberately
+            # don't mark as initialized — if the caller rolls back, the
+            # CREATE TABLE rolls back too and the next call must redo it.
+            #
+            # No `schema_init_lock` here: the caller's transaction already
+            # holds the write lock, and taking the init lock under it would
+            # invert the order the normal path takes them in (init, then
+            # write) — two tasks, each holding the lock the other waits for.
+            await self._init_or_migrate_schema(_raw_conn(conn))
+            return
         state = _db_loop_state()
         async with state["schema_init_lock"]:
             if self._db_key in _initialized_dbs:
                 self._schema_ready = True
                 return
-            if conn is not None:
-                # Inline path: schema-init runs on the caller's conn so
-                # it's atomic with the rest of their transaction. We
-                # deliberately don't mark as initialized — if the caller
-                # rolls back, the CREATE TABLE rolls back too and the
-                # next call must redo it.
-                await self._init_or_migrate_schema(_raw_conn(conn))
-                return
-            writer, _ = _get_engines(self.db_path)
-            with writer.begin() as own_conn:
-                await self._init_or_migrate_schema(own_conn)
+            # The write lock too: the writer connection may be in use by a
+            # thread that holds it (a batch, a durable COMMIT). The exception
+            # is a first use from INSIDE this task's own `transaction()`,
+            # which would wait on itself forever; it proceeds unlocked, as it
+            # always did.
+            key = str(self.db_path)
+            if state["lock_owners"].get(key) is asyncio.current_task():
+                await self._init_schema_in_own_transaction()
+            else:
+                async with self._write_lock_in(state):
+                    await self._init_schema_in_own_transaction()
             _initialized_dbs.add(self._db_key)
             self._schema_ready = True
+
+    async def _init_schema_in_own_transaction(self) -> None:
+        deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
+        writer, dbapi = await _open_write(self.db_path, deadline)
+        _pre_begun.add(id(dbapi))
+        try:
+            with writer.begin() as own_conn:      # takes over the open transaction
+                await self._init_or_migrate_schema(own_conn)
+        finally:
+            if id(dbapi) in _pre_begun:           # SQLAlchemy never took it over
+                _pre_begun.discard(id(dbapi))
+                _rollback_quietly(dbapi)
 
     async def _init_or_migrate_schema(self, conn: Connection) -> None:
         """Create-on-first-run or add missing columns on schema drift.
@@ -1836,11 +2430,20 @@ class AsyncDB(Generic[SchemaType]):
         calling `dispose()` so the GC finalizer, when it later fires,
         recognises this as a clean teardown and does NOT emit the
         "engine GC'd without close" `ResourceWarning`.
+
+        Point writes still queued on this loop for the file are committed
+        first: disposing the writer under a group in flight would fail
+        writes whose callers are still waiting for them.
         """
-        self._drop_loop_read_conn()
         key = str(self.db_path)
+        with contextlib.suppress(RuntimeError):          # no running loop
+            queue = _db_loop_state()["queues"].get(key)
+            if queue is not None and queue.task is not None:
+                await asyncio.wait((queue.task,))
+        self._drop_loop_read_conn()
         with _db_state_guard:
             pair = _engines_by_path.pop(key, None)
+            _wal_files.discard(key)
             _initialized_dbs.discard(self._db_key)
         self._engines = None
         self._schema_ready = False
@@ -1925,8 +2528,9 @@ class AsyncDB(Generic[SchemaType]):
         migs = _discover_migrations(self.migrations_dir)
         if not migs:
             return []
-        writer, _ = await self._ensure_engines()
-        with writer.connect() as conn:
+        # A read: on the reader, so it neither takes nor waits for the write lock.
+        _, reader = await self._ensure_engines()
+        with reader.connect() as conn:
             current = (conn.execute(text("PRAGMA user_version"))).scalar() or 0
         return [
             {
@@ -1937,6 +2541,45 @@ class AsyncDB(Generic[SchemaType]):
             }
             for m in migs
         ]
+
+    @contextlib.asynccontextmanager
+    async def _write_transaction(self):
+        """A SQLAlchemy Connection in a write transaction; the caller holds the lock.
+
+        The lock is waited for on the loop (`_open_write`), the transaction
+        then handed to SQLAlchemy, which commits on a clean exit and rolls back
+        on an exception — as `writer.begin()` did. A durable COMMIT
+        (synchronous=FULL) runs in a thread, so the disk wait leaves the loop.
+        """
+        deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
+        writer, dbapi = await _open_write(self.db_path, deadline)
+        _pre_begun.add(id(dbapi))
+        try:
+            conn = writer.connect()
+            try:
+                trans = conn.begin()            # takes over the open transaction
+            except BaseException:
+                conn.close()
+                raise
+        except BaseException:
+            if id(dbapi) in _pre_begun:
+                _pre_begun.discard(id(dbapi))
+                _rollback_quietly(dbapi)
+            raise
+        try:
+            try:
+                yield conn
+            except BaseException:
+                if trans.is_active:
+                    trans.rollback()
+                raise
+            if trans.is_active:
+                if _is_durable(writer):
+                    await _thread_holding_writer(trans.commit)
+                else:
+                    trans.commit()
+        finally:
+            conn.close()
 
     @contextlib.asynccontextmanager
     async def transaction(self, read_only: bool = False):
@@ -1966,7 +2609,10 @@ class AsyncDB(Generic[SchemaType]):
         that had noticed were already doing by hand with their own mutex.
 
         The lock is per PROCESS (per loop, per db path). Across processes the
-        arbiter is SQLite's own file lock plus `busy_timeout`, exactly as before.
+        arbiter is SQLite's own file lock, waited for on the event loop
+        (`_begin_immediate`) so a worker blocked by another process keeps
+        serving everything else. Under `synchronous="FULL"` the COMMIT at the
+        end of the block runs in a thread.
 
         Multi-table atomic writes: to mix several AsyncDB instances inside
         one transaction (e.g. saving a Company row and an AccrediaCache
@@ -1992,10 +2638,15 @@ class AsyncDB(Generic[SchemaType]):
                 with reader.connect() as conn:
                     yield _AwaitableConn(conn)
             else:
-                lock = await self._get_write_lock()
-                async with lock:
-                    with writer.begin() as conn:
-                        yield _AwaitableConn(conn)
+                state = _db_loop_state()
+                key = str(self.db_path)
+                async with self._write_lock_in(state):
+                    state["lock_owners"][key] = asyncio.current_task()
+                    try:
+                        async with self._write_transaction() as conn:
+                            yield _AwaitableConn(conn)
+                    finally:
+                        state["lock_owners"].pop(key, None)
         except Exception as e:
             if _is_stale_connection(e):
                 self._drop_loop_read_conn()
@@ -2262,6 +2913,102 @@ class AsyncDB(Generic[SchemaType]):
                 raise
         raise last_error  # pragma: no cover — loop always raises on last attempt
 
+    async def _locked_write(self, fn, *, max_retries: int = 3, in_thread: bool = False):
+        """Run `fn(conn)` in a write transaction of its own, holding the write lock.
+
+        The path for writes that go through SQLAlchemy (batches, `update_many`,
+        `delete_many`). The lock is waited for on the loop; `fn` then runs
+        inside `writer.begin()`, which takes over the open transaction, inline
+        or — when it can scan (`in_thread`) or its COMMIT waits for the disk —
+        in a thread that keeps the lock until it is done.
+
+        The 30 s wait for another process is a deadline for the whole call,
+        retries included, not a budget per attempt.
+        """
+        lock = await self._get_write_lock()
+        deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
+
+        async def _attempt():
+            writer, dbapi = await _open_write(self.db_path, deadline)
+            _pre_begun.add(id(dbapi))
+
+            def _run():
+                with writer.begin() as conn:      # takes over the open transaction
+                    return fn(conn)
+
+            try:
+                if in_thread or _is_durable(writer):
+                    return await _thread_holding_writer(_run)
+                return _run()
+            finally:
+                if id(dbapi) in _pre_begun:       # SQLAlchemy never took it over
+                    _pre_begun.discard(id(dbapi))
+                    _rollback_quietly(dbapi)
+
+        async with lock:
+            return await self._execute_with_retry(_attempt, max_retries=max_retries)
+
+    async def _point_write(self, stmt: _FastStmt, params: tuple) -> int:
+        """Execute one point write and return its rowcount.
+
+        With the writer free it runs at once, inline (`_try_inline_write`).
+        Otherwise — another process holds the file, a transaction or batch
+        holds the lock, a group is being committed, or the COMMIT is durable —
+        it joins the file's queue, and the queue commits it together with
+        whatever else arrived meanwhile (`_drain_writes`).
+        """
+        state = _db_loop_state()
+        key = str(self.db_path)
+        lock = self._write_lock_in(state)
+        queue = state["queues"].get(key)
+        if queue is None:
+            queue = state["queues"][key] = _WriteQueue()
+        if queue.task is None and not queue.pending and not lock.locked():
+            result = _try_inline_write(self.db_path, stmt, params)
+            if result is not _NOT_NOW:
+                return result
+        loop = asyncio.get_running_loop()
+        fut = loop.create_future()
+        queue.pending.append((stmt, params, fut))
+        if queue.task is None or queue.task.done():
+            queue.task = loop.create_task(_drain_writes(queue, self.db_path, lock))
+        return await fut
+
+    def _writer_dialect(self):
+        return (self._engines or _get_engines(self.db_path))[0].dialect
+
+    def _fast_stmt(self, key: tuple, build, dialect, column_keys=None) -> _FastStmt:
+        """The compiled statement for `key`, compiling it on first use."""
+        stmt = self._fast_cache.get(key)
+        if stmt is None:
+            compiled = build().compile(dialect=dialect, column_keys=column_keys)
+            stmt = _FastStmt(compiled, dialect)
+            if len(self._fast_cache) >= 256:     # shapes are few; never unbounded
+                self._fast_cache.clear()
+            self._fast_cache[key] = stmt
+        return stmt
+
+    def _fast_upsert(self, conflict_target: tuple, row: dict, dialect) -> _FastStmt:
+        # Keyed by the columns present: `id` is absent when SQLite assigns it.
+        return self._fast_stmt(
+            ("upsert", conflict_target, frozenset(row)),
+            lambda: self._build_upsert(conflict_target), dialect, list(row),
+        )
+
+    def _fast_update(self, values: dict, dialect) -> _FastStmt:
+        return self._fast_stmt(
+            ("update", frozenset(values)),
+            lambda: update(self._table).where(self._table.c.id == bindparam(_PK_BIND)),
+            dialect, list(values),
+        )
+
+    def _fast_delete(self, dialect) -> _FastStmt:
+        return self._fast_stmt(
+            ("delete",),
+            lambda: delete(self._table).where(self._table.c.id == bindparam(_PK_BIND)),
+            dialect,
+        )
+
     # ──────────────── public API ────────────────
 
     async def save(
@@ -2281,8 +3028,18 @@ class AsyncDB(Generic[SchemaType]):
         in `__unique_together__` — to make the upsert race-free against
         concurrent writers identifying rows by that key.
 
-        `max_retries` controls how many times the BUSY/stale-connection
-        retry loop attempts the write before giving up.
+        Concurrency. With the writer free the write runs at once. When it is
+        busy — another process holds the file, a `transaction()` or batch holds
+        the lock — the write queues, and everything queued for the file in the
+        meantime is committed as ONE transaction, each write inside its own
+        SAVEPOINT: a constraint violation fails that write alone, a failed
+        COMMIT fails the group. The call returns only after the COMMIT. The
+        wait for another process's lock happens on the event loop and gives
+        up after 30 s ("database is locked").
+
+        `max_retries` is kept for compatibility: the lock wait above is
+        bounded by time, not by attempts, and a stale connection is
+        reopened by the queue itself.
 
         `skip_errors=True` (default) only swallows **DB-level** errors
         (SQLAlchemy / sqlite3). Programming errors — `TypeError` (wrong
@@ -2325,14 +3082,15 @@ class AsyncDB(Generic[SchemaType]):
         # swallowed by skip_errors.
         conflict_target = self._resolve_conflict_target(on_conflict)
         row = self._item_to_row(item)
-        stmt = self._build_upsert(conflict_target).values(**row)
 
         if conn is not None:
             # Inline path: caller owns the transaction. Schema-init must
             # also run on their conn so the DDL is atomic with the rest.
             try:
                 await self._ensure_schema_initialized(conn)
-                _raw_conn(conn).execute(stmt)
+                raw = _raw_conn(conn)
+                stmt = self._fast_upsert(conflict_target, row, raw.dialect)
+                raw.exec_driver_sql(stmt.sql, stmt.bind(row))
                 return True
             except (sa_exc.SQLAlchemyError, sqlite3.Error) as e:
                 if skip_errors:
@@ -2342,17 +3100,13 @@ class AsyncDB(Generic[SchemaType]):
                     return False
                 raise
 
-        writer, _ = await self._ensure_engines()
-        write_lock = await self._get_write_lock()
-
-        def _do() -> bool:
-            with writer.begin() as own_conn:
-                own_conn.execute(stmt)
-            return True
-
+        # Outside the try, as before: a failing schema init or migration is not
+        # a write error for `skip_errors` to swallow.
+        await self._ensure_engines()
         try:
-            async with write_lock:
-                return await self._execute_with_retry(_do, max_retries=max_retries)
+            stmt = self._fast_upsert(conflict_target, row, self._writer_dialect())
+            await self._point_write(stmt, stmt.bind(row))
+            return True
         except (sa_exc.SQLAlchemyError, sqlite3.Error) as e:
             if skip_errors:
                 logger.warning(f"save(): DB error (skipped): {e}")
@@ -2428,20 +3182,15 @@ class AsyncDB(Generic[SchemaType]):
             _raw_conn(conn).execute(stmt, rows)
             return len(rows)
 
-        writer, _ = await self._ensure_engines()
-        write_lock = await self._get_write_lock()
+        await self._ensure_engines()
 
-        def _do() -> int:
-            with writer.begin() as own_conn:
-                rows = [self._item_to_row(it) for it in items]
-                stmt = self._build_upsert(conflict_target)
-                own_conn.execute(stmt, rows)
-                return len(rows)
+        def _do(own_conn) -> int:
+            rows = [self._item_to_row(it) for it in items]
+            stmt = self._build_upsert(conflict_target)
+            own_conn.execute(stmt, rows)
+            return len(rows)
 
-        async with write_lock:
-            return await self._execute_with_retry(
-                _do, max_retries=max_retries, in_thread=True
-            )
+        return await self._locked_write(_do, max_retries=max_retries, in_thread=True)
 
     async def save_each(
         self,
@@ -2492,17 +3241,8 @@ class AsyncDB(Generic[SchemaType]):
             await self._ensure_schema_initialized(conn)
             return _loop(_raw_conn(conn))
 
-        writer, _ = await self._ensure_engines()
-        write_lock = await self._get_write_lock()
-
-        def _do() -> int:
-            with writer.begin() as own_conn:
-                return _loop(own_conn)
-
-        async with write_lock:
-            return await self._execute_with_retry(
-                _do, max_retries=max_retries, in_thread=True
-            )
+        await self._ensure_engines()
+        return await self._locked_write(_loop, max_retries=max_retries, in_thread=True)
 
     async def get_by_id(
         self, record_id: Union[str, int]
@@ -2851,24 +3591,20 @@ class AsyncDB(Generic[SchemaType]):
         max_retries: int = 3,
         conn: Optional["ConnLike"] = None,
     ) -> bool:
-        """Delete by id. `conn=` runs inline (see `save()` for semantics)."""
-        stmt = delete(self._table).where(self._table.c.id == record_id)
+        """Delete by id. `conn=` runs inline (see `save()` for semantics).
 
+        A point write: it runs at once or joins the group commit, exactly like
+        `save()`.
+        """
         if conn is not None:
             await self._ensure_schema_initialized(conn)
-            result = _raw_conn(conn).execute(stmt)
-            return result.rowcount > 0
+            raw = _raw_conn(conn)
+            stmt = self._fast_delete(raw.dialect)
+            return raw.exec_driver_sql(stmt.sql, stmt.bind({_PK_BIND: record_id})).rowcount > 0
 
-        writer, _ = await self._ensure_engines()
-        write_lock = await self._get_write_lock()
-
-        def _do() -> bool:
-            with writer.begin() as own_conn:
-                result = own_conn.execute(stmt)
-                return result.rowcount > 0
-
-        async with write_lock:
-            return await self._execute_with_retry(_do, max_retries=max_retries)
+        await self._ensure_engines()
+        stmt = self._fast_delete(self._writer_dialect())
+        return (await self._point_write(stmt, stmt.bind({_PK_BIND: record_id}))) > 0
 
     async def delete_many(
         self,
@@ -2892,16 +3628,13 @@ class AsyncDB(Generic[SchemaType]):
             result = _raw_conn(conn).execute(stmt)
             return result.rowcount
 
-        writer, _ = await self._ensure_engines()
-        write_lock = await self._get_write_lock()
-
-        def _do() -> int:
-            with writer.begin() as own_conn:
-                result = own_conn.execute(stmt)
-                return result.rowcount
-
-        async with write_lock:
-            return await self._execute_with_retry(_do, max_retries=max_retries)
+        await self._ensure_engines()
+        # Same rule as reads: a filter the schema cannot bound may scan the
+        # table, and a scan does not run on the event loop.
+        return await self._locked_write(
+            lambda own_conn: own_conn.execute(stmt).rowcount,
+            max_retries=max_retries, in_thread=not self._bounded(filters, None),
+        )
 
     async def update_fields(
         self,
@@ -2913,7 +3646,9 @@ class AsyncDB(Generic[SchemaType]):
     ) -> bool:
         """Update specific fields by id, without round-tripping the full row.
 
-        `conn=` runs inline (see `save()` for semantics).
+        `conn=` runs inline (see `save()` for semantics). Without it this is
+        a point write: it runs at once or joins the group commit, exactly
+        like `save()`.
         """
         if not values:
             return False
@@ -2923,27 +3658,17 @@ class AsyncDB(Generic[SchemaType]):
         # (an IdModel-only schema has no timestamp columns).
         if "updated_at" in self._valid_columns:
             values["updated_at"] = utcnow()
-        stmt = (
-            update(self._table)
-            .where(self._table.c.id == record_id)
-            .values(**values)
-        )
+        params = {**values, _PK_BIND: record_id}
 
         if conn is not None:
             await self._ensure_schema_initialized(conn)
-            result = _raw_conn(conn).execute(stmt)
-            return result.rowcount > 0
+            raw = _raw_conn(conn)
+            stmt = self._fast_update(values, raw.dialect)
+            return raw.exec_driver_sql(stmt.sql, stmt.bind(params)).rowcount > 0
 
-        writer, _ = await self._ensure_engines()
-        write_lock = await self._get_write_lock()
-
-        def _do() -> bool:
-            with writer.begin() as own_conn:
-                result = own_conn.execute(stmt)
-                return result.rowcount > 0
-
-        async with write_lock:
-            return await self._execute_with_retry(_do, max_retries=max_retries)
+        await self._ensure_engines()
+        stmt = self._fast_update(values, self._writer_dialect())
+        return (await self._point_write(stmt, stmt.bind(params))) > 0
 
     async def update_many(
         self,
@@ -2993,13 +3718,10 @@ class AsyncDB(Generic[SchemaType]):
             result = _raw_conn(conn).execute(stmt)
             return result.rowcount
 
-        writer, _ = await self._ensure_engines()
-        write_lock = await self._get_write_lock()
-
-        def _do() -> int:
-            with writer.begin() as own_conn:
-                result = own_conn.execute(stmt)
-                return result.rowcount
-
-        async with write_lock:
-            return await self._execute_with_retry(_do, max_retries=max_retries)
+        await self._ensure_engines()
+        # Same rule as reads: a filter the schema cannot bound may scan the
+        # table, and a scan does not run on the event loop.
+        return await self._locked_write(
+            lambda own_conn: own_conn.execute(stmt).rowcount,
+            max_retries=max_retries, in_thread=not self._bounded(filters, None),
+        )

@@ -56,11 +56,17 @@ _EXPECTED_PRAGMAS = {
 }
 
 
+# The writer differs in one PRAGMA, deliberately: it must not wait for the
+# file lock inside SQLite, because that wait would run on the event loop. It
+# fails fast and the wait happens in `_begin_immediate`, with asyncio.sleep.
+_EXPECTED_WRITER_PRAGMAS = {**_EXPECTED_PRAGMAS, "busy_timeout": 0}
+
+
 async def test_pragmas_applied_on_writer(temp_db, db):
     await db.save(db.schema_class(name="x", value=1))
     # `db.transaction(read_only=False)` uses the writer engine.
     async with db.transaction() as conn:
-        for pragma, expected in _EXPECTED_PRAGMAS.items():
+        for pragma, expected in _EXPECTED_WRITER_PRAGMAS.items():
             row = (await conn.execute(text(f"PRAGMA {pragma}"))).fetchone()
             value = row[0]
             if isinstance(value, str):

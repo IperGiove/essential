@@ -524,15 +524,22 @@ async def test_read_paths_skip_commit(temp_db):
             f"reader committed {reader_commits} times — expected 0"
         )
 
-        # Write paths — writer engine must commit.
+        # Write paths commit. `save` is a point write that runs on the raw
+        # sqlite3 connection, where SQLAlchemy's `commit` event does not fire,
+        # so its commit is checked where it matters: another connection sees
+        # the row.
         await db.save(TestItem(name="another", value=2))
-        assert writer_commits >= 1, (
-            f"writer didn't commit on save (count={writer_commits})"
-        )
-        commits_after_save = writer_commits
+        other = sqlite3.connect(temp_db)
+        try:
+            seen = other.execute(
+                "SELECT COUNT(*) FROM items WHERE name = 'another'"
+            ).fetchone()[0]
+        finally:
+            other.close()
+        assert seen == 1, "save() did not commit: another connection can't see it"
 
         await db.delete_many(name="seed")
-        assert writer_commits > commits_after_save, (
+        assert writer_commits >= 1, (
             "writer didn't commit on delete_many"
         )
 

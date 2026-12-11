@@ -48,9 +48,9 @@ asyncio.run(main())
 
 Built on SQLAlchemy 2.0 Core async. Dataclass-as-schema ergonomics; SQLite
 behind the scenes with a tuned PRAGMA set (WAL, foreign_keys=ON, mmap_size,
-temp_store=MEMORY, wal_autocheckpoint, busy_timeout=30s). Two engines per
-db: a `StaticPool` writer (single conn, serialised by an in-process write
-lock) and a 4-conn reader pool for concurrent WAL reads.
+temp_store=MEMORY, wal_autocheckpoint). Two engines per db: a `StaticPool`
+writer (single conn, serialised by an in-process write lock) and a 4-conn
+reader pool for concurrent WAL reads.
 
 ```python
 import asyncio
@@ -167,9 +167,27 @@ print(await db.list_migrations())
 #### Concurrency model
 
 - Writes serialise through a per-loop, per-db-path `asyncio.Lock` + a
-  single physical writer connection. No SQLITE_BUSY surfaces to the
-  caller; transient contention is retried with exponential backoff
-  (jittered) up to `max_retries` (configurable per call).
+  single physical writer connection.
+- Waiting for ANOTHER process's write lock (more uvicorn workers, a cron
+  job) happens on the event loop, not inside SQLite: the worker keeps
+  serving everything else meanwhile. The wait gives up after 30 s in total
+  with "database is locked".
+- Point writes — `save`, `update_fields`, `delete` — run a statement
+  compiled once per shape on the raw sqlite3 connection (~10x less CPU than
+  going through SQLAlchemy's compiler each time). Errors are still
+  SQLAlchemy's (`IntegrityError`, `OperationalError`, `StatementError`).
+- Group commit: a point write that finds the writer busy queues, and
+  everything queued for the file meanwhile is committed as ONE transaction.
+  Each write runs in its own SAVEPOINT, so a constraint violation fails that
+  write alone; a failed COMMIT fails the whole group. A write returns only
+  after its COMMIT. With the writer free nothing queues.
+- `AsyncDB(..., synchronous="FULL")` makes every COMMIT wait for the disk,
+  so a power cut cannot lose writes already reported committed (the default,
+  `"NORMAL"`, can lose the last ones; both stay consistent). The disk wait
+  runs off the event loop and is paid once per group, not once per write.
+  All AsyncDBs on one file must agree, before the file's first use.
+- `update_many` / `delete_many` with a filter no index can bound run in a
+  thread, like unbounded reads; batches always do.
 - Reads use a 4-conn pool — true concurrent reads under WAL.
 - Cross-loop reuse is supported: the same `AsyncDB` instance survives
   multiple `asyncio.run()` calls because locks/engines are keyed on the
