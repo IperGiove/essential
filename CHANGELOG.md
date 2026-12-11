@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.20.0 — 2026-12-11
 
 ### `AsyncDB(synchronous="FULL")`: durable transactions share one fsync
 
