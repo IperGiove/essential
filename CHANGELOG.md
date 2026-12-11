@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.20.1 — 2026-12-11
 
 ### Fix: reopening a file could make later writes disappear (0.19.0, 0.20.0)
 
