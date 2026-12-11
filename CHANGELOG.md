@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.19.0 — 2026-12-11
 
 ### `AsyncDB`: the write path no longer blocks the event loop, and is ~10x cheaper
 
