@@ -181,13 +181,22 @@ print(await db.list_migrations())
   Each write runs in its own SAVEPOINT, so a constraint violation fails that
   write alone; a failed COMMIT fails the whole group. A write returns only
   after its COMMIT. With the writer free nothing queues.
-- `AsyncDB(..., synchronous="FULL")` makes every COMMIT wait for the disk,
-  so a power cut cannot lose writes already reported committed (the default,
-  `"NORMAL"`, can lose the last ones; both stay consistent). The disk wait
-  runs off the event loop and is paid once per group, not once per write.
-  All AsyncDBs on one file must agree, before the file's first use.
+- `AsyncDB(..., synchronous="FULL")`: a write returns only once it is on
+  disk, so a power cut cannot lose writes already reported committed (the
+  default, `"NORMAL"`, can lose the last ones; both stay consistent). The
+  commits do not fsync one by one: each caller waits for one fsync of the
+  WAL, run in a thread after the write lock is released and shared by every
+  commit that finished before it started. Transactions still commit one at
+  a time, so what a transaction sees is unchanged; for the length of that
+  fsync, readers can already see a commit that is not on disk yet. All
+  AsyncDBs on one file must agree, before the file's first use.
 - `update_many` / `delete_many` with a filter no index can bound run in a
   thread, like unbounded reads; batches always do.
+- `get_by_id`, and a bounded `find` (a LIMIT, or a filter on a key or an
+  indexed column) with plain comparisons, `like`, `between` or null tests,
+  run a SELECT compiled once per shape on the raw sqlite3 connection, with
+  SQLAlchemy's own type conversions: same rows, ~3-4x faster. `__in`,
+  `None` values, column comparisons go through SQLAlchemy as before.
 - Reads use a 4-conn pool — true concurrent reads under WAL.
 - Cross-loop reuse is supported: the same `AsyncDB` instance survives
   multiple `asyncio.run()` calls because locks/engines are keyed on the

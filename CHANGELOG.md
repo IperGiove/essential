@@ -1,5 +1,65 @@
 # Changelog
 
+## Unreleased
+
+### `AsyncDB(synchronous="FULL")`: durable transactions share one fsync
+
+Under `synchronous=FULL` SQLite fsyncs the WAL inside every COMMIT, holding
+the file's write lock. That allows one fsync per transaction and one
+transaction at a time, so a file could commit no more durable transactions per
+second than its disk does fsyncs, however many tasks or processes sent them.
+Now, on a WAL file, the writer commits with `synchronous=NORMAL`. Each caller
+waits for an fsync of the WAL that started after its commit, run in a thread
+after the write lock is released, and that one fsync covers every commit that
+finished before it began. The COMMIT itself still runs in a thread, because
+SQLite's automatic checkpoint runs inside it and fsyncs. Measured with
+`0.19.0` and this version run alternately, one trade (2 balances + 1 row) per
+transaction. Each row compares the two versions back to back; the disk's
+fsync took ~4.5 ms during the transaction rows and less during the
+point-write row.
+
+| | 0.19.0 | now |
+|---|---|---|
+| 1 process, 64 tasks | 218–231 /s | 2,131–2,350 /s |
+| 8 processes × 16 tasks | 246–249 /s | 2,086 /s |
+| 1 task, one transaction after the other | 202–212 /s | 204 /s |
+| point writes, 64 / 256 tasks | 13,161–13,723 / 22,114–22,658 /s | 13,012–13,548 / 22,664–23,724 /s |
+| longest event-loop stall, 64 tasks | 2.6 ms | 2.2 ms |
+
+Committing several transactions as one would have gone further and changed
+what a transaction sees: one that reads through the reader inside the block
+would have missed the still-uncommitted writes of those grouped before it.
+Transactions still commit one at a time.
+
+Behaviour changes to know about:
+
+- On a WAL file, `PRAGMA synchronous` on the writer connection reports
+  NORMAL (1); esuls does the fsync. Readers report FULL (2). On a file not in
+  WAL, SQLite keeps doing it, as before.
+- For the length of the shared fsync, other connections can read a commit
+  that is not on disk yet. Its caller has not been answered yet.
+- If that fsync fails, the callers it covered get `OperationalError` ("fsync
+  …"); their commits happened, and whether they reached the disk is unknown.
+
+### `AsyncDB`: `get_by_id` and bounded `find` run a SELECT compiled once
+
+They used to rebuild the statement, derive its cache key and go through
+SQLAlchemy's execution machinery on every call, with a BEGIN and a ROLLBACK
+around each read on the shared read connection: 37 of the 44 µs of a
+`get_by_id` went there, for 7 µs of SQLite. They now run a statement compiled
+once per shape on the raw sqlite3 connection. Parameters and every column
+are converted by the same SQLAlchemy type processors, so the rows are
+identical, and errors are SQLAlchemy's. The new tests compare the two paths
+on every column type and filter shape. Shapes whose parameter SQLAlchemy
+would bind differently (`__in`, `None` values, column comparisons, an int
+against a Float column) take SQLAlchemy's path as before. Measured with
+`0.19.0` and this version on the same database (1 million rows, in cache):
+
+| reads/s | 0.19.0, 1 process | now | 0.19.0, 16 processes | now |
+|---|---|---|---|---|
+| `get_by_id` | 20,153 | 89,300 | 138,507 | 535,780 |
+| `find(author=…, order_by="-created", limit=20)` | 3,753 | 10,400 | 24,687 | 73,813 |
+
 ## 0.19.0 — 2026-12-11
 
 ### `AsyncDB`: the write path no longer blocks the event loop, and is ~10x cheaper

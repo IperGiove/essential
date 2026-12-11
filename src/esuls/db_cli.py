@@ -10,7 +10,10 @@ SQLite-specific concerns kept custom:
   - The wait for another process's write lock runs on the event loop
     (writer `busy_timeout=0` + `_begin_immediate`), with a 30 s deadline
   - Point writes on precompiled statements, committed in groups when they
-    queue (`_FastStmt`, `_drain_writes`); `synchronous` NORMAL or FULL
+    queue (`_FastStmt`, `_drain_writes`); `synchronous` NORMAL or FULL,
+    FULL fsyncing the WAL once per group of commits (`_durability_ticket`)
+  - `get_by_id` and bounded `find` on SELECTs compiled once per shape
+    (`_FastRead`), with SQLAlchemy's type processors
   - BUSY/LOCKED retry policy with exponential backoff
   - PRAGMA setup via SQLA `connect` event hook (foreign_keys=ON, WAL,
     mmap_size, temp_store=MEMORY, wal_autocheckpoint, ...)
@@ -30,9 +33,11 @@ import collections
 import contextlib
 import dataclasses
 import enum
+import functools
 import importlib.util
 import inspect
 import json
+import os
 import random
 import re
 import sqlite3
@@ -61,7 +66,8 @@ from sqlalchemy import create_engine
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.pool import StaticPool
-from sqlalchemy.sql.elements import ColumnElement
+from sqlalchemy.sql import operators as sa_operators
+from sqlalchemy.sql.elements import ClauseElement, ColumnElement
 from sqlalchemy.types import TypeDecorator
 import sqlalchemy.exc as sa_exc
 
@@ -359,7 +365,7 @@ def _db_loop_state() -> dict:
         if state is None:
             state = {
                 "locks": {}, "lock_owners": {}, "queues": {},
-                "schema_init_lock": asyncio.Lock(), "read_conns": {},
+                "schema_init_lock": asyncio.Lock(), "read_conns": {}, "fsyncs": {},
             }
             _db_state_by_loop[loop] = state
         return state
@@ -865,6 +871,7 @@ def _attach_pragmas(
     begin: str = "BEGIN",
     busy_timeout_ms: int = _BUSY_TIMEOUT_MS,
     synchronous: str = "NORMAL",
+    shared_fsync: bool = False,
 ) -> None:
     """Install `connect` + `begin` event listeners on the engine.
 
@@ -926,9 +933,21 @@ def _attach_pragmas(
     def _on_connect(dbapi_conn, _record):
         cur = dbapi_conn.cursor()
         try:
+            journal = None
             for sql in _PRAGMAS:
-                cur.execute(sql)
-            cur.execute(f"PRAGMA synchronous={synchronous}")
+                row = cur.execute(sql).fetchone()
+                if sql.startswith("PRAGMA journal_mode"):
+                    journal = row[0] if row else None
+            mode = synchronous
+            # A durable writer on a WAL file commits without the fsync: the
+            # caller waits for one fsync shared with other commits instead
+            # (`_durability_ticket`). Not in WAL, SQLite keeps doing it.
+            if shared_fsync and str(journal).lower() == "wal":
+                mode = "NORMAL"
+                _shared_fsync_writers.add(engine)
+            elif shared_fsync:
+                _shared_fsync_writers.discard(engine)
+            cur.execute(f"PRAGMA synchronous={mode}")
             # Last, so the PRAGMAs above still wait like any connection does.
             cur.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
         finally:
@@ -1036,7 +1055,7 @@ def _get_engines(db_path: Path) -> tuple[Engine, Engine]:
     # not inside SQLite (see `_attach_pragmas`); the reader stays deferred so
     # WAL readers keep running beside it.
     _attach_pragmas(writer, begin="BEGIN IMMEDIATE", busy_timeout_ms=0,
-                    synchronous=synchronous)
+                    synchronous=synchronous, shared_fsync=synchronous == "FULL")
     _attach_pragmas(reader, synchronous=synchronous)
     _writer_synchronous[writer] = synchronous
 
@@ -1114,12 +1133,153 @@ def _declare_synchronous(key: str, mode: str) -> None:
 
 
 def _is_durable(writer: Engine) -> bool:
-    """True when a COMMIT on this writer waits for the disk (synchronous=FULL).
-
-    Such a commit does not belong on the event loop: it is the one part of a
-    write that is I/O in the sense asyncio means.
-    """
+    """True when this writer's commits must survive a power cut (synchronous=FULL)."""
     return _writer_synchronous.get(writer, "NORMAL") != "NORMAL"
+
+
+# ─── durable commits share one fsync ─────────────────────────────────────
+#
+# Under synchronous=FULL SQLite fsyncs the WAL INSIDE every COMMIT, holding the
+# file's write lock: one fsync per transaction and one transaction at a time,
+# so a file could not commit more durable transactions per second than its disk
+# does fsyncs — measured ~220 trades/s on a disk whose fsync took ~4.5 ms,
+# whether 1 task or 64 sent them.
+#
+# Committing several transactions as ONE would lift that, and break what a
+# transaction sees: one that reads through the reader (`get_by_id` inside the
+# block) would miss the writes of those grouped before it, still uncommitted,
+# and a balance read that way loses updates. So every transaction still
+# commits alone, visible to everyone the moment it does, exactly as before; it
+# is only the fsync that is shared. A durable writer on a WAL file runs
+# synchronous=NORMAL — its COMMIT writes the WAL without the fsync — and the
+# caller then waits for an fsync of the WAL that STARTED after its commit, so
+# covers it, as it covers every other commit that finished before it began.
+# It runs in a thread, after the write lock is released: the next
+# transactions commit while the disk works. Measured with 64 tasks, one trade
+# per transaction: ~220/s before, ~2,100/s after.
+#
+# The COMMIT itself still runs in a thread too, as every durable one did:
+# SQLite's automatic checkpoint runs inside a COMMIT, and a checkpoint fsyncs.
+# Run on the loop, it froze it for up to 35 ms at a time.
+#
+# The one difference from SQLite's FULL: during that fsync another connection
+# can already read a commit that a power cut would still undo. Its caller has
+# not been told yet that it is durable.
+
+# Durable writers whose file is in WAL: their commits skip the fsync.
+_shared_fsync_writers: "weakref.WeakSet[Engine]" = weakref.WeakSet()
+
+
+def _needs_shared_fsync(db_path: Path) -> bool:
+    """True when a commit on this file is durable only once `_durability_ticket` completes."""
+    with _db_state_guard:
+        pair = _engines_by_path.get(str(db_path))
+    return pair is not None and pair[0] in _shared_fsync_writers
+
+
+# What SQLite itself calls on the WAL: fdatasync where there is one.
+_sync_fd = getattr(os, "fdatasync", os.fsync)
+
+
+def _fsync_wal(path: str, sync_dir: bool) -> None:
+    """Flush the file's WAL: every frame written before the call is on disk after it.
+
+    The first time, the directory too, as SQLite does for a WAL it created:
+    otherwise the WAL's own directory entry could be lost with the frames.
+    """
+    try:
+        fd = os.open(path + "-wal", os.O_RDONLY)
+    except FileNotFoundError:
+        return      # no WAL: a checkpoint moved everything into the file, and synced it
+    try:
+        _sync_fd(fd)
+    finally:
+        os.close(fd)
+    if sync_dir:
+        try:
+            dir_fd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
+        except OSError:
+            return  # a platform that cannot open directories (Windows): nothing to sync
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+
+class _FsyncRounds:
+    """The fsyncs of one file's WAL, in one event loop."""
+    __slots__ = ("next", "task", "dir_synced")
+
+    def __init__(self):
+        self.next: "Optional[asyncio.Future]" = None
+        self.task: "Optional[asyncio.Task]" = None
+        self.dir_synced = False
+
+
+def _durability_ticket(db_path: Path) -> "asyncio.Future":
+    """A future that completes once everything committed so far is on disk.
+
+    The round it belongs to has not started yet, so it covers every commit
+    that finished before this call. The future is shared by the whole round:
+    await it through `asyncio.shield`, or a cancelled caller would cancel it
+    for everyone.
+    """
+    state = _db_loop_state()
+    key = str(db_path)
+    rounds = state["fsyncs"].get(key)
+    if rounds is None:
+        rounds = state["fsyncs"][key] = _FsyncRounds()
+    loop = asyncio.get_running_loop()
+    if rounds.next is None:
+        rounds.next = loop.create_future()
+    if rounds.task is None:
+        rounds.task = loop.create_task(_run_fsyncs(rounds, key))
+    return rounds.next
+
+
+async def _run_fsyncs(rounds: _FsyncRounds, path: str) -> None:
+    """Run fsync rounds while commits wait for one: each round takes every ticket
+    issued while the previous one ran."""
+    current = None
+    try:
+        while rounds.next is not None:
+            current, rounds.next = rounds.next, None
+            try:
+                await asyncio.to_thread(_fsync_wal, path, not rounds.dir_synced)
+            except Exception as e:
+                if not current.done():
+                    current.set_exception(
+                        sa_exc.OperationalError(f"fsync {path}-wal", None, e)
+                    )
+            else:
+                rounds.dir_synced = True
+                if not current.done():
+                    current.set_result(None)
+            current = None
+    except BaseException:
+        # The loop is shutting down: nobody may wait for a round that won't run.
+        for fut in (current, rounds.next):
+            if fut is not None and not fut.done():
+                fut.cancel()
+        rounds.next = None
+        raise
+    finally:
+        rounds.task = None
+
+
+def _ticket_after_commit(db_path: Path) -> "Optional[asyncio.Future]":
+    """Right after a commit, still holding the write lock: what to wait for
+    before telling the caller, or None when the COMMIT itself was durable.
+
+    Decided here, not once the lock is gone: by then another AsyncDB may have
+    closed the file, and the question would get the wrong answer.
+    """
+    return _durability_ticket(db_path) if _needs_shared_fsync(db_path) else None
+
+
+async def _until_durable(ticket: "Optional[asyncio.Future]") -> None:
+    if ticket is not None:
+        await asyncio.shield(ticket)
 
 
 # The writer's sqlite3 connection, per engine. A StaticPool holds exactly one,
@@ -1359,6 +1519,75 @@ class _FastStmt:
             raise _wrap_db_error(e, self.sql, values, self.dialect) from e
 
 
+class _FastRead:
+    """A SELECT compiled ONCE, run on the raw sqlite3 connection.
+
+    The parameters go through `_FastStmt`, so they are bound exactly as
+    SQLAlchemy binds them; each column of each row goes through the result
+    processor SQLAlchemy would apply (`TypeDecorator.process_result_value` and
+    the dialect's own), so the rows are the ones `.mappings()` returned. What
+    is gone is the per-call work around the query: building the statement,
+    deriving its cache key, the execution context, the BEGIN and ROLLBACK the
+    shared read connection paid for every read — measured, 37 of the 44 µs of
+    a `get_by_id`, for 7 µs of SQLite.
+    """
+    __slots__ = ("query", "fixed", "keys", "processors")
+
+    def __init__(self, stmt, dialect):
+        compiled = stmt.compile(dialect=dialect)
+        self.query = _FastStmt(compiled, dialect)
+        # Parameters SQLAlchemy put there with a value of their own — SQLite's
+        # compiler writes `OFFSET 0` as `OFFSET ?` when there is no offset.
+        self.fixed: Dict[str, Any] = {
+            k: b.effective_value for k, b in compiled.binds.items() if not b.required
+        }
+        columns = stmt.selected_columns
+        self.keys: tuple[str, ...] = tuple(c.key for c in columns)
+        self.processors = tuple(
+            (i, proc)
+            for i, c in enumerate(columns)
+            if (proc := c.type.dialect_impl(dialect).result_processor(dialect, None))
+            is not None
+        )
+
+    def rows(self, dbapi, values: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """The rows for `values`, as dicts keyed like `.mappings()`.
+
+        With the connection in autocommit, the SELECT runs in a read
+        transaction of its own that ends when `fetchall` has consumed it: no
+        snapshot outlives the call, and none is left to roll back.
+        """
+        params = self.query.bind({**self.fixed, **values} if self.fixed else values)
+        try:
+            raw = dbapi.execute(self.query.sql, params).fetchall()
+        except sqlite3.Error as e:
+            raise _wrap_db_error(e, self.query.sql, params, self.query.dialect) from e
+        keys, processors = self.keys, self.processors
+        if not processors:
+            return [dict(zip(keys, r)) for r in raw]
+        out = []
+        for r in raw:
+            r = list(r)
+            for i, proc in processors:
+                r[i] = proc(r[i])
+            out.append(dict(zip(keys, r)))
+        return out
+
+
+# Off only in tests, to compare the compiled read path with SQLAlchemy's.
+_FAST_READS = True
+
+# The `find()` filters the compiled path takes, and the SQLAlchemy operator
+# each one compares with — the one `coerce_compared_value` is asked about.
+_FAST_FILTER_OPS: Dict[str, Any] = {
+    "eq": sa_operators.eq, "neq": sa_operators.ne,
+    "gt": sa_operators.gt, "gte": sa_operators.ge,
+    "lt": sa_operators.lt, "lte": sa_operators.le,
+    "like": sa_operators.like_op, "between": sa_operators.and_,
+    "is_null": None, "not_null": None,
+}
+
+
 _NOT_NOW = object()
 
 # Bind name for the primary key in point UPDATE / DELETE. Starts with a digit,
@@ -1373,7 +1602,10 @@ def _try_inline_write(db_path: Path, stmt: _FastStmt, params: tuple):
     The caller has checked that nothing in this process holds or awaits the
     write lock, and nothing below awaits, so nothing can interleave. Returns
     the rowcount, or `_NOT_NOW` when the write has to queue instead: another
-    process holds the lock, or a durable COMMIT must not run on the loop.
+    process holds the lock, or the write is durable. A durable write waits for
+    the disk anyway, and in the queue it shares its COMMIT with the others:
+    measured, committing each one here instead wrote the same pages to the WAL
+    once per write, and 64 concurrent writers fell from 7,890 to 4,926/s.
     """
     writer, _ = _get_engines(db_path)
     if _is_durable(writer):
@@ -1457,6 +1689,19 @@ def _run_group(dbapi, batch: list) -> list:
     return outcomes
 
 
+def _settle_when_durable(batch: list, outcomes: list, ticket: "asyncio.Future") -> None:
+    """`_settle`, once the fsync covering the group's COMMIT has run."""
+    if ticket.cancelled():
+        for _, _, fut in batch:
+            if not fut.done():
+                fut.cancel()
+        return
+    error = ticket.exception()
+    if error is not None:
+        outcomes = [(None, own if own is not None else error) for _, own in outcomes]
+    _settle(batch, outcomes)
+
+
 def _settle(batch: list, outcomes: list) -> None:
     for (_, _, fut), (result, error) in zip(batch, outcomes):
         if fut.done():                 # its caller was cancelled meanwhile
@@ -1516,7 +1761,14 @@ async def _drain_writes(queue: _WriteQueue, db_path: Path, lock: asyncio.Lock) -
                     _rollback_quietly(dbapi)
                     err = _wrap_db_error(e, None, None, writer.dialect)
                     outcomes = [(None, err)] * len(batch)
-                _settle(batch, outcomes)
+                if writer in _shared_fsync_writers:
+                    # Committed, not yet durable: the callers hear back after the
+                    # fsync, while this loop already commits the next group.
+                    _durability_ticket(db_path).add_done_callback(
+                        functools.partial(_settle_when_durable, batch, outcomes)
+                    )
+                else:
+                    _settle(batch, outcomes)
                 batch = []
                 if cancelled:
                     raise asyncio.CancelledError()
@@ -1870,10 +2122,15 @@ class AsyncDB(Generic[SchemaType]):
         `"NORMAL"` (the default) or `"FULL"`. Both keep the database
         consistent; they differ on a power cut or an OS crash, where NORMAL
         can lose the last transactions it had already reported committed
-        and FULL cannot, because each COMMIT waits for the disk. Under FULL
-        that wait leaves the event loop, and concurrent point writes share
-        one COMMIT (see `save`), so the cost is paid per group, not per
-        write. Every AsyncDB on the same file shares its connections, so
+        and FULL cannot: a write returns only once it is on disk. On a WAL
+        file (the default) the commits do not fsync one by one: each caller
+        waits for an fsync of the WAL, run in a thread after the write lock
+        is released and shared by every commit that finished before it, so
+        the disk's cost is paid per group, not per write — measured with 64
+        concurrent tasks, durable transactions went from ~220/s to ~2,100/s.
+        For the length of that fsync a reader may already see a commit that
+        is not on disk yet. Every AsyncDB on the same file shares its
+        connections, so
         their declarations must agree and must precede the file's first use;
         `None` takes whatever the file was declared with.
         """
@@ -2432,14 +2689,18 @@ class AsyncDB(Generic[SchemaType]):
         "engine GC'd without close" `ResourceWarning`.
 
         Point writes still queued on this loop for the file are committed
-        first: disposing the writer under a group in flight would fail
-        writes whose callers are still waiting for them.
+        first, and the fsyncs durable commits are waiting for are run:
+        disposing the writer under a group in flight would fail writes whose
+        callers are still waiting for them.
         """
         key = str(self.db_path)
         with contextlib.suppress(RuntimeError):          # no running loop
             queue = _db_loop_state()["queues"].get(key)
             if queue is not None and queue.task is not None:
                 await asyncio.wait((queue.task,))
+            rounds = _db_loop_state()["fsyncs"].pop(key, None)
+            if rounds is not None and rounds.task is not None:
+                await asyncio.wait((rounds.task,))
         self._drop_loop_read_conn()
         with _db_state_guard:
             pair = _engines_by_path.pop(key, None)
@@ -2548,8 +2809,10 @@ class AsyncDB(Generic[SchemaType]):
 
         The lock is waited for on the loop (`_open_write`), the transaction
         then handed to SQLAlchemy, which commits on a clean exit and rolls back
-        on an exception — as `writer.begin()` did. A durable COMMIT
-        (synchronous=FULL) runs in a thread, so the disk wait leaves the loop.
+        on an exception — as `writer.begin()` did. A durable COMMIT runs in a
+        thread, so a disk wait (its own fsync, or a checkpoint's) leaves the
+        loop; on a WAL file the commit's own fsync is shared, and waited for
+        by `transaction()` once the lock is released.
         """
         deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
         writer, dbapi = await _open_write(self.db_path, deadline)
@@ -2611,8 +2874,9 @@ class AsyncDB(Generic[SchemaType]):
         The lock is per PROCESS (per loop, per db path). Across processes the
         arbiter is SQLite's own file lock, waited for on the event loop
         (`_begin_immediate`) so a worker blocked by another process keeps
-        serving everything else. Under `synchronous="FULL"` the COMMIT at the
-        end of the block runs in a thread.
+        serving everything else. Under `synchronous="FULL"` the block returns
+        once its COMMIT is on disk; that fsync is shared with the transactions
+        that committed meanwhile, and runs after the lock is released.
 
         Multi-table atomic writes: to mix several AsyncDB instances inside
         one transaction (e.g. saving a Company row and an AccrediaCache
@@ -2645,8 +2909,12 @@ class AsyncDB(Generic[SchemaType]):
                     try:
                         async with self._write_transaction() as conn:
                             yield _AwaitableConn(conn)
+                        ticket = _ticket_after_commit(self.db_path)
                     finally:
                         state["lock_owners"].pop(key, None)
+                # Committed and the lock released: the next transaction runs
+                # while this one's fsync does.
+                await _until_durable(ticket)
         except Exception as e:
             if _is_stale_connection(e):
                 self._drop_loop_read_conn()
@@ -2946,7 +3214,10 @@ class AsyncDB(Generic[SchemaType]):
                     _rollback_quietly(dbapi)
 
         async with lock:
-            return await self._execute_with_retry(_attempt, max_retries=max_retries)
+            result = await self._execute_with_retry(_attempt, max_retries=max_retries)
+            ticket = _ticket_after_commit(self.db_path)
+        await _until_durable(ticket)
+        return result
 
     async def _point_write(self, stmt: _FastStmt, params: tuple) -> int:
         """Execute one point write and return its rowcount.
@@ -2976,6 +3247,130 @@ class AsyncDB(Generic[SchemaType]):
 
     def _writer_dialect(self):
         return (self._engines or _get_engines(self.db_path))[0].dialect
+
+    def _fast_read(self, key: tuple, build, dialect) -> _FastRead:
+        """The compiled SELECT for `key`, compiling it on first use."""
+        query = self._fast_cache.get(key)
+        if query is None:
+            query = _FastRead(build(), dialect)
+            if len(self._fast_cache) >= 256:     # shapes are few; never unbounded
+                self._fast_cache.clear()
+            self._fast_cache[key] = query
+        return query
+
+    def _fast_read_rows(self, reader: Engine, query: _FastRead, values: Dict[str, Any]):
+        """Run a bounded compiled read on this loop's shared read connection.
+
+        Inline, like every bounded read (`_read`): no await inside, so nothing
+        can interleave on the connection. A failure retires the connection,
+        as `_read` does.
+        """
+        conn = self._loop_read_conn(reader)
+        try:
+            return query.rows(conn.connection.dbapi_connection, values)
+        except sa_exc.SQLAlchemyError:
+            self._drop_loop_read_conn()
+            raise
+
+    def _find_spec(self, filters: Dict[str, Any], order_by, limit, offset):
+        """`find()`'s arguments in the shape the compiled path takes, or None.
+
+        None sends the call down SQLAlchemy's path, which also owns every
+        error message: anything unusual — an unknown column or operator, `in`
+        (its SQL changes with the list's length), a None (`= NULL` is not
+        `IS NULL`), a column or expression as the value, a non-int LIMIT —
+        simply isn't taken here.
+        """
+        if not _FAST_READS:
+            return None
+        if any(type(x) is not int for x in (limit, offset) if x is not None):
+            return None
+        terms = []
+        for key, value in filters.items():
+            name, _, op = key.partition("__")
+            op = op or "eq"
+            if name not in self._valid_columns or op not in _FAST_FILTER_OPS:
+                return None
+            if op in ("is_null", "not_null"):
+                terms.append((name, op, bool(value), ()))
+                continue
+            if op == "between":
+                if not isinstance(value, (tuple, list)) or len(value) != 2:
+                    return None
+                values = tuple(value)
+            else:
+                values = (value,)
+            for v in values:
+                if v is None or isinstance(v, ClauseElement) or hasattr(v, "__clause_element__"):
+                    return None
+            terms.append((name, op, None, values))
+        orders = []
+        if order_by:
+            for entry in [order_by] if isinstance(order_by, str) else order_by:
+                if not isinstance(entry, str):
+                    return None
+                desc = entry.startswith("-")
+                name = entry[1:] if desc else entry
+                if name not in self._valid_columns:
+                    return None
+                orders.append((name, desc))
+        return terms, tuple(orders), limit, offset
+
+    def _fast_find_call(self, spec, dialect):
+        """(cache key, bind values) for a `_find_spec`, or None.
+
+        None when a value would not be bound as the column binds it: SQLAlchemy
+        types a compared value with `coerce_compared_value`, which for an int
+        against a Float column is Integer, not Float. The compiled statement
+        binds with the column's type, so it is taken only when that gives the
+        same parameter — the same type, or two types that pass values through
+        untouched.
+        """
+        terms, orders, limit, offset = spec
+        shape = []
+        values: Dict[str, Any] = {}
+        for i, (name, op, flag, operands) in enumerate(terms):
+            col_type = self._table.c[name].type
+            for j, v in enumerate(operands):
+                coerced = col_type.coerce_compared_value(_FAST_FILTER_OPS[op], v)
+                if coerced is not col_type and not (
+                    coerced.dialect_impl(dialect).bind_processor(dialect) is None
+                    and col_type.dialect_impl(dialect).bind_processor(dialect) is None
+                ):
+                    return None
+                values[f"f{i}_{j}"] = v
+            shape.append((name, op, flag))
+        if limit is not None:
+            values["lim"] = limit
+        if offset is not None:
+            values["off"] = offset
+        return ("find", tuple(shape), orders, limit is not None, offset is not None), values
+
+    def _build_fast_find(self, key: tuple):
+        """The SELECT for a `_fast_find_call` key, its values as named bindparams."""
+        _, shape, orders, has_limit, has_offset = key
+        stmt = select(self._table)
+        for i, (name, op, flag) in enumerate(shape):
+            col = self._table.c[name]
+            if op in ("is_null", "not_null"):
+                clause = self._apply_op(col, op, flag)
+            elif op == "between":
+                clause = col.between(
+                    bindparam(f"f{i}_0", type_=col.type), bindparam(f"f{i}_1", type_=col.type)
+                )
+            else:
+                clause = self._apply_op(col, op, bindparam(f"f{i}_0", type_=col.type))
+            stmt = stmt.where(clause)
+        for name, desc in orders:
+            col = self._table.c[name]
+            stmt = stmt.order_by(col.desc() if desc else col.asc())
+        if has_limit:
+            stmt = stmt.limit(bindparam("lim", type_=Integer()))
+        elif has_offset:
+            stmt = stmt.limit(-1)       # SQLite refuses OFFSET without LIMIT
+        if has_offset:
+            stmt = stmt.offset(bindparam("off", type_=Integer()))
+        return stmt
 
     def _fast_stmt(self, key: tuple, build, dialect, column_keys=None) -> _FastStmt:
         """The compiled statement for `key`, compiling it on first use."""
@@ -3252,8 +3647,14 @@ class AsyncDB(Generic[SchemaType]):
         # The statement is built ONCE (see `_stmt_by_id`) and the id travels as a
         # bound parameter. Rebuilding it per call meant SQLAlchemy coercing the
         # comparison and re-deriving the statement's cache key every time —
-        # together the largest single entry in a profile of this method.
+        # together the largest single entry in a profile of this method. It is
+        # also compiled once, and run on the raw connection (`_FastRead`).
         stmt = self._stmt_by_id
+        if _FAST_READS:
+            _, reader = await self._ensure_engines()
+            query = self._fast_read(("get_by_id",), lambda: stmt, reader.dialect)
+            rows = self._fast_read_rows(reader, query, {"pk_value": record_id})
+            return self.schema_class(**rows[0]) if rows else None
         row = await self._read(
             lambda c: c.execute(stmt, {"pk_value": record_id}).mappings().first(),
             bounded=True,
@@ -3281,7 +3682,24 @@ class AsyncDB(Generic[SchemaType]):
         ``_build_filter_clause``: ``eq`` (default), ``neq``, ``gt``,
         ``gte``, ``lt``, ``lte``, ``like``, ``in``, ``not_in``,
         ``is_null=bool``, ``not_null=bool``, ``between=(lo, hi)``.
+
+        A bounded find (a LIMIT, or a filter on a key or an indexed column) of
+        the common shapes — comparisons, `like`, `between`, null tests, plain
+        values — runs a statement compiled once per shape (`_FastRead`);
+        anything else takes the SQLAlchemy path below, with the same results.
         """
+        spec = self._find_spec(filters, order_by, limit, offset)
+        if spec is not None and self._bounded(filters, limit):
+            _, reader = await self._ensure_engines()
+            call = self._fast_find_call(spec, reader.dialect)
+            if call is not None:
+                key, values = call
+                query = self._fast_read(
+                    key, lambda: self._build_fast_find(key), reader.dialect
+                )
+                rows = self._fast_read_rows(reader, query, values)
+                return [self.schema_class(**row) for row in rows]
+
         stmt = select(self._table)
         for clause in self._build_filter_clause(filters):
             stmt = stmt.where(clause)

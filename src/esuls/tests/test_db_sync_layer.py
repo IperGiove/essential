@@ -116,6 +116,7 @@ async def test_bounded_reads_run_on_the_event_loop(db):
     loop_thread = threading.get_ident()
 
     real_read = db._read
+    real_fast = db._fast_read_rows
 
     async def spy(fn, *, bounded):
         def wrapped(conn):
@@ -123,16 +124,25 @@ async def test_bounded_reads_run_on_the_event_loop(db):
             return fn(conn)
         return await real_read(wrapped, bounded=bounded)
 
+    def fast_spy(*args):            # the compiled path (`_FastRead`) runs inline too
+        seen["thread"] = threading.get_ident()
+        return real_fast(*args)
+
     db._read = spy
+    db._fast_read_rows = fast_spy
     try:
-        await db.get_by_id(row.id)
-        assert seen["thread"] == loop_thread          # by primary key
-        await db.find(name="a")
-        assert seen["thread"] == loop_thread          # by an indexed column
-        await db.find(limit=10)
-        assert seen["thread"] == loop_thread          # bounded by LIMIT
+        for read in (
+            lambda: db.get_by_id(row.id),            # by primary key
+            lambda: db.find(name="a"),               # by an indexed column
+            lambda: db.find(limit=10),               # bounded by LIMIT
+            lambda: db.find(name__in=["a"]),         # the SQLAlchemy path
+        ):
+            seen.clear()
+            await read()
+            assert seen["thread"] == loop_thread
     finally:
         db._read = real_read
+        db._fast_read_rows = real_fast
 
 
 async def test_unbounded_reads_are_off_loaded_to_a_thread(db):

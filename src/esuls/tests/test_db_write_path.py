@@ -475,6 +475,8 @@ class _Durable(IdModel):
 
 
 async def test_synchronous_full_is_applied_and_writes_commit(tmp_path):
+    """On a WAL file the writer commits with synchronous=NORMAL — the fsync is
+    esuls' own, shared — and the readers keep FULL."""
     db = AsyncDB(tmp_path / "durable.db", "durable", _Durable, synchronous="full")
     try:
         results = await asyncio.gather(*(db.save(_Durable(v=i)) for i in range(20)))
@@ -482,10 +484,137 @@ async def test_synchronous_full_is_applied_and_writes_commit(tmp_path):
         some_id = (await db.find(limit=1))[0].id
         assert await db.update_fields(some_id, v=99)
         async with db.transaction() as conn:
-            assert (await conn.execute(text("PRAGMA synchronous"))).scalar() == 2
+            assert (await conn.execute(text("PRAGMA synchronous"))).scalar() == 1
         async with db.transaction(read_only=True) as conn:
             assert (await conn.execute(text("PRAGMA synchronous"))).scalar() == 2
         assert await db.count() == 20
+    finally:
+        await db.close()
+
+
+@pytest.fixture
+def fsyncs(monkeypatch):
+    """Replace the WAL fsync with one that records (start, end) and takes `delay`."""
+    log: list[tuple[float, float]] = []
+    box = {"delay": 0.02, "error": None}
+    real = db_cli._sync_fd
+
+    def fake(fd):
+        start = time.perf_counter()
+        time.sleep(box["delay"])
+        if box["error"] is not None:
+            raise box["error"]
+        real(fd)
+        log.append((start, time.perf_counter()))
+
+    monkeypatch.setattr(db_cli, "_sync_fd", fake)
+    return log, box
+
+
+async def test_a_durable_write_returns_after_an_fsync_that_covers_it(tmp_path, fsyncs):
+    log, _ = fsyncs
+    db = AsyncDB(tmp_path / "durable.db", "durable", _Durable, synchronous="FULL")
+    try:
+        await db.count()
+
+        async def transaction():
+            async with db.transaction() as conn:
+                await db.save(_Durable(v=1), skip_errors=False, conn=conn)
+
+        some = _Durable(v=0)
+        await db.save(some, skip_errors=False)
+        for op in (
+            lambda: db.save(_Durable(v=1), skip_errors=False),
+            lambda: db.update_fields(some.id, v=7),
+            transaction,
+            lambda: db.save_batch([_Durable(v=2), _Durable(v=3)]),
+            lambda: db.update_many({"v": 8}, v=7),
+            lambda: db.delete(some.id),
+        ):
+            before = time.perf_counter()
+            await op()
+            after = time.perf_counter()
+            assert any(before <= start and end <= after for start, end in log), (
+                "returned before an fsync that started after its commit had finished"
+            )
+    finally:
+        await db.close()
+
+
+async def test_concurrent_durable_transactions_share_fsyncs(tmp_path, fsyncs):
+    log, _ = fsyncs
+    db = AsyncDB(tmp_path / "durable.db", "durable", _Durable, synchronous="FULL")
+    try:
+        await db.count()
+        log.clear()
+
+        async def transaction(i):
+            async with db.transaction() as conn:
+                await db.save(_Durable(v=i), skip_errors=False, conn=conn)
+
+        await asyncio.gather(
+            *(transaction(i) for i in range(40)),
+            *(db.save(_Durable(v=i), skip_errors=False) for i in range(40)),
+        )
+        assert await db.count() == 80
+        # 80 commits; with one fsync each (20 ms here) this took over 1.6 s.
+        assert len(log) <= 10, f"{len(log)} fsyncs for 80 durable commits"
+    finally:
+        await db.close()
+
+
+async def test_the_fsync_does_not_freeze_the_loop(tmp_path, fsyncs):
+    _, box = fsyncs
+    box["delay"] = HOLD
+    db = AsyncDB(tmp_path / "durable.db", "durable", _Durable, synchronous="FULL")
+    try:
+        await db.count()
+        async with _heartbeat() as gaps:
+            t0 = time.perf_counter()
+            await db.save(_Durable(v=1), skip_errors=False)
+            waited = time.perf_counter() - t0
+        assert waited >= HOLD * 0.8, f"did not wait for the fsync ({waited:.2f}s)"
+        assert max(gaps) < MAX_GAP, f"the loop froze for {max(gaps):.2f}s"
+    finally:
+        box["delay"] = 0.0
+        await db.close()
+
+
+async def test_a_failed_fsync_reaches_the_caller(tmp_path, fsyncs):
+    """The commit happened; whether it is on disk is unknown — the caller is told."""
+    _, box = fsyncs
+    db = AsyncDB(tmp_path / "durable.db", "durable", _Durable, synchronous="FULL")
+    try:
+        await db.count()
+        box["error"] = OSError(5, "Input/output error")
+        with pytest.raises(sa_exc.OperationalError, match="fsync"):
+            await db.save(_Durable(v=1), skip_errors=False)
+        with pytest.raises(sa_exc.OperationalError, match="fsync"):
+            async with db.transaction() as conn:
+                await db.save(_Durable(v=2), skip_errors=False, conn=conn)
+        assert await db.save(_Durable(v=3)) is False         # skip_errors
+    finally:
+        box["error"] = None
+        await db.close()
+
+
+async def test_full_without_wal_leaves_the_fsync_to_sqlite(tmp_path, monkeypatch, fsyncs):
+    log, _ = fsyncs
+    monkeypatch.setattr(db_cli, "_PRAGMAS", tuple(
+        "PRAGMA journal_mode=DELETE" if p.startswith("PRAGMA journal_mode") else p
+        for p in db_cli._PRAGMAS
+    ))
+    async def _no_wal(_path):
+        return None
+    monkeypatch.setattr(db_cli, "_ensure_wal", _no_wal)
+    db = AsyncDB(tmp_path / "rollback.db", "durable", _Durable, synchronous="FULL")
+    try:
+        await asyncio.gather(*(db.save(_Durable(v=i), skip_errors=False) for i in range(10)))
+        async with db.transaction() as conn:
+            assert (await conn.execute(text("PRAGMA journal_mode"))).scalar() == "delete"
+            assert (await conn.execute(text("PRAGMA synchronous"))).scalar() == 2
+        assert await db.count() == 10
+        assert log == []
     finally:
         await db.close()
 
