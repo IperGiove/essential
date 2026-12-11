@@ -17,6 +17,8 @@ import asyncio
 import contextlib
 import enum
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -187,6 +189,48 @@ async def test_opening_a_new_file_someone_else_is_locking_waits(tmp_path):
         assert check.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     finally:
         check.close()
+
+
+def _rows_seen_by_another_process(path) -> int:
+    """Open the file in a real second process, count the rows, close it.
+
+    Here a second connection would not do: POSIX locks belong to the process,
+    so only another process can notice that this one has lost its own.
+    """
+    code = (
+        "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); "
+        "print(c.execute('SELECT COUNT(*) FROM rows').fetchone()[0]); c.close()"
+    )
+    done = subprocess.run(
+        [sys.executable, "-c", code, str(path)], capture_output=True, text=True, check=True,
+    )
+    return int(done.stdout)
+
+
+async def test_reopening_a_file_keeps_the_locks_of_those_using_it(tmp_path):
+    """Opening a database must not cost the process its locks on that file.
+
+    0.19.0 and 0.20.0 read the file's header with a plain `open()`. Closing it
+    dropped every lock the process held on the file, so the next process to
+    close the database took itself for the last one and deleted the -wal in
+    use: the writes after that succeeded and were never seen again.
+    """
+    path = tmp_path / "shared.db"
+    first, second = AsyncDB(path, "rows", _Row), AsyncDB(path, "rows", _Row)
+    try:
+        await first.save(_Row(name="a"), skip_errors=False)
+        await second.save(_Row(name="b"), skip_errors=False)
+        await first.close()                                     # `async with` in a request
+        await second.save(_Row(name="c"), skip_errors=False)    # still at work
+        await first.save(_Row(name="d"), skip_errors=False)     # opens the file again
+
+        assert _rows_seen_by_another_process(path) == 4
+        assert (tmp_path / "shared.db-wal").exists(), "the -wal in use was deleted"
+        await second.save(_Row(name="e"), skip_errors=False)
+        assert _rows_seen_by_another_process(path) == 5
+    finally:
+        await first.close()
+        await second.close()
 
 
 async def test_the_lock_wait_gives_up_after_the_deadline(db, monkeypatch):

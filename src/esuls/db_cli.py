@@ -1375,21 +1375,6 @@ async def _begin_immediate(dbapi, deadline: float) -> None:
 _wal_files: "set[str]" = set()
 
 
-def _header_says_wal(path: str) -> bool:
-    """Whether the file's header already says WAL: bytes 18-19 are 2 and 2.
-
-    Reading the 100-byte header directly costs microseconds and no SQLite
-    connection — opening and closing one could checkpoint a large WAL left by
-    a crash, on the loop.
-    """
-    try:
-        with open(path, "rb") as f:
-            header = f.read(20)
-    except OSError:
-        return False
-    return len(header) == 20 and header[18] == 2 and header[19] == 2
-
-
 async def _ensure_wal(db_path: Path) -> None:
     """Put the file in WAL mode before the engines' first connection opens it.
 
@@ -1406,27 +1391,37 @@ async def _ensure_wal(db_path: Path) -> None:
     within `_WRITE_LOCK_TIMEOUT`. Best effort: any other error, or a lock
     still busy at the deadline, is left for the engine's own connection to
     raise, as it always did.
+
+    The file is only ever opened THROUGH SQLite, even to look at its header.
+    POSIX drops every lock a process holds on a file when the process closes
+    ANY descriptor of it, and only SQLite knows to postpone that close. A plain
+    `open()` here (0.19.0 and 0.20.0) took away the locks of connections this
+    process already had on the file; the next process to close the database
+    then believed it was the last one and deleted the -wal still in use, with
+    every later commit in it.
     """
     key = str(db_path)
     with _db_state_guard:
         if key in _wal_files:
             return
-    if not _header_says_wal(key):
-        deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
-        try:
-            probe = sqlite3.connect(
-                key, timeout=0, isolation_level=None, check_same_thread=False,
-            )
-        except sqlite3.Error:
-            return
-        try:
-            await _retry_while_busy(
-                lambda: probe.execute("PRAGMA journal_mode=WAL").fetchone(), deadline,
-            )
-        except sqlite3.Error:
-            return
-        finally:
-            probe.close()
+    deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
+    try:
+        probe = sqlite3.connect(
+            key, timeout=0, isolation_level=None, check_same_thread=False,
+        )
+    except sqlite3.Error:
+        return
+    try:
+        # Closing the last connection to a file checkpoints its WAL: after a
+        # crash that can be a large one, and this runs on the loop.
+        probe.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+        await _retry_while_busy(
+            lambda: probe.execute("PRAGMA journal_mode=WAL").fetchone(), deadline,
+        )
+    except sqlite3.Error:
+        return
+    finally:
+        probe.close()
     with _db_state_guard:
         _wal_files.add(key)
 

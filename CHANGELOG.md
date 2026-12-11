@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Fix: reopening a file could make later writes disappear (0.19.0, 0.20.0)
+
+`_ensure_wal`, new in 0.19.0, read the database's header with a plain `open()`.
+POSIX drops **every** lock a process holds on a file when the process closes
+any descriptor of it, so that read took away the locks of the connections the
+process already had on the file. The next process to close the same database
+then believed it was the last one using it and deleted the `-wal` still in use:
+the first process kept committing to a deleted file, with no error, and nobody
+else ever saw those writes.
+
+It took three things together: two `AsyncDB` (or an `AsyncDB` and a `sqlite3`
+connection) on the same file in one process, one of them opening the file while
+the other was using it — after a `close()`, as `async with AsyncDB(...)` per
+request does — and another process opening and closing that file. An
+application that opens its databases once at startup and closes them at shutdown
+was not exposed.
+
+The file is now only opened through SQLite, which keeps track of its own locks.
+
 ## 0.20.0 — 2026-12-11
 
 ### `AsyncDB(synchronous="FULL")`: durable transactions share one fsync
