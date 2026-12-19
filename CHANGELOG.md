@@ -1,5 +1,50 @@
 # Changelog
 
+## Unreleased
+
+### WAL checkpoints no longer run on the event loop, and the WAL stays short
+
+SQLite checkpoints by itself, inside the COMMIT that takes the WAL past 1000
+pages, and a checkpoint fsyncs the WAL and the database. Under the default
+`synchronous=NORMAL` that COMMIT runs on the event loop. Now esuls starts the
+checkpoint itself, at the same length, in a thread and holding the file's write
+lock: writers wait for it, reads and the rest of the loop go on.
+
+Holding the lock fixes a second problem. With several processes writing, a
+checkpoint never caught up with the writers, so the WAL could not start over
+and grew for as long as the load lasted: ~940 MB in 12 seconds with 8
+processes.
+
+Measured with `0.20.1` and this version run alternately three times, one trade
+(2 balances + 1 row) per transaction, 4 seconds per run:
+
+| | 0.20.1 | now |
+|---|---|---|
+| NORMAL, 1 process: event-loop stalls over 10 ms | 95–96 | 0 |
+| NORMAL, 1 process: longest stall | 17–180 ms | 4–8 ms |
+| NORMAL, 1 process | 5,454–5,712 /s | 5,354–5,519 /s |
+| NORMAL, 8 processes × 16 tasks | 4,816–5,156 /s (one run 2,070) | 4,178–4,634 /s |
+| FULL, 8 processes × 16 tasks | 1,911–2,252 /s | 1,946–2,014 /s |
+| longest WAL, 8 processes | 33,000–90,000 pages | 1,160–1,259 pages |
+| event-loop stall in `close()` | 4–12 ms | 2 ms |
+
+The cost is ~3% of the throughput with one process and 7-10% with 8, and a
+longer tail when many processes compete: with 128 tasks in 8 processes under
+NORMAL, the slowest 1% of the transactions took 1.0–1.7 s before and 3.1–3.9 s
+now. Running the checkpoint beside the writers would cost less, and was
+rejected: it is what let the WAL grow, and SQLite up to 3.51.2 (3.50.7 and
+3.44.6 have the fix) can, very rarely, corrupt a file when a commit resets the
+WAL at the instant a checkpoint starts
+([the WAL-reset bug](https://sqlite.org/wal.html#walresetbug)).
+
+Behaviour changes to know about:
+
+- `PRAGMA wal_autocheckpoint` on the writer connection reports 10000. It is a
+  backstop, for code that writes in a loop without ever giving the event loop
+  back (`for x in xs: await db.save(x)`): the WAL can reach ~40 MB there.
+- `close()` does its work in a thread. It used to freeze the loop while another
+  process held the file, for up to 30 s.
+
 ## 0.20.1 — 2026-12-11
 
 ### Fix: reopening a file could make later writes disappear (0.19.0, 0.20.0)

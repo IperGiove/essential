@@ -190,6 +190,12 @@ print(await db.list_migrations())
   a time, so what a transaction sees is unchanged; for the length of that
   fsync, readers can already see a commit that is not on disk yet. All
   AsyncDBs on one file must agree, before the file's first use.
+- WAL checkpoints run in a thread, not inside a COMMIT on the event loop, each
+  time the WAL reaches 1000 pages (~4 MB). Writers, of this and every other
+  process, wait while one runs (~10-30 ms); reads and the event loop do not.
+  Nobody writing meanwhile is what lets the WAL start over: it stays a few MB
+  however many processes write, unless a read transaction is left open.
+  `close()` runs its final checkpoint in a thread too.
 - `update_many` / `delete_many` with a filter no index can bound run in a
   thread, like unbounded reads; batches always do.
 - `get_by_id`, and a bounded `find` (a LIMIT, or a filter on a key or an

@@ -56,10 +56,14 @@ _EXPECTED_PRAGMAS = {
 }
 
 
-# The writer differs in one PRAGMA, deliberately: it must not wait for the
-# file lock inside SQLite, because that wait would run on the event loop. It
+# The writer differs in two PRAGMAs, deliberately. It must not wait for the
+# file lock inside SQLite, because that wait would run on the event loop: it
 # fails fast and the wait happens in `_begin_immediate`, with asyncio.sleep.
-_EXPECTED_WRITER_PRAGMAS = {**_EXPECTED_PRAGMAS, "busy_timeout": 0}
+# And it must not checkpoint inside a COMMIT at 1000 pages, which fsyncs on the
+# loop: `_run_checkpoint` does that in a thread, and this is only its backstop.
+_EXPECTED_WRITER_PRAGMAS = {
+    **_EXPECTED_PRAGMAS, "busy_timeout": 0, "wal_autocheckpoint": 10_000,
+}
 
 
 async def test_pragmas_applied_on_writer(temp_db, db):

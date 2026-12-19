@@ -19,7 +19,9 @@ SQLite-specific concerns kept custom:
     mmap_size, temp_store=MEMORY, wal_autocheckpoint, ...)
   - Per-event-loop engine registry (a single AsyncDB instance survives
     multiple `asyncio.run()` calls without `bound to a different event loop`)
-  - PRAGMA optimize + wal_checkpoint(TRUNCATE) on close
+  - WAL checkpoints in a thread, under the write lock, instead of inside a
+    COMMIT on the event loop (`_run_checkpoint`)
+  - PRAGMA optimize + wal_checkpoint(TRUNCATE) on close, in a thread too
   - Two-engine model: StaticPool writer (single conn; lock pre-serialises)
     + pooled reader (pool_size=4 for concurrent WAL reads)
   - One shared `MetaData` per database FILE (`_shared_table`), so a
@@ -30,6 +32,7 @@ SQLite-specific concerns kept custom:
 import asyncio
 import base64
 import collections
+import concurrent.futures
 import contextlib
 import dataclasses
 import enum
@@ -358,6 +361,8 @@ def _db_loop_state() -> dict:
       - "queues"           dict[str, _WriteQueue]    per-db-path point writes
       - "schema_init_lock" asyncio.Lock              serialises schema init
       - "read_conns"       dict[str, Connection]     shared read connection
+      - "fsyncs"           dict[str, _FsyncRounds]   fsyncs of durable commits
+      - "checkpoints"      dict[str, _Checkpoints]   background WAL checkpoints
     """
     loop = asyncio.get_running_loop()
     with _db_state_guard:
@@ -366,6 +371,7 @@ def _db_loop_state() -> dict:
             state = {
                 "locks": {}, "lock_owners": {}, "queues": {},
                 "schema_init_lock": asyncio.Lock(), "read_conns": {}, "fsyncs": {},
+                "checkpoints": {},
             }
             _db_state_by_loop[loop] = state
         return state
@@ -872,6 +878,7 @@ def _attach_pragmas(
     busy_timeout_ms: int = _BUSY_TIMEOUT_MS,
     synchronous: str = "NORMAL",
     shared_fsync: bool = False,
+    autocheckpoint: Optional[int] = None,
 ) -> None:
     """Install `connect` + `begin` event listeners on the engine.
 
@@ -948,6 +955,8 @@ def _attach_pragmas(
             elif shared_fsync:
                 _shared_fsync_writers.discard(engine)
             cur.execute(f"PRAGMA synchronous={mode}")
+            if autocheckpoint is not None:
+                cur.execute(f"PRAGMA wal_autocheckpoint={autocheckpoint}")
             # Last, so the PRAGMAs above still wait like any connection does.
             cur.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
         finally:
@@ -1055,7 +1064,8 @@ def _get_engines(db_path: Path) -> tuple[Engine, Engine]:
     # not inside SQLite (see `_attach_pragmas`); the reader stays deferred so
     # WAL readers keep running beside it.
     _attach_pragmas(writer, begin="BEGIN IMMEDIATE", busy_timeout_ms=0,
-                    synchronous=synchronous, shared_fsync=synchronous == "FULL")
+                    synchronous=synchronous, shared_fsync=synchronous == "FULL",
+                    autocheckpoint=_CHECKPOINT_BACKSTOP)
     _attach_pragmas(reader, synchronous=synchronous)
     _writer_synchronous[writer] = synchronous
 
@@ -1158,9 +1168,10 @@ def _is_durable(writer: Engine) -> bool:
 # transactions commit while the disk works. Measured with 64 tasks, one trade
 # per transaction: ~220/s before, ~2,100/s after.
 #
-# The COMMIT itself still runs in a thread too, as every durable one did:
-# SQLite's automatic checkpoint runs inside a COMMIT, and a checkpoint fsyncs.
-# Run on the loop, it froze it for up to 35 ms at a time.
+# The COMMIT itself still runs in a thread too, as every durable one did: it
+# writes to the WAL that another thread may be fsyncing at that moment, and the
+# write can wait for the disk with it. Run on the loop, it committed 30% more
+# trades and froze it for up to 13 ms at a time.
 #
 # The one difference from SQLite's FULL: during that fsync another connection
 # can already read a commit that a power cut would still undo. Its caller has
@@ -1478,6 +1489,169 @@ async def _thread_holding_writer(fn, *args):
     return fut.result()
 
 
+# ─── checkpoints leave the event loop ────────────────────────────────────
+#
+# A checkpoint copies the WAL back into the database file and fsyncs both.
+# SQLite runs it by itself inside the COMMIT that takes the WAL past 1000
+# pages, and under synchronous=NORMAL that COMMIT runs on the event loop:
+# measured, ~20 stalls a second of 10 to 26 ms each under steady writes.
+#
+# So the writer's automatic checkpoint is moved out of the way (a backstop, see
+# `_CHECKPOINT_BACKSTOP`) and esuls starts one at the same length of the WAL,
+# in a thread, HOLDING THE FILE'S WRITE LOCK: writers queue as they do behind
+# any other write, reads and everything else go on. Running it beside the
+# writers instead would be faster, and is rejected for two reasons:
+#
+#   * SQLite up to 3.51.2 (3.50.7 and 3.44.6 have the fix) can corrupt the
+#     file when a commit resets the WAL at the instant a checkpoint starts on
+#     another connection: https://sqlite.org/wal.html#walresetbug. Under the
+#     write lock no process can commit, so it cannot happen.
+#   * under steady writes there would always be pages it had not copied yet, so
+#     the WAL could never start over and would grow without limit.
+
+# Pages in the WAL that start a checkpoint: SQLite's own default, ~4 MB.
+_CHECKPOINT_FRAMES = 1000
+# The writer still checkpoints by itself, inside the COMMIT, past this many
+# pages (~40 MB). It takes a background checkpoint that never gets to run, as
+# under `for x in xs: await db.save(x)`: point writes complete without giving
+# the loop back, so no other task runs until the last one.
+_CHECKPOINT_BACKSTOP = 10_000
+# Rows written between two looks at the WAL. A look costs ~15 µs, half a point
+# write; a row adds a handful of pages (its own, and one per index).
+_LOOK_EVERY = 32
+
+
+class _Checkpoints:
+    """The background checkpoints of one file, in one event loop."""
+    __slots__ = ("rows", "task", "last")
+
+    def __init__(self):
+        # The writer's `total_changes` at the last look; the first write looks.
+        self.rows: Optional[int] = None
+        self.task: "Optional[asyncio.Task]" = None
+        # (salts, pages) of the WAL at the end of the last checkpoint.
+        self.last: "tuple[Optional[bytes], int]" = (None, 0)
+
+
+def _wal_salts_at(path: str, frame: int) -> Optional[bytes]:
+    """The salts of the current WAL if it has reached `frame` pages, else None.
+
+    The size of the -wal file does not tell: SQLite starts over from its
+    beginning after a checkpoint and never shrinks it. Every restart changes
+    the salts in the file's header, and each page written since carries the
+    same ones, so the page number `frame` belongs to the current WAL only if
+    its salts match (https://sqlite.org/fileformat2.html#walformat).
+
+    A plain `open()` is safe here, unlike on the database file (see
+    `_ensure_wal`): SQLite holds no locks on the -wal.
+    """
+    try:
+        with open(path + "-wal", "rb", buffering=0) as f:
+            header = f.read(32)
+            if len(header) < 32:
+                return None
+            page_size = int.from_bytes(header[8:12], "big")
+            f.seek(32 + (frame - 1) * (24 + page_size))
+            frame_header = f.read(24)
+    except OSError:
+        return None                     # no WAL
+    salts = header[16:24]
+    return salts if frame_header[8:16] == salts else None
+
+
+def _after_commit(db_path: Path, dbapi) -> None:
+    """Start a background checkpoint if the commits so far made the WAL long.
+
+    Called on the loop after every commit on the writer connection `dbapi`,
+    still under the write lock. It must not fail: the write is committed.
+    """
+    try:
+        rows = dbapi.total_changes
+    except sqlite3.Error:
+        return                          # closed under us by another AsyncDB's `close()`
+    checkpoints = _db_loop_state()["checkpoints"]
+    key = str(db_path)
+    cp = checkpoints.get(key)
+    if cp is None:
+        cp = checkpoints[key] = _Checkpoints()
+    if cp.rows is not None and 0 <= rows - cp.rows < _LOOK_EVERY:
+        return
+    if cp.task is not None and not cp.task.done():
+        return
+    cp.rows = rows
+    salts = _wal_salts_at(key, _CHECKPOINT_FRAMES)
+    if salts is None:
+        return
+    # The same WAL the last checkpoint left: a reader on an old snapshot keeps
+    # it from starting over. Wait for as many new pages, not for every commit.
+    last_salts, pages = cp.last
+    if salts == last_salts and _wal_salts_at(key, pages + _CHECKPOINT_FRAMES) is None:
+        return
+    cp.task = asyncio.get_running_loop().create_task(_run_checkpoint(cp, db_path))
+
+
+def _checkpoint_file(path: str) -> "tuple[Optional[bytes], int]":
+    """Checkpoint the file on a connection of its own; returns `_Checkpoints.last`."""
+    raw = sqlite3.connect(path, timeout=0, isolation_level=None)
+    try:
+        _, pages, _ = raw.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        return _wal_salts_at(path, 1), max(pages, 0)
+    finally:
+        raw.close()
+
+
+def _in_own_thread(fn, *args) -> "asyncio.Future":
+    """Run `fn` in a thread that ends with it.
+
+    Not in the loop's shared pool: a checkpoint could wait there, holding the
+    write lock, for a full-table read to free a thread. Nor in a pool of its
+    own, whose idle threads outlive the loop and make a later `os.fork()` unsafe.
+    """
+    done: "concurrent.futures.Future" = concurrent.futures.Future()
+
+    def _run() -> None:
+        try:
+            done.set_result(fn(*args))
+        except BaseException as e:
+            done.set_exception(e)
+
+    threading.Thread(target=_run, name="esuls-checkpoint").start()
+    return asyncio.wrap_future(done)
+
+
+async def _run_checkpoint(cp: _Checkpoints, db_path: Path) -> None:
+    """One checkpoint, in a thread, while this task holds the write lock.
+
+    Both write locks: the asyncio one for this loop's writers, and an empty
+    `BEGIN IMMEDIATE` on the writer for every other process. The checkpoint
+    itself needs a second connection, as SQLite refuses one inside a write
+    transaction. Best effort: whatever goes wrong, the next commits try again.
+    """
+    state = _db_loop_state()
+    key = str(db_path)
+    loop = asyncio.get_running_loop()
+    lock = state["locks"].setdefault(key, asyncio.Lock())
+    try:
+        async with lock:
+            with _db_state_guard:
+                pair = _engines_by_path.get(key)
+            if pair is None:
+                return                  # closed meanwhile, and `close()` checkpoints
+            dbapi = _writer_dbapi(pair[0])
+            await _begin_immediate(dbapi, loop.time() + _WRITE_LOCK_TIMEOUT)
+            try:
+                fut = _in_own_thread(_checkpoint_file, key)
+                cancelled = await _wait_out(fut)
+            finally:
+                _rollback_quietly(dbapi)
+            if cancelled:
+                fut.exception()         # retrieved: the cancellation wins
+                raise asyncio.CancelledError()
+            cp.last = fut.result()
+    except Exception as e:
+        logger.debug(f"background checkpoint of {key} skipped: {e}")
+
+
 class _FastStmt:
     """A write statement compiled ONCE, executed with positional parameters.
 
@@ -1625,6 +1799,7 @@ def _try_inline_write(db_path: Path, stmt: _FastStmt, params: tuple):
     except Exception as e:
         _rollback_quietly(dbapi)
         raise _wrap_db_error(e, "COMMIT", None, stmt.dialect) from e
+    _after_commit(db_path, dbapi)
     return rowcount
 
 
@@ -1756,6 +1931,7 @@ async def _drain_writes(queue: _WriteQueue, db_path: Path, lock: asyncio.Lock) -
                     _rollback_quietly(dbapi)
                     err = _wrap_db_error(e, None, None, writer.dialect)
                     outcomes = [(None, err)] * len(batch)
+                _after_commit(db_path, dbapi)
                 if writer in _shared_fsync_writers:
                     # Committed, not yet durable: the callers hear back after the
                     # fsync, while this loop already commits the next group.
@@ -2686,7 +2862,9 @@ class AsyncDB(Generic[SchemaType]):
         Point writes still queued on this loop for the file are committed
         first, and the fsyncs durable commits are waiting for are run:
         disposing the writer under a group in flight would fail writes whose
-        callers are still waiting for them.
+        callers are still waiting for them. A checkpoint under way is waited for
+        too. The rest runs in a thread: it fsyncs, and it can wait for another
+        process inside SQLite.
         """
         key = str(self.db_path)
         with contextlib.suppress(RuntimeError):          # no running loop
@@ -2696,6 +2874,9 @@ class AsyncDB(Generic[SchemaType]):
             rounds = _db_loop_state()["fsyncs"].pop(key, None)
             if rounds is not None and rounds.task is not None:
                 await asyncio.wait((rounds.task,))
+            cp = _db_loop_state()["checkpoints"].pop(key, None)
+            if cp is not None and cp.task is not None:
+                await asyncio.wait((cp.task,))
         self._drop_loop_read_conn()
         with _db_state_guard:
             pair = _engines_by_path.pop(key, None)
@@ -2713,30 +2894,38 @@ class AsyncDB(Generic[SchemaType]):
             marker = _engine_markers.get(engine)
             if marker is not None:
                 marker.disposed = True
-        try:
-            with writer.connect() as conn:
-                conn.execute(text("PRAGMA optimize"))
-        except Exception as e:
-            logger.debug(f"close(): PRAGMA optimize skipped: {e}")
-        for engine in (reader, writer):
+
+        def _teardown() -> None:
             try:
-                engine.dispose()
-            except Exception:
-                pass
-        # The checkpoint runs LAST, on a connection of its own, because
-        # `wal_checkpoint(TRUNCATE)` needs every other connection to the file
-        # closed — and both pools were still holding theirs. It has been failing
-        # this whole time, logging "database table is locked" at DEBUG (i.e.
-        # nowhere) and leaving the -wal file to carry across restarts instead of
-        # folding back into the database. Cheap to do right, invisible when wrong.
-        try:
-            raw = sqlite3.connect(str(self.db_path), timeout=5.0)
+                with writer.connect() as conn:
+                    conn.execute(text("PRAGMA optimize"))
+            except Exception as e:
+                logger.debug(f"close(): PRAGMA optimize skipped: {e}")
+            for engine in (reader, writer):
+                try:
+                    engine.dispose()
+                except Exception:
+                    pass
+            # The checkpoint runs LAST, on a connection of its own, because
+            # `wal_checkpoint(TRUNCATE)` needs every other connection to the
+            # file closed — and both pools were still holding theirs. It has
+            # been failing this whole time, logging "database table is locked"
+            # at DEBUG (i.e. nowhere) and leaving the -wal file to carry across
+            # restarts instead of folding back into the database. Cheap to do
+            # right, invisible when wrong.
             try:
-                raw.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            finally:
-                raw.close()
-        except Exception as e:
-            logger.debug(f"close(): wal_checkpoint skipped: {e}")
+                raw = sqlite3.connect(str(self.db_path), timeout=5.0)
+                try:
+                    raw.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                finally:
+                    raw.close()
+            except Exception as e:
+                logger.debug(f"close(): wal_checkpoint skipped: {e}")
+
+        try:
+            await _thread_holding_writer(_teardown)
+        except RuntimeError:
+            _teardown()                 # interpreter exiting (atexit): no new threads
 
     async def checkpoint(self, mode: str = "PASSIVE") -> tuple[int, int, int]:
         """Run `PRAGMA wal_checkpoint(<mode>)`. Returns (busy, log, checkpointed).
@@ -2805,9 +2994,9 @@ class AsyncDB(Generic[SchemaType]):
         The lock is waited for on the loop (`_open_write`), the transaction
         then handed to SQLAlchemy, which commits on a clean exit and rolls back
         on an exception — as `writer.begin()` did. A durable COMMIT runs in a
-        thread, so a disk wait (its own fsync, or a checkpoint's) leaves the
-        loop; on a WAL file the commit's own fsync is shared, and waited for
-        by `transaction()` once the lock is released.
+        thread, so a wait for the disk leaves the loop; on a WAL file the
+        commit's own fsync is shared, and waited for by `transaction()` once
+        the lock is released.
         """
         deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
         writer, dbapi = await _open_write(self.db_path, deadline)
@@ -2836,6 +3025,7 @@ class AsyncDB(Generic[SchemaType]):
                     await _thread_holding_writer(trans.commit)
                 else:
                     trans.commit()
+            _after_commit(self.db_path, dbapi)
         finally:
             conn.close()
 
@@ -3201,8 +3391,11 @@ class AsyncDB(Generic[SchemaType]):
 
             try:
                 if in_thread or _is_durable(writer):
-                    return await _thread_holding_writer(_run)
-                return _run()
+                    result = await _thread_holding_writer(_run)
+                else:
+                    result = _run()
+                _after_commit(self.db_path, dbapi)
+                return result
             finally:
                 if id(dbapi) in _pre_begun:       # SQLAlchemy never took it over
                     _pre_begun.discard(id(dbapi))
