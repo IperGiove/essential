@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.21.0 — 2026-12-19
 
 ### WAL checkpoints no longer run on the event loop, and the WAL stays short
 
