@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.22.0 — 2026-12-21
 
 ### Processes that write to the same file queue for it
 
