@@ -187,6 +187,9 @@ print(await db.list_migrations())
   compiled once per shape on the raw sqlite3 connection (~10x less CPU than
   going through SQLAlchemy's compiler each time). Errors are still
   SQLAlchemy's (`IntegrityError`, `OperationalError`, `StatementError`).
+  Inside `transaction()` they do the same with `conn=`, until the block uses
+  the connection for anything else (`execute(text(...))`, a batch): then
+  SQLAlchemy takes over the same transaction, at about twice the time.
 - Group commit: a point write that finds the writer busy queues, and
   everything queued for the file meanwhile is committed as ONE transaction.
   Each write runs in its own SAVEPOINT, so a constraint violation fails that
@@ -202,11 +205,17 @@ print(await db.list_migrations())
   fsync, readers can already see a commit that is not on disk yet. All
   AsyncDBs on one file must agree, before the file's first use.
 - WAL checkpoints run in a thread, not inside a COMMIT on the event loop, each
-  time the WAL reaches 1000 pages (~4 MB). Writers, of this and every other
+  time the WAL reaches 4000 pages (~16 MB). Writers, of this and every other
   process, wait while one runs (~10-30 ms); reads and the event loop do not.
-  Nobody writing meanwhile is what lets the WAL start over: it stays a few MB
-  however many processes write, unless a read transaction is left open.
-  `close()` runs its final checkpoint in a thread too.
+  Nobody writing meanwhile is what lets the WAL start over: it stays about
+  that long however many processes write, unless a read transaction is left
+  open. `close()` runs its final checkpoint in a thread too.
+- Under `"NORMAL"` the WAL is also fsynced every 1000 pages, in a thread and
+  with nobody waiting. A power cut undoes what was committed after the last
+  fsync: under full load a few hundred small transactions, with little to write
+  whatever Linux had not flushed by itself yet (~30 s by default). A process
+  that dies, `kill -9` included, loses nothing in either mode. Copying a
+  database in use means copying its `-wal` too, or using SQLite's backup.
 - `update_many` / `delete_many` with a filter no index can bound run in a
   thread, like unbounded reads; batches always do.
 - `get_by_id`, and a bounded `find` (a LIMIT, or a filter on a key or an

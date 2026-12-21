@@ -21,7 +21,10 @@ SQLite-specific concerns kept custom:
   - Per-event-loop engine registry (a single AsyncDB instance survives
     multiple `asyncio.run()` calls without `bound to a different event loop`)
   - WAL checkpoints in a thread, under the write lock, instead of inside a
-    COMMIT on the event loop (`_run_checkpoint`)
+    COMMIT on the event loop (`_run_checkpoint`), and fsyncs of the WAL
+    between them (`_sync_wal`)
+  - `transaction()` runs point writes on the sqlite3 connection, and brings in
+    SQLAlchemy's for anything else (`_TransactionConn`)
   - PRAGMA optimize + wal_checkpoint(TRUNCATE) on close, in a thread too
   - Two-engine model: StaticPool writer (single conn; lock pre-serialises)
     + pooled reader (pool_size=4 for concurrent WAL reads)
@@ -421,6 +424,65 @@ class _AwaitableConn:
 
     def __getattr__(self, name):
         return getattr(self._conn, name)
+
+
+_LOST = "this transaction was rolled back after an earlier error"
+
+
+class _TransactionConn(_AwaitableConn):
+    """The connection of a write `transaction()`: SQLAlchemy's only if asked for.
+
+    `BEGIN IMMEDIATE` has already run on the sqlite3 connection. Point writes
+    (`save`, `update_fields`, `delete` with `conn=`) run on it directly, with
+    the statements and the type conversion they have outside a transaction
+    (`_FastStmt`, `_run_on`). SQLAlchemy's Connection and Transaction objects
+    cost as much as the writes themselves, all of it under the write lock:
+    measured, one trade took 159 µs with them and 90 without.
+
+    Anything else (`execute(text(...))`, a batch, any other attribute) goes
+    through `_conn`: a SQLAlchemy Connection made on first use, over the same
+    sqlite3 connection and the same open transaction. From then on the point
+    writes use it as well, so it knows of everything that happens on it.
+    """
+
+    __slots__ = ("_writer", "_dbapi", "_sa", "_trans", "_lost")
+
+    def __init__(self, writer: Engine, dbapi: sqlite3.Connection):
+        self._writer = writer
+        # None once SQLAlchemy has taken over, or the transaction is over: a
+        # late `save(conn=)` must not land in somebody else's.
+        self._dbapi: Optional[sqlite3.Connection] = dbapi
+        self._sa: Optional[Connection] = None
+        self._trans = None
+        # SQLite rolled the transaction back by itself, as it does on some
+        # errors (a full disk). What the block still writes would commit on its
+        # own, and `save()` may have swallowed the error: nothing runs any more,
+        # and the block ends in an error.
+        self._lost = False
+
+    @property
+    def _conn(self) -> Connection:
+        if self._lost:
+            raise sa_exc.ResourceClosedError(_LOST)
+        if self._sa is None:
+            if self._dbapi is None:
+                raise sa_exc.ResourceClosedError("This Connection is closed")
+            dbapi, self._dbapi = self._dbapi, None
+            _pre_begun.add(id(dbapi))
+            try:
+                conn = self._writer.connect()
+                try:
+                    self._trans = conn.begin()      # takes over the open transaction
+                except BaseException:
+                    conn.close()
+                    raise
+            except BaseException:
+                self._lost = True       # closing it rolls the transaction back
+                raise
+            finally:
+                _pre_begun.discard(id(dbapi))
+            self._sa = conn
+        return self._sa
 
 
 ConnLike = Union[Connection, _AwaitableConn]
@@ -1335,6 +1397,13 @@ def _rollback_quietly(dbapi) -> None:
         pass
 
 
+def _in_transaction(dbapi) -> bool:
+    try:
+        return dbapi.in_transaction
+    except sqlite3.Error:               # closed under us
+        return False
+
+
 def _wrap_db_error(exc: BaseException, statement: Optional[str], params, dialect):
     """The exception SQLAlchemy would have raised for `exc` on `statement`.
 
@@ -1777,8 +1846,8 @@ async def _thread_holding_writer(fn, *args):
 # measured, ~20 stalls a second of 10 to 26 ms each under steady writes.
 #
 # So the writer's automatic checkpoint is moved out of the way (a backstop, see
-# `_CHECKPOINT_BACKSTOP`) and esuls starts one at the same length of the WAL,
-# in a thread, HOLDING THE FILE'S WRITE LOCK: writers queue as they do behind
+# `_CHECKPOINT_BACKSTOP`) and esuls starts its own, in a thread, HOLDING THE
+# FILE'S WRITE LOCK: writers queue as they do behind
 # any other write, reads and everything else go on. Running it beside the
 # writers instead would be faster, and is rejected for two reasons:
 #
@@ -1788,9 +1857,21 @@ async def _thread_holding_writer(fn, *args):
 #     write lock no process can commit, so it cannot happen.
 #   * under steady writes there would always be pages it had not copied yet, so
 #     the WAL could never start over and would grow without limit.
+#
+# Under synchronous=NORMAL a checkpoint does one more thing: it is the only
+# moment SQLite fsyncs the WAL, so a power cut undoes the transactions
+# confirmed since the last one. That is why the two lengths below are apart:
+# checkpoints are rare, because they stop the writers, and the WAL goes to the
+# disk as often as ever, in a thread and WITHOUT the write lock (`_sync_wal`).
+# Measured, 64 tasks writing trades: at most 372 of them at risk with both at
+# 1000 pages, 1,285 with both at 4000, 394 like this. synchronous=FULL needs
+# none of it: there every commit waits for its own fsync.
 
-# Pages in the WAL that start a checkpoint: SQLite's own default, ~4 MB.
-_CHECKPOINT_FRAMES = 1000
+# Pages in the WAL that start a checkpoint, ~16 MB. SQLite's default is 1000;
+# up to 4062 pages a reader finds one in the WAL with a single lookup.
+_CHECKPOINT_FRAMES = 4000
+# Pages added to the WAL that start an fsync of it, under synchronous=NORMAL.
+_SYNC_FRAMES = 1000
 # The writer still checkpoints by itself, inside the COMMIT, past this many
 # pages (~40 MB). It takes a background checkpoint that never gets to run, as
 # under `for x in xs: await db.save(x)`: point writes complete without giving
@@ -1813,8 +1894,34 @@ class _Checkpoints:
         self.last: "tuple[Optional[bytes], int]" = (None, 0)
 
 
+class _WalSync:
+    """The background fsyncs of one file's WAL, in this process.
+
+    Not per event loop: with an `asyncio.run()` around each write, every new
+    loop would find a WAL it knows nothing about and fsync it again.
+    """
+    __slots__ = ("thread", "done")
+
+    def __init__(self):
+        self.thread: "Optional[threading.Thread]" = None
+        # (salts, pages) of the WAL that the last fsync put on disk.
+        self.done: "tuple[Optional[bytes], int]" = (None, 0)
+
+    def running(self) -> bool:
+        return self.thread is not None and self.thread.is_alive()
+
+
+_wal_syncs: "dict[str, _WalSync]" = {}
+
+
 def _wal_salts_at(path: str, frame: int) -> Optional[bytes]:
-    """The salts of the current WAL if it has reached `frame` pages, else None.
+    """The salts of the current WAL if it has reached `frame` pages, else None."""
+    salts, (reached,) = _wal_reaches(path, frame)
+    return salts if reached else None
+
+
+def _wal_reaches(path: str, *frames: int) -> "tuple[Optional[bytes], list[bool]]":
+    """The salts of the current WAL, and whether it has reached each of `frames` pages.
 
     The size of the -wal file does not tell: SQLite starts over from its
     beginning after a checkpoint and never shrinks it. Every restart changes
@@ -1829,18 +1936,52 @@ def _wal_salts_at(path: str, frame: int) -> Optional[bytes]:
         with open(path + "-wal", "rb", buffering=0) as f:
             header = f.read(32)
             if len(header) < 32:
-                return None
+                return None, [False] * len(frames)
             page_size = int.from_bytes(header[8:12], "big")
-            f.seek(32 + (frame - 1) * (24 + page_size))
-            frame_header = f.read(24)
+            salts = header[16:24]
+            reached = []
+            for frame in frames:
+                f.seek(32 + (frame - 1) * (24 + page_size))
+                reached.append(f.read(24)[8:16] == salts)
+            return salts, reached
     except OSError:
-        return None                     # no WAL
-    salts = header[16:24]
-    return salts if frame_header[8:16] == salts else None
+        return None, [False] * len(frames)      # no WAL
+
+
+def _sync_wal(sync: _WalSync, path: str, salts: bytes, pages: int) -> None:
+    """In a thread: put the WAL on disk, at least its first `pages` pages.
+
+    Best effort, as the checkpoint is, which fsyncs the WAL again. A failure is
+    tried again at the next look.
+    """
+    try:
+        _fsync_wal(path, sync.done[0] is None)
+        sync.done = (salts, pages)
+    except Exception as e:
+        logger.debug(f"background fsync of {path}-wal failed: {e}")
+
+
+def _start_sync(sync: _WalSync, path: str, salts: bytes, pages: int) -> None:
+    """Start `_sync_wal` for a WAL that has reached `pages` pages, or more.
+
+    A thread of its own, for the reasons in `_in_own_thread`, and not a task:
+    `for x in xs: await db.save(x)` never gives the loop back to start one.
+    """
+    while _wal_salts_at(path, pages + _SYNC_FRAMES) == salts:
+        pages += _SYNC_FRAMES
+    thread = threading.Thread(
+        target=_sync_wal, args=(sync, path, salts, pages), name="esuls-wal-sync",
+    )
+    try:
+        thread.start()
+    except RuntimeError:
+        return                          # the interpreter is exiting
+    sync.thread = thread
 
 
 def _after_commit(db_path: Path, dbapi) -> None:
-    """Start a background checkpoint if the commits so far made the WAL long.
+    """Start a background checkpoint, or an fsync of the WAL, if the commits so
+    far made it long enough.
 
     Called on the loop after every commit on the writer connection `dbapi`,
     still under the write lock. It must not fail: the write is committed.
@@ -1856,11 +1997,19 @@ def _after_commit(db_path: Path, dbapi) -> None:
         cp = checkpoints[key] = _Checkpoints()
     if cp.rows is not None and 0 <= rows - cp.rows < _LOOK_EVERY:
         return
-    if cp.task is not None and not cp.task.done():
-        return
     cp.rows = rows
-    salts = _wal_salts_at(key, _CHECKPOINT_FRAMES)
-    if salts is None:
+    sync = _wal_syncs.get(key)
+    if sync is None:
+        sync = _wal_syncs[key] = _WalSync()
+    synced_salts, synced = sync.done
+    salts, (long, unsynced, unsynced_new) = _wal_reaches(
+        key, _CHECKPOINT_FRAMES, synced + _SYNC_FRAMES, _SYNC_FRAMES,
+    )
+    if salts != synced_salts:           # the WAL has started over since
+        synced, unsynced = 0, unsynced_new
+    if unsynced and not sync.running() and not _needs_shared_fsync(db_path):
+        _start_sync(sync, key, salts, synced + _SYNC_FRAMES)
+    if not long or (cp.task is not None and not cp.task.done()):
         return
     # The same WAL the last checkpoint left: a reader on an old snapshot keeps
     # it from starting over. Wait for as many new pages, not for every commit.
@@ -3153,6 +3302,7 @@ class AsyncDB(Generic[SchemaType]):
         process inside SQLite.
         """
         key = str(self.db_path)
+        sync = _wal_syncs.pop(key, None)
         with contextlib.suppress(RuntimeError):          # no running loop
             queue = _db_loop_state()["queues"].get(key)
             if queue is not None and queue.task is not None:
@@ -3186,6 +3336,8 @@ class AsyncDB(Generic[SchemaType]):
                 marker.disposed = True
 
         def _teardown() -> None:
+            if sync is not None and sync.running():
+                sync.thread.join()      # it has the -wal open
             try:
                 with writer.connect() as conn:
                     conn.execute(text("PRAGMA optimize"))
@@ -3279,52 +3431,57 @@ class AsyncDB(Generic[SchemaType]):
 
     @contextlib.asynccontextmanager
     async def _write_transaction(self):
-        """A SQLAlchemy Connection in a write transaction; the caller holds the lock.
+        """A `_TransactionConn` in a write transaction; the caller holds the lock.
 
-        The lock is waited for on the loop (`_open_write`), the transaction
-        then handed to SQLAlchemy, which commits on a clean exit and rolls back
-        on an exception — as `writer.begin()` did. A durable COMMIT runs in a
+        The lock is waited for on the loop (`_open_write`). The transaction
+        commits on a clean exit and rolls back on an exception, through
+        SQLAlchemy if the caller made it take part. A durable COMMIT runs in a
         thread, so a wait for the disk leaves the loop; on a WAL file the
         commit's own fsync is shared, and waited for by `transaction()` once
         the lock is released.
         """
         deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
         writer, dbapi = await _open_write(self.db_path, deadline)
-        _pre_begun.add(id(dbapi))
-        try:
-            conn = writer.connect()
+        conn = _TransactionConn(writer, dbapi)
+
+        def _commit() -> None:
             try:
-                trans = conn.begin()            # takes over the open transaction
-            except BaseException:
-                conn.close()
-                raise
-        except BaseException:
-            if id(dbapi) in _pre_begun:
-                _pre_begun.discard(id(dbapi))
-                _rollback_quietly(dbapi)
-            raise
+                if conn._lost:                  # a COMMIT would succeed on nothing
+                    raise sqlite3.OperationalError(_LOST)
+                if conn._sa is None:
+                    dbapi.commit()
+                elif conn._trans.is_active:     # else the caller ended it
+                    conn._trans.commit()
+            except sqlite3.Error as e:
+                raise _wrap_db_error(e, "COMMIT", None, writer.dialect) from e
+
         try:
             try:
                 yield conn
-            except BaseException:
-                if trans.is_active:
-                    trans.rollback()
-                raise
-            if trans.is_active:
+                conn._dbapi = None
                 if _is_durable(writer):
-                    await _thread_holding_writer(trans.commit)
+                    await _thread_holding_writer(_commit)
                 else:
-                    trans.commit()
+                    _commit()
+            except BaseException:
+                conn._dbapi = None
+                if conn._sa is None:
+                    _rollback_quietly(dbapi)
+                elif conn._trans.is_active:
+                    conn._trans.rollback()
+                raise
             _after_commit(self.db_path, dbapi)
         finally:
-            conn.close()
+            if conn._sa is not None:
+                conn._sa.close()
 
     @contextlib.asynccontextmanager
     async def transaction(self, read_only: bool = False):
         """Yield a connection whose `execute()` you still `await`.
 
-        - Writer (`read_only=False`): wrapped in `engine.begin()` — autocommit
-          on clean exit, rollback on exception.
+        - Writer (`read_only=False`): commits on a clean exit, rolls back on
+          an exception. A block made of `save`, `update_fields` and `delete`
+          with `conn=` is the fastest: see `_TransactionConn`.
         - Reader (`read_only=True`): `engine.connect()` — no BEGIN, no COMMIT,
           no rollback. SQLite's deferred isolation makes BEGIN unnecessary
           for SELECT-only sequences.
@@ -3383,7 +3540,7 @@ class AsyncDB(Generic[SchemaType]):
                     state["lock_owners"][key] = asyncio.current_task()
                     try:
                         async with self._write_transaction() as conn:
-                            yield _AwaitableConn(conn)
+                            yield conn
                         ticket = _ticket_after_commit(self.db_path)
                     finally:
                         state["lock_owners"].pop(key, None)
@@ -3724,6 +3881,37 @@ class AsyncDB(Generic[SchemaType]):
             queue.task = loop.create_task(_drain_writes(queue, self.db_path, lock))
         return await fut
 
+    def _run_on(self, conn: "ConnLike", stmt_for, values: Dict[str, Any]) -> int:
+        """A point write on the caller's connection; returns its rowcount.
+
+        `stmt_for(dialect)` gives the `_FastStmt`. In a `transaction()` that
+        SQLAlchemy has no part in, it runs on the sqlite3 connection itself,
+        and its errors are the ones SQLAlchemy would have raised.
+        """
+        ours = isinstance(conn, _TransactionConn)
+        dbapi = conn._dbapi if ours else None
+        if dbapi is None:
+            raw = _raw_conn(conn)
+            stmt = stmt_for(raw.dialect)
+            params = stmt.bind(values)
+            dbapi = raw.connection.dbapi_connection
+            was_open = _in_transaction(dbapi)
+            try:
+                return raw.exec_driver_sql(stmt.sql, params).rowcount
+            except sa_exc.DBAPIError:
+                if ours and was_open and not _in_transaction(dbapi):
+                    conn._lost = True
+                raise
+        stmt = stmt_for(conn._writer.dialect)
+        params = stmt.bind(values)
+        try:
+            return dbapi.execute(stmt.sql, params).rowcount
+        except Exception as e:
+            conn._lost = not _in_transaction(dbapi)
+            if conn._lost:
+                conn._dbapi = None
+            raise _wrap_db_error(e, stmt.sql, params, stmt.dialect) from e
+
     def _writer_dialect(self):
         return (self._engines or _get_engines(self.db_path))[0].dialect
 
@@ -3962,9 +4150,8 @@ class AsyncDB(Generic[SchemaType]):
             # also run on their conn so the DDL is atomic with the rest.
             try:
                 await self._ensure_schema_initialized(conn)
-                raw = _raw_conn(conn)
-                stmt = self._fast_upsert(conflict_target, row, raw.dialect)
-                raw.exec_driver_sql(stmt.sql, stmt.bind(row))
+                self._run_on(conn, functools.partial(
+                    self._fast_upsert, conflict_target, row), row)
                 return True
             except (sa_exc.SQLAlchemyError, sqlite3.Error) as e:
                 if skip_errors:
@@ -4495,9 +4682,7 @@ class AsyncDB(Generic[SchemaType]):
         """
         if conn is not None:
             await self._ensure_schema_initialized(conn)
-            raw = _raw_conn(conn)
-            stmt = self._fast_delete(raw.dialect)
-            return raw.exec_driver_sql(stmt.sql, stmt.bind({_PK_BIND: record_id})).rowcount > 0
+            return self._run_on(conn, self._fast_delete, {_PK_BIND: record_id}) > 0
 
         await self._ensure_engines()
         stmt = self._fast_delete(self._writer_dialect())
@@ -4559,9 +4744,8 @@ class AsyncDB(Generic[SchemaType]):
 
         if conn is not None:
             await self._ensure_schema_initialized(conn)
-            raw = _raw_conn(conn)
-            stmt = self._fast_update(values, raw.dialect)
-            return raw.exec_driver_sql(stmt.sql, stmt.bind(params)).rowcount > 0
+            return self._run_on(
+                conn, functools.partial(self._fast_update, values), params) > 0
 
         await self._ensure_engines()
         stmt = self._fast_update(values, self._writer_dialect())

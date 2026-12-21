@@ -1,5 +1,50 @@
 # Changelog
 
+## Unreleased
+
+### Transactions take about half the time under the lock
+
+`save`, `update_fields` and `delete` with `conn=` now run on the sqlite3
+connection itself inside `transaction()`, as they already did outside one.
+SQLAlchemy still defines the tables, compiles the SQL (once per shape) and
+converts every value, so what is stored does not change, and errors are still
+its own. What is gone is a Connection and a Transaction object per block, which
+cost as much as the writes. A block that uses the connection for anything else
+(`execute(text(...))`, a batch, a savepoint) gets SQLAlchemy's at that point, on
+the same transaction, and costs what it did.
+
+### Fewer checkpoints, with the WAL on disk as often as before
+
+A checkpoint stops the writers. It now starts at 4000 pages of WAL (~16 MB)
+instead of 1000. Under `synchronous="NORMAL"` it was also the only moment the WAL
+was fsynced, so that alone would have let a power cut undo 3-4 times as many
+transactions. The WAL is therefore fsynced every 1000 pages on its own, in a
+thread, while writes go on.
+
+Python 3.14.7, SQLite 3.53.1, the two versions run alternately, one trade (2
+balances + 1 row) per transaction, 3 seconds per run:
+
+| | 0.22.0 | now |
+|---|---|---|
+| NORMAL, 8 processes × 16 tasks | 5,167–5,320 /s | 9,391–9,468 /s |
+| slowest 1% | 113–119 ms | 89–100 ms |
+| FULL, 8 processes × 16 tasks | 3,156–3,185 /s | 4,340–4,434 /s |
+| slowest 1% | 58–64 ms | 42–60 ms |
+| NORMAL, 2 processes × 16 tasks | 5,388–5,428 /s | 8,703–9,171 /s |
+| NORMAL, 1 process × 128 tasks | 6,644–6,681 /s | 10,708–10,878 /s |
+| FULL, 1 process × 128 tasks | 4,173–4,266 /s | 6,219–6,339 /s |
+| NORMAL, one process at full load: confirmed trades a power cut could undo, at most | 361–372 | 387–412 |
+
+Reads cost the same with the longer WAL.
+
+### Fixed: a transaction SQLite had given up could be reported as committed
+
+On some errors, such as a full disk, SQLite rolls the whole transaction back by
+itself. With `skip_errors=True`, the default, `save(conn=)` returned False and
+the block went on: the writes before the error were gone, those after it were
+committed one by one, and `transaction()` ended without an error. Now nothing
+more runs in that block, and it ends in an `OperationalError`.
+
 ## 0.22.0 — 2026-12-21
 
 ### Processes that write to the same file queue for it
