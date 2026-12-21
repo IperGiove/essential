@@ -11,7 +11,7 @@ name = "esuls"
 version = "0.21.0"
 description = "Utility library for async database operations, HTTP requests, and parallel execution"
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.14.7"
 authors = [
     {name = "IperGiove", email = "ipergiove@gmail.com"}
 ]
@@ -71,6 +71,13 @@ dev = [
     "pytest-asyncio>=0.24",
     "pytest-cov>=5.0",
 ]
+
+# uv's own builds of Python, never the system's: they carry their SQLite with
+# them (3.53.1 in the 3.14.7 pinned by .python-version), while a distribution's
+# Python uses the system library. Fedora's 3.14.8 runs on SQLite 3.51.2, which
+# still has the WAL-reset bug (https://sqlite.org/wal.html#walresetbug).
+[tool.uv]
+python-preference = "only-managed"
 
 [project.urls]
 Homepage = "https://github.com/ipergiove/esuls"

@@ -9,6 +9,7 @@ SQLite-specific concerns kept custom:
   - Write serialisation lock (SQLite is single-writer)
   - The wait for another process's write lock runs on the event loop
     (writer `busy_timeout=0` + `_begin_immediate`), with a 30 s deadline
+  - Processes writing to one file queue for it in the kernel (`_Turn`)
   - Point writes on precompiled statements, committed in groups when they
     queue (`_FastStmt`, `_drain_writes`); `synchronous` NORMAL or FULL,
     FULL fsyncing the WAL once per group of commits (`_durability_ticket`)
@@ -44,6 +45,8 @@ import os
 import random
 import re
 import sqlite3
+import struct
+import sys
 import threading
 import types
 import uuid
@@ -53,6 +56,7 @@ from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from datetime import date, datetime, time, timezone
 from decimal import Decimal
 from pathlib import Path
+from time import monotonic
 from typing import (
     Any, AsyncIterator, Awaitable, Callable, Dict, Generic, List, Optional,
     Tuple, Type, TypeVar, Union, get_type_hints,
@@ -356,7 +360,7 @@ def _db_loop_state() -> dict:
     """Return per-loop lock state.
 
     Keys:
-      - "locks"            dict[str, asyncio.Lock]   per-db-path write lock
+      - "locks"            dict[str, _WriteLock]     per-db-path write lock
       - "lock_owners"      dict[str, asyncio.Task]   task inside `transaction()`
       - "queues"           dict[str, _WriteQueue]    per-db-path point writes
       - "schema_init_lock" asyncio.Lock              serialises schema init
@@ -1347,6 +1351,266 @@ def _wrap_db_error(exc: BaseException, statement: Optional[str], params, dialect
     )
 
 
+# ─── processes take turns ────────────────────────────────────────────────
+#
+# SQLite has no queue: whoever finds the file locked can only try again later,
+# and a process with more writes to do frees it for ~50 µs at a time. Trying
+# seldom keeps missing that moment (0.21.0, 8 processes x 16 tasks: one process
+# committed 38 trades in 4 s, another 4,250); trying often burns CPU.
+#
+# So the processes queue in the kernel, on two locks of their own. They are
+# taken on the -wal, where SQLite locks nothing, at offsets no WAL reaches:
+#
+#   * _TURN is held by the process that is writing;
+#   * _NEXT by the one that comes after it, asleep until _TURN is free. The
+#     others sleep on _NEXT, and Linux wakes them in order of arrival.
+#
+# A process keeps its turn for as long as it has writes ready, up to
+# `_TURN_SECONDS`, and for two more steps of its event loop after the last one,
+# in case another follows. Then it looks whether somebody holds _NEXT: if so it
+# goes to the back of the queue, if not it goes on. Waiting costs no CPU, and taking a
+# turn nobody wants costs ~1 µs.
+#
+# This is only good manners, not what keeps the data safe: that is still
+# `BEGIN IMMEDIATE`. A process that does not queue (an older esuls, the sqlite3
+# shell) is met there, by `_retry_while_busy`, and a turn that does not come is
+# not waited for forever (`_TURN_PATIENCE`). The kernel frees both locks when
+# their process dies.
+#
+# They are OFD locks, owned by the open file and not by the process: the plain
+# POSIX ones would be dropped whenever this process closes any descriptor of
+# the -wal, as `_wal_salts_at` does. Only Linux has them, with this layout of
+# `struct flock`; elsewhere every turn is free and processes meet at `BEGIN`.
+try:
+    import fcntl
+    _TURNS = sys.platform == "linux" and struct.calcsize("P") == 8
+except ImportError:                     # pragma: no cover  (Windows)
+    _TURNS = False
+
+# The kernel's numbers (asm-generic/fcntl.h), not `fcntl.F_OFD_*`: uv's builds of
+# Python are compiled against headers older than these locks and lack the names.
+_OFD_GETLK, _OFD_SETLK, _OFD_SETLKW = 36, 37, 38
+
+# How long a process goes on writing while others wait. Each change of process
+# costs ~0.5 ms or more: the new one starts from an empty page cache.
+_TURN_SECONDS = 0.010
+# Without a turn for this long, try `BEGIN IMMEDIATE` all the same, and again
+# each time it passes: the process whose turn it is may be stuck between two
+# writes, with the file free.
+_TURN_PATIENCE = 0.1
+# A turn that arrives while the event loop is stuck is passed on after this.
+_TURN_ANSWER = 0.1
+
+
+def _flock(kind: str, offset: int) -> bytes:
+    """A `struct flock` on one byte; l_pid must be 0 for an OFD lock."""
+    return struct.pack("hhqqi4x", getattr(fcntl, kind), os.SEEK_SET, offset, 1, 0)
+
+
+if _TURNS:
+    _TAKE_TURN, _FREE_TURN = _flock("F_WRLCK", 1 << 60), _flock("F_UNLCK", 1 << 60)
+    _TAKE_NEXT, _FREE_NEXT = (
+        _flock("F_WRLCK", (1 << 60) + 1), _flock("F_UNLCK", (1 << 60) + 1)
+    )
+
+
+class _Turn:
+    """One event loop's place in the queue of processes writing to a file.
+
+    Every method runs on the loop, except `_line_up`.
+    """
+    __slots__ = ("path", "fd", "held", "since", "line", "_writer", "_close", "__weakref__")
+
+    def __init__(self, path: str):
+        self.path = path
+        self.fd: Optional[int] = None
+        self.held = False
+        self.since = 0.0                # when the current turn began
+        self.line: "Optional[asyncio.Future]" = None    # pending while queued
+        self._writer: Callable[[], Optional[Engine]] = lambda: None
+        self._close: Callable[[], Any] = lambda: None
+
+    def _open(self, writer: Engine) -> None:
+        """(Re)open the -wal. It lives as long as the writer's connection does."""
+        self.close()
+        try:
+            self.fd = os.open(self.path + "-wal", os.O_RDWR | os.O_CLOEXEC)
+        except OSError:
+            return                      # not there yet, or not a WAL file
+        self._writer = weakref.ref(writer)
+        self._close = weakref.finalize(self, os.close, self.fd)
+        _open_turns.add(self)
+
+    def close(self) -> None:
+        """Let the file go, unless it is in use; then the next writer does."""
+        if self.held or self.line is not None:
+            return
+        self._close()
+        self.fd = None
+
+    def take(self, writer: Engine) -> bool:
+        """Take the turn if nobody is ahead; False means `queue()` for it."""
+        if self.held or not _TURNS:
+            return True
+        if self.line is not None:
+            return False
+        if self.fd is None or self._writer() is not writer:
+            self._open(writer)
+            if self.fd is None:
+                return True
+        try:
+            now = monotonic()
+            if now - self.since > _TURN_SECONDS:
+                ahead = fcntl.fcntl(self.fd, _OFD_GETLK, _TAKE_NEXT)
+                if ahead[:2] != _FREE_NEXT[:2]:
+                    return False
+                self.since = now
+            fcntl.fcntl(self.fd, _OFD_SETLK, _TAKE_TURN)
+        except BlockingIOError:
+            return False
+        except OSError:                 # a file system without these locks
+            return True
+        self.held = True
+        return True
+
+    def expired(self) -> bool:
+        return monotonic() - self.since > _TURN_SECONDS
+
+    def end(self) -> None:
+        if self.held:
+            self.held = False
+            with contextlib.suppress(OSError):
+                fcntl.fcntl(self.fd, _OFD_SETLK, _FREE_TURN)
+
+    async def queue(self, lock: "_WriteLock", timeout: float) -> None:
+        """Wait for the turn, at most `timeout`; `held` tells if it came.
+
+        A caller that gives up leaves the place in the queue to the next one.
+        """
+        if self.line is None:
+            loop = asyncio.get_running_loop()
+            self.line = loop.create_future()
+            # Daemon: it sleeps in the kernel until another process is done,
+            # and this one must be able to exit meanwhile.
+            threading.Thread(
+                target=self._line_up, args=(loop, self.line, lock),
+                name="esuls-turn", daemon=True,
+            ).start()
+        await asyncio.wait((self.line,), timeout=timeout)
+
+    def _line_up(self, loop, line: "asyncio.Future", lock: "_WriteLock") -> None:
+        """In a thread: sleep until the turn is ours, then tell the loop."""
+        got = False
+        try:
+            fcntl.fcntl(self.fd, _OFD_SETLKW, _TAKE_NEXT)
+            try:
+                fcntl.fcntl(self.fd, _OFD_SETLKW, _TAKE_TURN)
+                got = True
+            finally:
+                fcntl.fcntl(self.fd, _OFD_SETLK, _FREE_NEXT)
+        except OSError as e:
+            logger.debug(f"no turn on {self.path}: {e}")
+        mutex, answered = threading.Lock(), threading.Event()
+
+        def _arrived() -> None:
+            with mutex:
+                answered.set()
+                self.held, self.since = got, monotonic()
+            self.line = None
+            if not line.done():
+                line.set_result(None)
+            lock.settle()               # whoever wanted it may have given up
+
+        try:
+            loop.call_soon_threadsafe(_arrived)
+            answered.wait(_TURN_ANSWER)
+        except RuntimeError:
+            pass                        # the loop is closed
+        with mutex:
+            if got and not answered.is_set():
+                got = False
+                fcntl.fcntl(self.fd, _OFD_SETLK, _FREE_TURN)
+
+
+_open_turns: "weakref.WeakSet[_Turn]" = weakref.WeakSet()
+
+
+def _leave_turns_to_the_parent() -> None:
+    """In a forked child: an inherited descriptor would keep the parent's turn
+    taken after the parent's death."""
+    for turn in list(_open_turns):
+        turn._close()
+        turn.fd, turn.held, turn.line = None, False, None
+
+
+if _TURNS:
+    os.register_at_fork(after_in_child=_leave_turns_to_the_parent)
+
+
+class _WriteLock(asyncio.Lock):
+    """The write lock of one file in one event loop, and its turn among processes.
+
+    The turn is taken by `_begin_immediate`, under this lock, and outlives it
+    while more writes are ready here: handing the file to another process after
+    each one would cost more than the writes.
+    """
+
+    def __init__(self, path: str):
+        super().__init__()
+        self.turn = _Turn(path)
+        self.waiting = 0
+        self._lingering = False
+        self._idle_steps = 0
+        self.pending: "collections.deque" = collections.deque()     # `_WriteQueue`'s
+
+    async def acquire(self) -> bool:
+        self.waiting += 1
+        try:
+            return await super().acquire()
+        finally:
+            self.waiting -= 1
+            self.settle()               # cancelled: it may have been the last one
+
+    def release(self) -> None:
+        super().release()
+        self.settle()
+
+    def settle(self) -> None:
+        """End the turn if it is over, or if nobody here is writing or about to.
+
+        "About to" includes the next two steps of the loop, enough for a task
+        that yields with `sleep(0)`: writing one transaction after the other, it
+        would change process at each.
+        """
+        if not self.turn.held or self.locked():
+            return
+        if self.turn.expired():
+            self.turn.end()
+        elif not (self.waiting or self.pending):
+            self._idle_steps = 0
+            if not self._lingering:
+                self._lingering = True
+                asyncio.get_running_loop().call_soon(self._linger)
+
+    def _linger(self) -> None:
+        self._lingering = False
+        if self.locked() or self.waiting or self.pending:
+            return                      # their `release()` settles it
+        self._idle_steps += 1
+        if self._idle_steps < 2:
+            self._lingering = True
+            asyncio.get_running_loop().call_soon(self._linger)
+        else:
+            self.turn.end()
+
+
+def _write_lock(state: dict, key: str) -> _WriteLock:
+    lock = state["locks"].get(key)
+    if lock is None:
+        lock = state["locks"][key] = _WriteLock(key)
+    return lock
+
+
 async def _retry_while_busy(attempt: Callable[[], Any], deadline: float) -> Any:
     """Run `attempt()` until SQLite stops answering "busy", pausing ON THE LOOP.
 
@@ -1370,14 +1634,30 @@ async def _retry_while_busy(attempt: Callable[[], Any], deadline: float) -> Any:
             step += 1
 
 
-async def _begin_immediate(dbapi, deadline: float) -> None:
+async def _begin_immediate(
+    db_path: Path, writer: Engine, dbapi, deadline: float,
+) -> None:
     """`BEGIN IMMEDIATE` on the writer, waiting for the lock ON THE LOOP.
 
     The writer runs with `busy_timeout=0`, so a lock held by another process
-    fails at once instead of freezing the loop for up to 30 s; the wait
-    happens here, in `asyncio.sleep`, on SQLite's own schedule of pauses —
-    30 s in total, see `_retry_while_busy`.
+    fails at once instead of freezing the loop for up to 30 s. The wait happens
+    here, 30 s in total: first for this process's turn (`_Turn`), then, if the
+    file is locked by somebody who does not take turns, in `_retry_while_busy`.
+
+    The caller holds the file's `_WriteLock`, whose release ends the turn.
     """
+    loop = asyncio.get_running_loop()
+    lock = _write_lock(_db_loop_state(), str(db_path))
+    while not lock.turn.take(writer):
+        await lock.turn.queue(lock, min(_TURN_PATIENCE, max(0.0, deadline - loop.time())))
+        if lock.turn.held:
+            break
+        try:
+            dbapi.execute("BEGIN IMMEDIATE")
+            return
+        except sqlite3.OperationalError as e:
+            if not _is_sqlite_busy(e) or loop.time() >= deadline:
+                raise
     await _retry_while_busy(lambda: dbapi.execute("BEGIN IMMEDIATE"), deadline)
 
 
@@ -1448,7 +1728,7 @@ async def _open_write(db_path: Path, deadline: float) -> "tuple[Engine, sqlite3.
         writer, _ = _get_engines(db_path)
         dbapi = _writer_dbapi(writer)
         try:
-            await _begin_immediate(dbapi, deadline)
+            await _begin_immediate(db_path, writer, dbapi, deadline)
             return writer, dbapi
         except sqlite3.Error as e:
             if (
@@ -1630,7 +1910,7 @@ async def _run_checkpoint(cp: _Checkpoints, db_path: Path) -> None:
     state = _db_loop_state()
     key = str(db_path)
     loop = asyncio.get_running_loop()
-    lock = state["locks"].setdefault(key, asyncio.Lock())
+    lock = _write_lock(state, key)
     try:
         async with lock:
             with _db_state_guard:
@@ -1638,7 +1918,9 @@ async def _run_checkpoint(cp: _Checkpoints, db_path: Path) -> None:
             if pair is None:
                 return                  # closed meanwhile, and `close()` checkpoints
             dbapi = _writer_dbapi(pair[0])
-            await _begin_immediate(dbapi, loop.time() + _WRITE_LOCK_TIMEOUT)
+            await _begin_immediate(
+                db_path, pair[0], dbapi, loop.time() + _WRITE_LOCK_TIMEOUT
+            )
             try:
                 fut = _in_own_thread(_checkpoint_file, key)
                 cancelled = await _wait_out(fut)
@@ -1765,13 +2047,13 @@ _NOT_NOW = object()
 _PK_BIND = "0pk"
 
 
-def _try_inline_write(db_path: Path, stmt: _FastStmt, params: tuple):
+def _try_inline_write(db_path: Path, lock: _WriteLock, stmt: _FastStmt, params: tuple):
     """The uncontended point write: BEGIN, the statement, COMMIT, right here.
 
     The caller has checked that nothing in this process holds or awaits the
     write lock, and nothing below awaits, so nothing can interleave. Returns
     the rowcount, or `_NOT_NOW` when the write has to queue instead: another
-    process holds the lock, or the write is durable. A durable write waits for
+    process holds the lock or waits for its turn, or the write is durable. A durable write waits for
     the disk anyway, and in the queue it shares its COMMIT with the others:
     measured, committing each one here instead wrote the same pages to the WAL
     once per write, and 64 concurrent writers fell from 7,890 to 4,926/s.
@@ -1780,6 +2062,15 @@ def _try_inline_write(db_path: Path, stmt: _FastStmt, params: tuple):
     if _is_durable(writer):
         return _NOT_NOW
     dbapi = _writer_dbapi(writer)
+    if not lock.turn.take(writer):
+        return _NOT_NOW
+    try:
+        return _inline_write(db_path, writer, dbapi, stmt, params)
+    finally:
+        lock.turn.end()
+
+
+def _inline_write(db_path: Path, writer: Engine, dbapi, stmt: _FastStmt, params: tuple):
     try:
         dbapi.execute("BEGIN IMMEDIATE")
     except sqlite3.Error as e:
@@ -1882,7 +2173,7 @@ def _settle(batch: list, outcomes: list) -> None:
             fut.set_exception(error)
 
 
-async def _drain_writes(queue: _WriteQueue, db_path: Path, lock: asyncio.Lock) -> None:
+async def _drain_writes(queue: _WriteQueue, db_path: Path, lock: _WriteLock) -> None:
     """Commit everything queued for one database file, a group at a time.
 
     A task of its own, not one of the callers': a caller cancelled while its
@@ -1956,6 +2247,7 @@ async def _drain_writes(queue: _WriteQueue, db_path: Path, lock: asyncio.Lock) -
         raise
     finally:
         queue.task = None
+        lock.settle()
 
 
 # ─── schema versioning (tier 2): file-based migrations ────────────────────
@@ -2487,7 +2779,7 @@ class AsyncDB(Generic[SchemaType]):
             except Exception:
                 pass
 
-    async def _get_write_lock(self) -> asyncio.Lock:
+    async def _get_write_lock(self) -> _WriteLock:
         """Return the per-loop, per-db-path write lock.
 
         Still an `asyncio.Lock` and still per-loop, because that is the one
@@ -2498,14 +2790,8 @@ class AsyncDB(Generic[SchemaType]):
         """
         return self._write_lock_in(_db_loop_state())
 
-    def _write_lock_in(self, state: dict) -> asyncio.Lock:
-        locks = state["locks"]
-        key = str(self.db_path)
-        lock = locks.get(key)
-        if lock is None:
-            lock = asyncio.Lock()
-            locks[key] = lock
-        return lock
+    def _write_lock_in(self, state: dict) -> _WriteLock:
+        return _write_lock(state, str(self.db_path))
 
     async def _ensure_engines(self) -> tuple[Engine, Engine]:
         """Get/create the (writer, reader) pair; run schema init if needed."""
@@ -2877,6 +3163,10 @@ class AsyncDB(Generic[SchemaType]):
             cp = _db_loop_state()["checkpoints"].pop(key, None)
             if cp is not None and cp.task is not None:
                 await asyncio.wait((cp.task,))
+            lock = _write_lock(_db_loop_state(), key)
+            if not lock.locked():
+                lock.turn.end()
+            lock.turn.close()
         self._drop_loop_read_conn()
         with _db_state_guard:
             pair = _engines_by_path.pop(key, None)
@@ -3057,8 +3347,8 @@ class AsyncDB(Generic[SchemaType]):
         that had noticed were already doing by hand with their own mutex.
 
         The lock is per PROCESS (per loop, per db path). Across processes the
-        arbiter is SQLite's own file lock, waited for on the event loop
-        (`_begin_immediate`) so a worker blocked by another process keeps
+        arbiter is SQLite's own file lock, queued for (`_Turn`) and waited for
+        on the event loop (`_begin_immediate`) so a worker blocked by another process keeps
         serving everything else. Under `synchronous="FULL"` the block returns
         once its COMMIT is on disk; that fsync is shared with the transactions
         that committed meanwhile, and runs after the lock is released.
@@ -3422,8 +3712,9 @@ class AsyncDB(Generic[SchemaType]):
         queue = state["queues"].get(key)
         if queue is None:
             queue = state["queues"][key] = _WriteQueue()
+            lock.pending = queue.pending
         if queue.task is None and not queue.pending and not lock.locked():
-            result = _try_inline_write(self.db_path, stmt, params)
+            result = _try_inline_write(self.db_path, lock, stmt, params)
             if result is not _NOT_NOW:
                 return result
         loop = asyncio.get_running_loop()

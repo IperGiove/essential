@@ -19,6 +19,12 @@ pip install esuls
 uv pip install esuls
 ```
 
+Python 3.14.7 or later. Prefer uv's own builds (`uv venv --python 3.14.7
+--managed-python`): they carry SQLite 3.53.1 with them, while a distribution's
+Python uses the system's SQLite, and up to 3.51.2 that one can, very rarely,
+corrupt a database ([the WAL-reset bug](https://sqlite.org/wal.html#walresetbug)).
+Check with `python -c "import sqlite3; print(sqlite3.sqlite_version)"`.
+
 ## Usage
 
 ### Parallel Execution
@@ -172,6 +178,11 @@ print(await db.list_migrations())
   job) happens on the event loop, not inside SQLite: the worker keeps
   serving everything else meanwhile. The wait gives up after 30 s in total
   with "database is locked".
+- On 64-bit Linux the processes writing to a file queue for it in order of
+  arrival, asleep in the kernel until their turn (two locks on the `-wal`
+  file). A process with more writes ready goes on for 10 ms, then lets the next
+  one in. Elsewhere, and against programs that do not queue, such as the
+  `sqlite3` shell, a writer tries again after a pause.
 - Point writes — `save`, `update_fields`, `delete` — run a statement
   compiled once per shape on the raw sqlite3 connection (~10x less CPU than
   going through SQLAlchemy's compiler each time). Errors are still

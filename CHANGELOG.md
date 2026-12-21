@@ -1,5 +1,67 @@
 # Changelog
 
+## Unreleased
+
+### Processes that write to the same file queue for it
+
+SQLite has no queue for its write lock: a process that finds the file locked
+can only try again later. esuls did so after pauses of up to 100 ms, while a
+process with more writes to do frees the file for ~50 µs at a time, so the
+others kept missing it. With 8 processes one could commit 10 times the
+transactions of another, and 0.21.0 made this worse.
+
+Now the processes stand in a queue, in order of arrival, on two kernel locks of
+their own on the `-wal` file. Whoever waits is asleep, uses no CPU, and is woken
+when its turn comes. A process with more writes ready goes on for up to 10 ms,
+then goes to the back if somebody is waiting.
+
+Measured with Python 3.14.7 and SQLite 3.53.1, the three versions run
+alternately three times, one trade (2 balances + 1 row) per transaction, 4
+seconds per run. On another machine than the numbers of 0.21.0 below, so
+compare within this table:
+
+| | 0.20.1 | 0.21.0 | now |
+|---|---|---|---|
+| NORMAL, 8 processes × 16 tasks | 4,391–5,155 /s | 5,507–5,843 /s | 5,188–5,278 /s |
+| slowest 1% | 241–341 ms | 771–837 ms | 107–113 ms |
+| slowest transaction | 1.1–1.2 s | 2.4–3.2 s | 0.17–0.21 s |
+| FULL, 8 processes × 16 tasks | 2,579–2,816 /s | 2,820–2,998 /s | 2,970–3,028 /s |
+| slowest 1% | 531–557 ms | 550–682 ms | 68–76 ms |
+| slowest transaction | 1.0–1.6 s | 1.0–2.2 s | 0.10–0.14 s |
+| NORMAL, 2 processes × 16 tasks | 4,020–4,490 /s | 5,088–5,876 /s | 4,938–5,250 /s |
+| slowest 1% | 14–16 ms | 37–83 ms | 26–28 ms |
+| slowest transaction | 42–69 ms | 0.9–1.3 s | 39–43 ms |
+| NORMAL, 8 × 16 tasks, a pause of ~100 ms between trades: slowest 1% | 18–34 ms | 37–55 ms | 14–15 ms |
+
+The cost is ~10% of 0.21.0's throughput under NORMAL when several processes
+write without pause, as the file changes process more often, and 2-3 µs per
+single write (~27 → 30 µs) even with one process.
+
+The queue only decides who goes first. What keeps the data safe is still
+SQLite's own lock, so nothing stops if the queue fails: a writer whose turn does
+not come within 0.1 s tries all the same, and the kernel frees the locks of a
+process that dies.
+
+To know about:
+
+- 64-bit Linux only. Elsewhere processes wait as in 0.21.0.
+- Upgrade all the processes on a file together. One that does not queue (esuls
+  up to 0.21.0, the `sqlite3` shell) goes ahead of those that do: with 2 such
+  processes next to 6 upgraded ones, waits were as long as in 0.21.0.
+
+### Python 3.14.7 or later
+
+Was 3.14. uv's build of 3.14.7 comes with SQLite 3.53.1, which has the fix for
+[the WAL-reset bug](https://sqlite.org/wal.html#walresetbug). The version of
+Python alone does not guarantee it: a distribution's Python uses the system's
+SQLite (Fedora's 3.14.8 has 3.51.2, without the fix). This repository now uses
+uv's builds only.
+
+### Tests
+
+A test of 0.21.0 failed on slow disks: it limited the length of the WAL, which
+depends on the disk, where it meant to check that the WAL starts over.
+
 ## 0.21.0 — 2026-12-19
 
 ### WAL checkpoints no longer run on the event loop, and the WAL stays short
