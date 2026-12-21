@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.23.1 — 2026-12-21
 
 ### Durable commits are handed to a thread that is already waiting
 
