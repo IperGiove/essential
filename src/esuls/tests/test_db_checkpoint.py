@@ -267,7 +267,7 @@ async def test_the_wal_stays_short_whatever_writes(db, spy, write):
     assert _in_main_file(db.db_path) > 600
 
 
-async def test_the_wal_stays_short_with_another_process_writing(db, spy):
+async def test_the_wal_starts_over_with_another_process_writing(db, spy):
     """Beside the writers, a checkpoint never catches up and the WAL only grows:
     0.20.0 with 8 processes reached 940 MB in 12 s."""
     code = (
@@ -296,8 +296,13 @@ async def test_the_wal_stays_short_with_another_process_writing(db, spy):
         other.stdout.close()
     assert other.returncode == 0
     await _settled(db)
-    longest = max(pages for _, pages in spy.results)
-    assert longest < FRAMES * 10, f"the WAL reached {longest} pages"
+    # Not its length: how much the other process writes between two checkpoints
+    # depends on the disk. Beside the writers it stays the same WAL to the end.
+    wals = {salts for salts, _ in spy.results}
+    assert len(spy.results) >= 2
+    assert len(wals) > len(spy.results) // 2, (
+        f"{len(spy.results)} checkpoints, and the WAL started over {len(wals) - 1} times"
+    )
 
 
 async def test_an_old_snapshot_does_not_cause_a_checkpoint_per_write(db, spy):
