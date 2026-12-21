@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.23.0 — 2026-12-21
 
 ### Transactions take about half the time under the lock
 
