@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+### Durable commits are handed to a thread that is already waiting
+
+Under `synchronous="FULL"` a COMMIT runs in a thread, so that a wait for the disk
+stays off the event loop. It went through `asyncio.to_thread`, and that round trip
+took longer than the COMMIT, all of it with the file locked. Now each file keeps a
+thread of its own ready, for commits, batches and scans. It ends with the event
+loop, with `close()`, or after a second without work.
+
+Python 3.14.7, SQLite 3.53.1, the two versions run alternately three times, one
+trade (2 balances + 1 row) per transaction, 3 seconds per run:
+
+| `synchronous="FULL"` | 0.23.0 | now |
+|---|---|---|
+| 8 processes × 16 tasks | 4,410–4,436 /s | 5,319–5,341 /s |
+| slowest 1% | 45–49 ms | 38–41 ms |
+| 1 process × 64 tasks | 6,063–6,386 /s | 7,472–7,758 /s |
+
+One task alone waits for the disk each time and gains nothing; NORMAL does not
+change.
+
+A durable COMMIT also no longer waits, with the file locked for every process,
+when long reads keep all of the loop's pool busy.
+
 ## 0.23.0 — 2026-12-21
 
 ### Transactions take about half the time under the lock

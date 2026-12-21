@@ -38,6 +38,7 @@ import base64
 import collections
 import concurrent.futures
 import contextlib
+import contextvars
 import dataclasses
 import enum
 import functools
@@ -45,6 +46,7 @@ import importlib.util
 import inspect
 import json
 import os
+import queue
 import random
 import re
 import sqlite3
@@ -1234,10 +1236,10 @@ def _is_durable(writer: Engine) -> bool:
 # transactions commit while the disk works. Measured with 64 tasks, one trade
 # per transaction: ~220/s before, ~2,100/s after.
 #
-# The COMMIT itself still runs in a thread too, as every durable one did: it
-# writes to the WAL that another thread may be fsyncing at that moment, and the
-# write can wait for the disk with it. Run on the loop, it committed 30% more
-# trades and froze it for up to 13 ms at a time.
+# The COMMIT itself still runs in a thread too (`_WriterThread`): it writes to
+# the WAL that another thread may be fsyncing at that moment, and the write can
+# wait for the disk with it. Run on the loop, it committed ~20% more trades and
+# froze it for up to 12 ms at a time, 22 on a slower disk.
 #
 # The one difference from SQLite's FULL: during that fsync another connection
 # can already read a commit that a power cut would still undo. Its caller has
@@ -1631,6 +1633,7 @@ class _WriteLock(asyncio.Lock):
         self._lingering = False
         self._idle_steps = 0
         self.pending: "collections.deque" = collections.deque()     # `_WriteQueue`'s
+        self.thread = _WriterThread()
 
     async def acquire(self) -> bool:
         self.waiting += 1
@@ -1828,14 +1831,118 @@ async def _wait_out(fut: "asyncio.Future") -> bool:
     return cancelled
 
 
-async def _thread_holding_writer(fn, *args):
-    """`asyncio.to_thread` for work that owns the writer connection (see `_wait_out`)."""
-    fut = asyncio.ensure_future(asyncio.to_thread(fn, *args))
-    if await _wait_out(fut):
-        if not fut.cancelled():
-            fut.exception()            # retrieved: the cancellation wins
-        raise asyncio.CancelledError()
-    return fut.result()
+# How long a `_WriterThread` stays without work before it ends by itself.
+_WRITER_THREAD_IDLE = 1.0
+
+
+async def _when_the_loop_ends(call: Callable[[], None]):
+    """Started once and left there: `asyncio.run()` closes the async generators
+    still open when it is over, after the last task and before it returns."""
+    try:
+        yield
+    finally:
+        call()
+
+
+class _WriterThread:
+    """Runs what takes the writer connection off the loop: durable COMMITs,
+    batches, scans. One per file and event loop, like the `_WriteLock` its
+    callers hold, so it never has more than one job.
+
+    Not `asyncio.to_thread`: a COMMIT without its fsync takes less than handing
+    it to a pool and back, and it is all time under the write lock. A thread
+    that already waits for the next job costs half of that: measured, one more
+    durable trade in five. Nor does it queue behind the pool's long reads with
+    the file locked.
+
+    The thread starts with the first job and ends with the loop, with `close()`
+    or when it has been idle for a while. Leaving an idle one behind would make
+    a later `os.fork()` in this process unsafe.
+    """
+    __slots__ = ("_jobs", "_guard", "_thread", "_loop_end")
+
+    def __init__(self):
+        self._jobs: "queue.SimpleQueue" = queue.SimpleQueue()
+        self._guard = threading.Lock()
+        self._thread: "Optional[threading.Thread]" = None
+        self._loop_end = None
+
+    def submit(self, fn: Callable[[], Any]) -> "asyncio.Future":
+        """Hand over `fn`, which runs in the caller's context, as `to_thread`
+        does; the future has its outcome."""
+        loop = asyncio.get_running_loop()
+        if self._loop_end is None:
+            self._loop_end = _when_the_loop_ends(self.stop)
+            with contextlib.suppress(StopIteration):
+                self._loop_end.asend(None).send(None)       # up to its `yield`
+        fut = loop.create_future()
+        with self._guard:
+            if self._thread is None:
+                # Daemon: idle, it must not hold up the interpreter's exit.
+                thread = threading.Thread(
+                    target=self._work, name="esuls-writer", daemon=True,
+                )
+                thread.start()
+                self._thread = thread
+            self._jobs.put((loop, fut, functools.partial(contextvars.copy_context().run, fn)))
+        return fut
+
+    async def run(self, fn: Callable[[], Any]) -> Any:
+        """`fn()` in the thread, waited for to its end even by a cancelled caller:
+        for why, see `_wait_out`."""
+        fut = self.submit(fn)
+        try:
+            return await fut
+        except asyncio.CancelledError:
+            # The future was cancelled with its caller, the job cannot be. The
+            # next one starts when it is over.
+            await _wait_out(self.submit(lambda: None))
+            raise
+
+    def stop(self) -> None:
+        """End the thread, after the job it may be running."""
+        with self._guard:
+            thread, self._thread = self._thread, None
+            if thread is None:
+                return
+            self._jobs.put(None)
+        thread.join()
+
+    def _work(self) -> None:
+        # No local names for the job: they would keep it, the loop and the
+        # engine alive for as long as the thread is idle.
+        while self._do_next():
+            pass
+
+    def _do_next(self) -> bool:
+        try:
+            job = self._jobs.get(timeout=_WRITER_THREAD_IDLE)
+        except queue.Empty:
+            with self._guard:
+                if not self._jobs.empty():
+                    return True         # it arrived just now
+                self._thread = None
+                return False
+        if job is None:
+            return False
+        loop, fut, fn = job
+        result = error = None
+        try:
+            result = fn()
+        except BaseException as e:
+            error = e
+
+        def _tell() -> None:
+            if fut.done():              # its caller was cancelled
+                return
+            if error is not None:
+                fut.set_exception(error)
+            else:
+                fut.set_result(result)
+
+        with contextlib.suppress(RuntimeError):     # the loop is closed
+            loop.call_soon_threadsafe(_tell)
+        return True
 
 
 # ─── checkpoints leave the event loop ────────────────────────────────────
@@ -2360,8 +2467,8 @@ async def _drain_writes(queue: _WriteQueue, db_path: Path, lock: _WriteLock) -> 
                 cancelled = False
                 try:
                     if _is_durable(writer):
-                        fut = asyncio.ensure_future(
-                            asyncio.to_thread(_run_group, dbapi, batch)
+                        fut = lock.thread.submit(
+                            functools.partial(_run_group, dbapi, batch)
                         )
                         cancelled = await _wait_out(fut)
                         outcomes = fut.result()
@@ -3316,6 +3423,7 @@ class AsyncDB(Generic[SchemaType]):
             lock = _write_lock(_db_loop_state(), key)
             if not lock.locked():
                 lock.turn.end()
+                lock.thread.stop()
             lock.turn.close()
         self._drop_loop_read_conn()
         with _db_state_guard:
@@ -3365,7 +3473,10 @@ class AsyncDB(Generic[SchemaType]):
                 logger.debug(f"close(): wal_checkpoint skipped: {e}")
 
         try:
-            await _thread_holding_writer(_teardown)
+            fut = asyncio.ensure_future(asyncio.to_thread(_teardown))
+            if await _wait_out(fut):
+                raise asyncio.CancelledError()
+            fut.result()
         except RuntimeError:
             _teardown()                 # interpreter exiting (atexit): no new threads
 
@@ -3460,7 +3571,7 @@ class AsyncDB(Generic[SchemaType]):
                 yield conn
                 conn._dbapi = None
                 if _is_durable(writer):
-                    await _thread_holding_writer(_commit)
+                    await self._write_lock_in(_db_loop_state()).thread.run(_commit)
                 else:
                     _commit()
             except BaseException:
@@ -3838,7 +3949,7 @@ class AsyncDB(Generic[SchemaType]):
 
             try:
                 if in_thread or _is_durable(writer):
-                    result = await _thread_holding_writer(_run)
+                    result = await lock.thread.run(_run)
                 else:
                     result = _run()
                 _after_commit(self.db_path, dbapi)
