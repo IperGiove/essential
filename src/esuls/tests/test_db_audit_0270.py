@@ -347,7 +347,7 @@ async def test_a_new_table_or_field_reads_inside_a_transaction(tmp_path):
     await coupons.close()
 
 
-async def test_reads_after_a_first_use_inside_a_transaction(tmp_path):
+async def test_reads_after_a_first_use_inside_a_transaction(tmp_path, monkeypatch):
     """Marked ready without engines: a read then raised TypeError."""
     path = tmp_path / "x.db"
     rows, other = AsyncDB(path, "rows", _Row), AsyncDB(path, "coupon", _Coupon)
@@ -356,7 +356,7 @@ async def test_reads_after_a_first_use_inside_a_transaction(tmp_path):
         async with rows.transaction() as conn:
             await other.save(_Coupon(id=f"c{k}"), conn=conn, skip_errors=False)
     assert other._engines is None
-    db_cli._yielded.t = time.monotonic()        # a step of the loop just given
+    monkeypatch.setattr(db_cli._yielded, "t", time.monotonic())   # a step just given
     assert (await other.get_by_id("c0")).id == "c0"
     assert await other.count() == 2
     assert await other.exists(id="c1")
@@ -683,8 +683,11 @@ async def test_a_durable_commit_is_no_part_of_the_block_for_its_tasks(tmp_path):
     await coupons.close()
 
 
-async def test_the_yield_clock_is_one_per_thread():
-    db_cli._yielded.t = 123.0
+async def test_the_yield_clock_is_one_per_thread(monkeypatch):
+    # Put back afterwards: left at 123.0 it was in the future on a CI runner
+    # booted two minutes before (the clock counts from the boot), and the
+    # tests after this one gave the loop no step at all (0.28.0-0.28.3).
+    monkeypatch.setattr(db_cli._yielded, "t", 123.0)
     seen = []
     th = threading.Thread(target=lambda: seen.append(db_cli._yielded.t))
     th.start()
