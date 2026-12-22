@@ -287,11 +287,14 @@ async def test_the_caller_may_end_the_transaction(db):
 
 
 async def test_what_follows_the_callers_rollback_does_not_commit_by_itself(db):
-    """It belongs to a transaction nobody commits, as it does in SQLAlchemy."""
-    async with db.transaction() as conn:
-        await db.save(_Row(name="a"), conn=conn, skip_errors=False)
-        conn.rollback()
-        await db.save(_Row(name="b"), conn=conn, skip_errors=False)
+    """It would belong to a transaction nobody commits, as in SQLAlchemy: so it
+    fails, instead of being thrown away at the end of the block (the 0.23.1
+    audit, C7)."""
+    with pytest.raises(sa_exc.InvalidRequestError, match="ended"):
+        async with db.transaction() as conn:
+            await db.save(_Row(name="a"), conn=conn, skip_errors=False)
+            conn.rollback()
+            await db.save(_Row(name="b"), conn=conn, skip_errors=False)
     assert await db.count() == 0
     await db.save(_Row(name="next"), skip_errors=False)
     assert await _names(db) == ["next"]

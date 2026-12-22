@@ -333,8 +333,12 @@ async def test_an_old_snapshot_does_not_cause_a_checkpoint_per_write(db, spy):
 
 async def test_writes_that_never_yield_are_caught_by_the_backstop(tmp_path, monkeypatch, spy):
     """A plain loop of `await db.save()` never gives the event loop back, so the
-    background task cannot start: the writer checkpoints by itself, further on."""
+    background task cannot start: the writer checkpoints by itself, further on.
+
+    Since 0.26.0 such a loop does give the loop a step every `_YIELD_EVERY`;
+    the backstop stays for writes faster than that, so it is tested without."""
     monkeypatch.setattr(db_cli, "_CHECKPOINT_BACKSTOP", 200)
+    monkeypatch.setattr(db_cli, "_YIELD_EVERY", float("inf"))
     path = tmp_path / "tight.db"
     db = AsyncDB(path, "rows", _Row)
     await db.count()

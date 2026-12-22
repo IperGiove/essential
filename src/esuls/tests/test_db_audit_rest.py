@@ -1,0 +1,364 @@
+"""The rest of what the audit of 0.23.1 found (0.26.0).
+
+A failed fsync forgotten, a fork after opening the file, a 30 s limit that was
+per attempt, a read-only transaction that took writes, the event loop held for
+seconds, a batch committed in part, statistics never saved, and edge cases:
+paths, long IN lists, primary keys not named `id`. The letters are the audit's.
+"""
+import asyncio
+import multiprocessing
+import os
+import sqlite3
+import textwrap
+import time
+from dataclasses import dataclass, field
+from typing import Optional
+
+import pytest
+import sqlalchemy.exc as sa_exc
+from sqlalchemy import text
+
+import esuls.db_cli as db_cli
+from esuls.db_cli import AsyncDB, IdModel
+
+
+@dataclass
+class _Row(IdModel):
+    name: Optional[str] = field(default=None, metadata={"unique": True})
+    n: int = field(default=0, metadata={"index": True})
+    kind: str = ""
+
+
+def _ids(path, table="rows"):
+    c = sqlite3.connect(path)
+    try:
+        return sorted(r[0] for r in c.execute(f"SELECT id FROM {table}"))
+    finally:
+        c.close()
+
+
+# ─── B7: a failed fsync of the WAL is not forgotten ──────────────────────
+
+
+async def test_b7_after_a_failed_fsync_nothing_is_confirmed_durable(tmp_path, monkeypatch):
+    path = tmp_path / "x.db"
+    db = AsyncDB(path, "rows", _Row, synchronous="FULL")
+    await db.save(_Row(id="before"), skip_errors=False)
+    real, fail = db_cli._fsync_wal, [True]
+
+    def _once(*args):
+        if fail:
+            fail.clear()
+            raise OSError(5, "Input/output error")
+        return real(*args)
+
+    monkeypatch.setattr(db_cli, "_fsync_wal", _once)
+    with pytest.raises(sa_exc.OperationalError, match="fsync"):
+        await db.save(_Row(id="failing"), skip_errors=False)
+    # The next fsync would succeed: it is not trusted any more.
+    for i in range(3):
+        with pytest.raises(sa_exc.OperationalError, match="fsync"):
+            await db.save(_Row(id=f"after{i}"), skip_errors=False)
+        with pytest.raises(sa_exc.OperationalError, match="fsync"):
+            async with db.transaction() as conn:
+                await db.save(_Row(id=f"tx{i}"), conn=conn, skip_errors=False)
+    await db.close()
+    db = AsyncDB(path, "rows", _Row, synchronous="FULL")     # opened again
+    assert await db.save(_Row(id="reopened"), skip_errors=False)
+    await db.close()
+
+
+# ─── B12: a fork after the file was opened ───────────────────────────────
+
+
+def _child_writes(path, q):
+    async def main():
+        db = AsyncDB(path, "rows", _Row)
+        try:
+            await db.save(_Row(id=f"child{os.getpid()}"), skip_errors=False)
+            q.put("wrote")
+        except RuntimeError as e:
+            q.put(str(e))
+        await db.close()
+    asyncio.run(main())
+
+
+@pytest.mark.parametrize("closed_first", [False, True])
+def test_b12_a_forked_child_never_uses_the_parents_connection(tmp_path, closed_first):
+    path = tmp_path / "x.db"
+    db = AsyncDB(path, "rows", _Row)
+    asyncio.run(db.save(_Row(id="parent"), skip_errors=False))
+    if closed_first:
+        asyncio.run(db.close())
+    ctx = multiprocessing.get_context("fork")
+    q = ctx.Queue()
+    child = ctx.Process(target=_child_writes, args=(str(path), q))
+    child.start()
+    said = q.get(timeout=30)
+    child.join(30)
+    if closed_first:
+        assert said == "wrote"
+        assert len(_ids(path)) == 2
+    else:
+        assert "forked" in said
+        assert _ids(path) == ["parent"]
+        asyncio.run(db.close())
+
+
+# ─── C3: the 30 s are in total, from the call ────────────────────────────
+
+
+async def test_c3_the_limit_runs_from_the_call(tmp_path, monkeypatch):
+    monkeypatch.setattr(db_cli, "_WRITE_LOCK_TIMEOUT", 0.3)
+    path = tmp_path / "x.db"
+    db = AsyncDB(path, "rows", _Row)
+    await db.save(_Row(id="seed"), skip_errors=False)
+    holder = sqlite3.connect(path, isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")              # another process keeps the file
+    try:
+        async def tx(i):
+            t0 = time.monotonic()
+            with pytest.raises(sa_exc.OperationalError, match="locked"):
+                async with db.transaction() as conn:
+                    await db.save(_Row(id=f"t{i}"), conn=conn)
+            return time.monotonic() - t0
+
+        waited = await asyncio.gather(*(tx(i) for i in range(5)))
+        assert max(waited) < 0.9, waited           # not 5 x 0.3 s one after the other
+    finally:
+        holder.close()
+    assert await db.save(_Row(id="after"), skip_errors=False)
+    await db.close()
+
+
+# ─── C4: a read-only transaction refuses writes ──────────────────────────
+
+
+async def test_c4_read_only_means_read_only(tmp_path):
+    db = AsyncDB(tmp_path / "x.db", "rows", _Row)
+    await db.save(_Row(id="a"), skip_errors=False)
+    async with db.transaction(read_only=True) as conn:
+        with pytest.raises(sa_exc.OperationalError, match="readonly"):
+            await db.save(_Row(id="b"), conn=conn)
+        with pytest.raises(sa_exc.OperationalError, match="readonly"):
+            await conn.execute(text("UPDATE rows SET n = 5"))
+        assert (await conn.execute(text("SELECT count(*) FROM rows"))).scalar() == 1
+    assert await db.save(_Row(id="c"), skip_errors=False)     # the pool's connection is fine
+    async with db.transaction(read_only=True) as conn:
+        assert (await conn.execute(text("SELECT count(*) FROM rows"))).scalar() == 2
+    await db.close()
+
+
+# ─── C5: the event loop is not held ──────────────────────────────────────
+
+
+async def _worst_gap(work):
+    worst, stop = [0.0], False
+
+    async def beat():
+        last = time.perf_counter()
+        while not stop:
+            await asyncio.sleep(0.001)
+            now = time.perf_counter()
+            worst[0], last = max(worst[0], now - last), now
+
+    task = asyncio.create_task(beat())
+    await asyncio.sleep(0.01)
+    worst[0] = 0.0
+    await work()
+    stop = True
+    await task
+    return worst[0]
+
+
+async def test_c5_a_loop_of_writes_gives_the_loop_steps(tmp_path):
+    db = AsyncDB(tmp_path / "x.db", "rows", _Row)
+    await db.count()
+
+    async def many():
+        for i in range(4000):
+            await db.save(_Row(id=str(i), name=str(i)), skip_errors=False)
+        for i in range(4000):
+            await db.get_by_id(str(i))
+
+    assert await _worst_gap(many) < 0.06
+    await db.close()
+
+
+async def test_c5_reads_that_may_read_the_table_leave_the_loop(tmp_path):
+    db = AsyncDB(tmp_path / "x.db", "rows", _Row)
+    for key, limit, order, bounded in [
+        ({"n": 1}, None, None, True),               # equality on an index
+        ({"n__gte": 0}, None, None, False),         # a range on it: maybe every row
+        ({"kind": "z"}, 1, None, False),            # LIMIT that cannot stop early
+        ({}, 20, "-kind", False),                   # LIMIT after sorting the table
+        ({}, 20, "-n", True),
+        ({}, 50_000, None, False),
+    ]:
+        assert db._bounded(key, limit, order) is bounded, (key, limit, order)
+    await db.save_batch([_Row(id=str(i), name=str(i), n=i) for i in range(3000)])
+    assert len(await db.find(n__gte=0)) == 3000
+    assert await db.update_many({"kind": "x"}, n__gte=0) == 3000
+    await db.close()
+
+
+# ─── C7: a batch inside a transaction, writes after the caller's end ─────
+
+
+async def test_c7_a_batch_in_a_transaction_is_all_or_nothing(tmp_path):
+    path = tmp_path / "x.db"
+    db = AsyncDB(path, "rows", _Row)
+    await db.count()
+    async with db.transaction() as conn:
+        await db.save(_Row(id="0", name="taken"), conn=conn)
+        with pytest.raises(sa_exc.IntegrityError):
+            await db.save_batch([_Row(id="1", name="a"), _Row(id="2", name="b"),
+                                 _Row(id="3", name="taken"), _Row(id="4", name="d")], conn=conn)
+    assert _ids(path) == ["0"]
+    await db.close()
+
+
+async def test_c7_a_write_after_the_callers_commit_fails(tmp_path):
+    path = tmp_path / "x.db"
+    db = AsyncDB(path, "rows", _Row)
+    with pytest.raises(sa_exc.InvalidRequestError, match="ended"):
+        async with db.transaction() as conn:
+            await db.save(_Row(id="1", name="a"), conn=conn)
+            conn.commit()
+            await db.save(_Row(id="2", name="b"), conn=conn)
+    assert _ids(path) == ["1"]
+    assert await db.save(_Row(id="3", name="c"), skip_errors=False)
+    await db.close()
+
+
+# ─── C11: constraints written as SQL ─────────────────────────────────────
+
+
+async def test_c11_constraints_as_text(tmp_path):
+    @dataclass
+    class _Person(IdModel):
+        age: int = 0
+        first: str = ""
+        last: str = ""
+        __table_constraints__ = ["CHECK (age >= 0)", "UNIQUE (first, last)"]
+
+    db = AsyncDB(tmp_path / "x.db", "people", _Person)
+    assert await db.save(_Person(id="a", age=3, first="A", last="B"), skip_errors=False)
+    with pytest.raises(sa_exc.IntegrityError, match="CHECK"):
+        await db.save(_Person(id="b", age=-1), skip_errors=False)
+    with pytest.raises(sa_exc.IntegrityError, match="UNIQUE"):
+        await db.save(_Person(id="c", first="A", last="B"), skip_errors=False)
+    await db.close()
+
+    @dataclass
+    class _Bad(IdModel):
+        __table_constraints__ = ["FOREIGN KEY (x) REFERENCES y(id)"]
+
+    with pytest.raises(ValueError, match="CHECK"):
+        AsyncDB(tmp_path / "y.db", "bad", _Bad)
+
+
+# ─── C12: paths, long IN lists and other edges ───────────────────────────
+
+
+async def test_c12_paths(tmp_path, monkeypatch):
+    for bad in (":memory:", ""):
+        with pytest.raises(ValueError, match="file"):
+            AsyncDB(bad, "rows", _Row)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "home").mkdir()
+    home = AsyncDB("~/x.db", "rows", _Row)
+    assert home.db_path == (tmp_path / "home" / "x.db").resolve()
+    one, two = AsyncDB(tmp_path / "shop?1.db", "rows", _Row), AsyncDB(tmp_path / "shop?2.db", "rows", _Row)
+    await one.save(_Row(id="one"), skip_errors=False)
+    assert await two.fetch_all() == []
+    assert _ids(tmp_path / "shop?1.db") == ["one"]
+    gone = AsyncDB(tmp_path / "gone.db", "rows", _Row)
+    await gone.save(_Row(id="x"), skip_errors=False)
+    for suffix in ("", "-wal", "-shm"):
+        (tmp_path / f"gone.db{suffix}").unlink(missing_ok=True)
+    await gone.close()
+    assert not (tmp_path / "gone.db").exists()      # close() does not make it again
+    for db in (home, one, two):
+        await db.close()
+
+
+async def test_c12_long_in_lists_and_odd_arguments(tmp_path):
+    db = AsyncDB(tmp_path / "x.db", "rows", _Row)
+    await db.save_batch([_Row(id=str(i), name=str(i), n=i) for i in range(50)])
+    assert len(await db.find(n__in=list(range(40_000)))) == 50
+    assert await db.count(id__not_in=[str(i) for i in range(10, 40_000)]) == 10
+    assert len(await db.find(n__in=range(5, 8))) == 3
+    with pytest.raises(ValueError, match="batch_size"):
+        async for _ in db.stream(batch_size=0):
+            pass
+    assert await db.find_columns("id", limit=1, order_by="id") == [{"id": "0"}]
+    await db.close()
+
+
+async def test_c12_schemas_the_library_did_not_expect(tmp_path):
+    from datetime import datetime
+
+    @dataclass
+    class _FloatStamps(IdModel):
+        updated_at: float = 0.0
+
+    @dataclass
+    class _Derived(IdModel):
+        a: int = 1
+        calc: int = field(default=0, init=False)
+
+    @dataclass
+    class _Code:
+        code: str = field(default="", metadata={"primary_key": True})
+        v: int = 0
+
+    @dataclass
+    class _Dunder(IdModel):
+        a__b: int = 1
+
+    path = tmp_path / "x.db"
+    stamps = AsyncDB(path, "s", _FloatStamps)
+    assert await stamps.save(_FloatStamps(id="1", updated_at=2.5), skip_errors=False)
+    assert (await stamps.get_by_id("1")).updated_at == 2.5
+    derived = AsyncDB(path, "d", _Derived)
+    assert await derived.save(_Derived(id="1", a=2), skip_errors=False)
+    assert (await derived.get_by_id("1")).a == 2
+    codes = AsyncDB(path, "c", _Code)
+    assert await codes.save(_Code("x", 1), skip_errors=False)
+    assert await codes.save(_Code("x", 2), skip_errors=False)
+    assert (await codes.get_by_id("x")).v == 2
+    assert await codes.update_fields("x", v=3)
+    assert await codes.delete("x")
+    dunder = AsyncDB(path, "u", _Dunder)
+    await dunder.save(_Dunder(id="1", a__b=7), skip_errors=False)
+    assert [r.id for r in await dunder.find(a__b=7)] == ["1"]
+    assert [r.id for r in await dunder.find(a__b__gt=5)] == ["1"]
+    for db in (stamps, derived, codes, dunder):
+        await db.close()
+
+
+async def test_c12_an_asyncdb_used_by_a_migration_of_its_file_fails_at_once(tmp_path):
+    path = tmp_path / "a.db"
+    db = AsyncDB(path, "rows", _Row)
+    await db.save(_Row(id="1"), skip_errors=False)
+    await db.close()
+    import sys, types
+    mod = types.ModuleType("_esuls_test_appdb")
+    mod.DB = AsyncDB(path, "rows", _Row)
+    sys.modules[mod.__name__] = mod
+    try:
+        (tmp_path / "migrations").mkdir()
+        (tmp_path / "migrations" / "001_read.py").write_text(textwrap.dedent('''
+            version = 1
+            description = "reads through an AsyncDB"
+            async def upgrade(conn):
+                from _esuls_test_appdb import DB
+                await DB.fetch_all()
+        '''))
+        with pytest.raises(RuntimeError, match="migration"):
+            await asyncio.wait_for(mod.DB.count(), 10)
+    finally:
+        await mod.DB.close()
+        del sys.modules[mod.__name__]
+

@@ -152,7 +152,7 @@ async def test_unbounded_reads_are_off_loaded_to_a_thread(db):
 
     seen = {}
     loop_thread = threading.get_ident()
-    real_read = db._read
+    real_read, real_fast = db._read, db._fast_read_rows
 
     async def spy(fn, *, bounded):
         def wrapped(conn):
@@ -160,14 +160,18 @@ async def test_unbounded_reads_are_off_loaded_to_a_thread(db):
             return fn(conn)
         return await real_read(wrapped, bounded=bounded)
 
-    db._read = spy
+    def fast_spy(*args, **kwargs):                    # the compiled path
+        seen["thread"] = threading.get_ident()
+        return real_fast(*args, **kwargs)
+
+    db._read, db._fast_read_rows = spy, fast_spy
     try:
         await db.find(other="x")                      # unindexed filter
-        assert seen["thread"] != loop_thread
+        assert seen.pop("thread") != loop_thread
         await db.fetch_all()                          # whole table
-        assert seen["thread"] != loop_thread
+        assert seen.pop("thread") != loop_thread
     finally:
-        db._read = real_read
+        db._read, db._fast_read_rows = real_read, real_fast
 
 
 def test_bounded_classifies_by_schema_not_by_data(db_path=None, tmp_path=None):
@@ -175,9 +179,15 @@ def test_bounded_classifies_by_schema_not_by_data(db_path=None, tmp_path=None):
     d = AsyncDB("/tmp/_esuls_bounded_check.db", "rows", _Row)
     assert d._bounded({"id": "x"}, None) is True          # primary key
     assert d._bounded({"name": "x"}, None) is True        # declared index
-    assert d._bounded({"name__like": "x%"}, None) is True  # op suffix stripped
+    assert d._bounded({"name__in": ["x"]}, None) is True  # op suffix stripped
+    assert d._bounded({"name__like": "x%"}, None) is False  # LIKE: no index lookup
+    assert d._bounded({"name__gte": "x"}, None) is False  # a range: maybe every row
     assert d._bounded({"other": "x"}, None) is False      # no index
     assert d._bounded({}, 10) is True                     # LIMIT
+    assert d._bounded({}, 100_000) is False               # ...a small one
+    assert d._bounded({"other": "x"}, 1) is False         # ...that can stop early
+    assert d._bounded({}, 1, "-other") is False           # ...without sorting first
+    assert d._bounded({}, 1, "-name") is True
     assert d._bounded({}, None) is False                  # full table
 
 

@@ -224,8 +224,12 @@ print(await db.list_migrations())
   block's transaction.
 - Waiting for ANOTHER process's write lock (more uvicorn workers, a cron
   job) happens on the event loop, not inside SQLite: the worker keeps
-  serving everything else meanwhile. The wait gives up after 30 s in total
-  with "database is locked".
+  serving everything else meanwhile. The wait gives up 30 s after the call
+  with "database is locked", however many writes of this process were
+  queued before it.
+- A process whose turn comes while it is not writing (its loop stopped or
+  busy) cannot hand it over; the others wait for it once, then write
+  without waiting for it again.
 - On 64-bit Linux the processes writing to a file queue for it in order of
   arrival, asleep in the kernel until their turn (two locks on the `-wal`
   file). A process with more writes ready goes on for 10 ms, then lets the next
@@ -265,7 +269,12 @@ print(await db.list_migrations())
   that dies, `kill -9` included, loses nothing in either mode. Copying a
   database in use means copying its `-wal` too, or using SQLite's backup.
 - `update_many` / `delete_many` with a filter no index can bound run in a
-  thread, like unbounded reads; batches always do.
+  thread, like unbounded reads; batches always do. On the loop runs what an
+  index answers by equality (`id=`, `email=`, `__in`) and a LIMIT of up to
+  1000 with nothing to test row by row nor to sort without an index; a range
+  on an index, an unindexed filter or ORDER BY, a long LIMIT go to a thread,
+  where the rows also become objects. A long run of inline calls
+  (`for x in xs: await db.save(x)`) gives the loop a step every 10 ms.
 - `get_by_id`, and a bounded `find` (a LIMIT, or a filter on a key or an
   indexed column) with plain comparisons, `like`, `between` or null tests,
   run a SELECT compiled once per shape on the raw sqlite3 connection, with
@@ -273,7 +282,18 @@ print(await db.list_migrations())
   `None` values, column comparisons go through SQLAlchemy as before.
 - Reads keep 4 connections open — true concurrent reads under WAL — and open
   more when more `stream()`s or read-only transactions run at once, instead of
-  waiting for one.
+  waiting for one. `transaction(read_only=True)` reads one snapshot and
+  refuses writes.
+- Forking: SQLite cannot be used across a `fork()`. `close()` every AsyncDB
+  before forking workers (gunicorn `--preload`, multiprocessing with
+  "fork"), or start them with "spawn"; a child that finds a file the parent
+  had open raises `RuntimeError` instead of losing what it writes.
+- After an fsync of the WAL fails, no write on that file is confirmed as
+  durable (`synchronous="FULL"`) until it is closed and opened again: Linux
+  may have dropped what the failed fsync was writing.
+- `db_path` is a file name: `~` is expanded, `?`, `%` and `#` are part of the
+  name, `":memory:"` is refused (every AsyncDB on a file shares its
+  connections). A filter `name__in=[...]` takes any number of values.
 - Cross-loop reuse is supported: the same `AsyncDB` instance survives
   multiple `asyncio.run()` calls because locks/engines are keyed on the
   running loop.

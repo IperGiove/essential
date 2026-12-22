@@ -267,16 +267,17 @@ async def test_close_runs_pragma_optimize(temp_db):
     db = AsyncDB(temp_db, "items", _ItemRO)
     await db.save(_ItemRO(name="x", value=1))
 
-    writer, _ = await db._ensure_engines()
-    executed: list[str] = []
-
-    @event.listens_for(writer, "before_cursor_execute")
-    def _capture(_conn, _cursor, statement, *_):
-        executed.append(statement)
-
     await db.close()
-    optimize_seen = any("optimize" in s.lower() for s in executed)
-    assert optimize_seen, f"PRAGMA optimize not executed; saw: {executed}"
+    # Asserted by its result, the statistics in the file: run on the writer,
+    # inside a transaction rolled back afterwards, it left none (the 0.23.1
+    # audit, C10).
+    import sqlite3 as _sqlite3
+    raw = _sqlite3.connect(temp_db)
+    try:
+        stats = raw.execute("SELECT count(*) FROM sqlite_master WHERE name = 'sqlite_stat1'")
+        assert stats.fetchone()[0] == 1, "PRAGMA optimize left no statistics"
+    finally:
+        raw.close()
 
     # The checkpoint is asserted by its RESULT, not by the statement being
     # emitted: it runs on a connection of its own, after both pools are

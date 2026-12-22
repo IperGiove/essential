@@ -301,9 +301,14 @@ async def test_the_turn_ends_when_whoever_it_was_kept_for_is_cancelled(db, monke
 
     async def _through_the_queue():
         save = asyncio.create_task(db.save(_Row(name="never"), skip_errors=False))
-        await asyncio.sleep(0)
         saves.append(save)
-        return db_cli._db_loop_state()["queues"][str(db.db_path)].task
+        # A few steps: save() may give the loop one first (`_YIELD_EVERY`).
+        for _ in range(10):
+            await asyncio.sleep(0)
+            queue = db_cli._db_loop_state()["queues"].get(str(db.db_path))
+            if queue is not None and queue.task is not None:
+                return queue.task
+        raise AssertionError("the save never queued")
 
     saves: list = []
     for start in (_through_the_lock, _through_the_queue):
@@ -322,13 +327,20 @@ async def test_the_turn_ends_when_whoever_it_was_kept_for_is_cancelled(db, monke
 # ─── only good manners ───────────────────────────────────────────────────
 
 async def test_a_turn_that_never_comes_does_not_stop_the_writes(db, other):
-    """A process stopped (SIGSTOP, a debugger) between two writes of its turn."""
+    """A process stopped (SIGSTOP, a debugger) between two writes of its turn.
+
+    The first write waits for the turn as long as it is patient; once the file
+    turns out free, the next ones do not wait for it again (the 0.23.1 audit,
+    C2: an idle holder used to cost every write elsewhere 0.1 s)."""
     assert other.take_turn()
     t0 = time.perf_counter()
     assert await db.save(_Row(name="x"), skip_errors=False)
-    async with db.transaction() as conn:
-        await db.save(_Row(name="y"), conn=conn, skip_errors=False)
-    assert 0.15 < time.perf_counter() - t0 < 2
+    assert 0.08 < time.perf_counter() - t0 < 2
+    t1 = time.perf_counter()
+    for i in range(20):
+        async with db.transaction() as conn:
+            await db.save(_Row(name=f"y{i}"), conn=conn, skip_errors=False)
+    assert time.perf_counter() - t1 < 0.1
     other.free_turn()
     await _until(lambda: _turn(db).line is None)
     assert other.take_turn(), "the turn that came late was kept"

@@ -1,5 +1,61 @@
 # Changelog
 
+## 0.26.0 — 2026-12-22
+
+### The rest of the audit
+
+The last group of the audit of 0.23.1. Each fix has a test
+(`test_db_audit_rest.py`, letters as in the audit).
+
+- **A failed fsync of the WAL** (B7). Linux may drop what a failed fsync was
+  writing and report success on the next one: the durable commits after it were
+  confirmed and lost to a power cut. **Changed:** after a failed fsync no write on
+  that file is confirmed as durable until it is closed and opened again.
+- **`fork()` after opening the file** (B12): a worker's writes went through the
+  parent's connection and were lost when the parent closed it; new connections
+  do not help, SQLite keeps its lock state per process. **Changed:** a child that
+  uses a file the parent had open raises `RuntimeError`; close before forking, or
+  use "spawn".
+- **A turn held by an idle process** (C2) slowed every other process to 10
+  transactions a second. The others now wait for it once: measured, 11,300 a
+  second with an idle holder (10 before), with no change under real contention.
+- **The 30 s limit** (C3) ran per attempt: ten transactions queued behind another
+  process's lock each waited it in full, one after the other. It runs from the
+  call.
+- **`transaction(read_only=True)` accepted writes** (C4) and threw them away.
+  **Changed:** they fail ("attempt to write a readonly database").
+- **The event loop held** (C5): 20,000 `save()` in a row held it 1.5 s, a range
+  on an index read the table on it, a LIMIT after a sort of the whole table ran
+  there. Inline calls give the loop a step every 10 ms; ranges, unindexed
+  filters and sorts, long LIMITs go to a thread, where the rows also become
+  objects (the compiled reads too). Measured on 300,000 rows, longest stop of the
+  loop: `for 20k: save()` 1,512 → 35 ms, `update_many(n__gte=0)` 225 → 1.5 ms,
+  `find_one(order_by="-created_at")` 26 → 1.4 ms, `find(n__gte=0)` 1,727 →
+  165 ms (what is left: the garbage collector, while the thread makes 300,000
+  objects).
+- **A batch in a transaction** (C7) failing on its 3rd row left the first two,
+  committed if the caller handled the error: it runs in a SAVEPOINT now.
+  **Changed:** a write after `conn.commit()` or `conn.rollback()` inside the block,
+  which was thrown away at its end, fails.
+- **`PRAGMA optimize` at `close()`** (C10) ran in a transaction rolled back
+  afterwards: its statistics never reached the file. They do now.
+- **`__table_constraints__` as text** (C11), as the README showed them
+  ("CHECK (age >= 0)"), could not be constructed. CHECK and UNIQUE are taken.
+- **Edges** (C12): `?` in a file name made two files one ("shop?1.db" and
+  "shop?2.db" were both "shop"); `~` became a directory named `~`; `":memory:"`
+  a file of that name (**changed:** refused); `close()` made an empty file where
+  one had been deleted; `name__in` with 40,000 values failed (too many SQL
+  variables); `stream(batch_size=0)` returned nothing (now `ValueError`);
+  `find_columns("id")` took the letters; a primary key not named `id`, a field
+  with `init=False`, `updated_at: float`, a column named `a__b` did not work; an
+  AsyncDB used by a migration of its own file without `conn=` hung (now a clear
+  error).
+
+Speed: as in 0.25.0, measured alternately three times — 8 processes × 16 tasks
+NORMAL 8,965–9,026 /s (0.25.0: 8,979–9,113), 1 process × 64 tasks FULL
+7,094–7,497 /s (7,442–7,501). `kill -9` during transfers under FULL: 44,132
+confirmed, none lost.
+
 ## 0.25.0 — 2026-12-22
 
 ### Schema and migrations
