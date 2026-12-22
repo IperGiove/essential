@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.28.4 — 2026-12-22
+
+### Why the CI of 0.28.0-0.28.3 failed
+
+None of them was published on PyPI. The cause was a test of 0.28.0's, not
+esuls: `test_the_yield_clock_is_one_per_thread` set the clock of the loop's
+steps to 123.0 and left it there. That clock counts seconds from the machine's
+boot, and a GitHub runner starts its tests a minute or two after booting: there
+123.0 was in the future, and every test after that one gave the loop no step
+at all until the clock reached it — 0.22 to 1.5 s in a loop of 12,000 saves,
+0.5 s opening a file. Here the machine had been up for days. Reproduced with
+the value set 5 s ahead: the loop test fails as on GitHub, and passes once the
+value is put back. The test puts it back now; so does the other test that sets
+it. 0.28.3's note blaming the runners' hiccups was wrong, and its test change
+(the shorter of two runs) is undone; the stall test keeps telling, on
+failure, where the loop's thread was and how many steps it was offered.
+
+What 0.28.1 and 0.28.2 changed stays: those stalls are real on a slow disk,
+reproduced here with fsync slowed to 100-300 ms and with writes limited to
+20 MB/s (see their notes), only they were not what failed the CI.
+
 ## 0.28.3 — 2026-12-22
 
 The library of 0.28.2, whose CI failed in one test and which was not
