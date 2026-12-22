@@ -487,7 +487,9 @@ async def test_a_queued_write_waits_behind_an_open_transaction(db):
 
 
 async def test_unbounded_bulk_writes_run_in_a_thread(db):
-    await db.save(_Row(name="a", other="x"), skip_errors=False)
+    first = _Row(name="a", other="x")
+    await db.save(first, skip_errors=False)
+    row_id = first.id
     loop_thread = threading.get_ident()
     seen = []
     real = db._locked_write
@@ -501,7 +503,7 @@ async def test_unbounded_bulk_writes_run_in_a_thread(db):
     db._locked_write = spy
     try:
         await db.update_many({"n": 1}, other="x")     # unindexed: may scan
-        await db.update_many({"n": 2}, name="a")      # indexed: bounded
+        await db.update_many({"n": 2}, id=row_id)     # one row at most: bounded
         await db.delete_many(other="y")               # unindexed
     finally:
         db._locked_write = real

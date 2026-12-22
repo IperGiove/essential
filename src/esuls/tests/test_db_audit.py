@@ -650,3 +650,43 @@ async def test_b11_many_readers_at_once_do_not_freeze_the_loop(tmp_path, kind):
     await beat
     assert worst[0] < 1.0
     await db.close()
+
+
+
+@dataclass
+class _Named(IdModel):
+    name: str = field(default="", metadata={"index": True})
+
+
+@pytest.mark.parametrize("big", ["save_batch", "save_each", "update_many", "execute"])
+async def test_a6_a_full_disk_says_so_with_an_sqlalchemy_error(tmp_path, big):
+    """Found re-running the audit on 0.27.0: the savepoint of save_batch(conn=)
+    turned the disk's error into a bare sqlite3 error about the savepoint."""
+    path = tmp_path / "x.db"
+    db = AsyncDB(path, "rows", _Named)
+    await db.count()
+    restore = _fill_the_disk(db, 4)
+    huge = "x" * 100_000
+    errors = []
+    try:
+        async with db.transaction() as conn:
+            await db.save(_Named(id="debit", name="before"), conn=conn, skip_errors=False)
+            try:
+                if big == "save_batch":
+                    await db.save_batch([_Named(id="big", name=huge)], conn=conn)
+                elif big == "save_each":
+                    await db.save_each([_Named(id="big", name=huge)], conn=conn)
+                elif big == "update_many":
+                    await db.update_many({"name": huge}, name="before", conn=conn)
+                else:
+                    await conn.execute(text("INSERT INTO rows VALUES ('big', :n)"), {"n": huge})
+            except Exception as e:
+                errors.append(e)
+            await db.save(_Named(id="credit", name="after"), conn=conn)
+    except Exception as e:
+        errors.append(e)
+    restore()
+    assert errors and all(isinstance(e, sa_exc.SQLAlchemyError) for e in errors), errors
+    assert "full" in str(errors[0])
+    assert _ids_in(path, "rows") == []
+    await db.close()

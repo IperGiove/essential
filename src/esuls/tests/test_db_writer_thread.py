@@ -55,7 +55,8 @@ def jobs(monkeypatch):
 
     def _submit(self, fn):
         def _noted():
-            ran.append(threading.current_thread())
+            if threading.current_thread().name == "esuls-writer":  # not the fsyncs'
+                ran.append(threading.current_thread())
             return fn()
         return real(self, _noted)
 
@@ -77,7 +78,9 @@ async def test_every_durable_commit_shares_one_thread(db, jobs):
 
 
 async def test_a_commit_does_not_hold_the_file_behind_the_thread_pool(db):
-    """The pool is full of long reads: the COMMIT goes on, and frees the file."""
+    """The pool is full of long reads: the COMMIT goes on, and frees the file;
+    and since its fsync has a thread of its own too, the write returns (found
+    re-running the audit on 0.27.0: it waited behind the reads)."""
     loop = asyncio.get_running_loop()
     release = threading.Event()
     blockers = [loop.run_in_executor(None, release.wait) for _ in range(64)]
@@ -93,7 +96,7 @@ async def test_a_commit_does_not_hold_the_file_behind_the_thread_pool(db):
         assert seen == 1
         other.execute("BEGIN IMMEDIATE")
         other.execute("ROLLBACK")
-        assert not write.done(), "it is not on disk yet"
+        assert await asyncio.wait_for(write, 5)
     finally:
         release.set()
         other.close()

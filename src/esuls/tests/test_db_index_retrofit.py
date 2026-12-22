@@ -108,16 +108,12 @@ async def test_many_nulls_do_not_count_as_duplicates(temp_db: Path):
         await db.close()
 
 
-async def test_unique_together_is_NOT_retrofitted_onto_an_existing_table(temp_db: Path):
-    """Documents a REMAINING gap, so nobody assumes index retrofit covers it.
-
-    `__unique_together__` compiles to a table-level `UniqueConstraint`, not an
-    `Index`, and SQLite cannot ALTER-add a table constraint — so on a
-    pre-existing table it stays unenforced, exactly as before. Adding one to a
-    live model still needs a migration (or a hand-written composite
-    `CREATE UNIQUE INDEX`). Only per-field `metadata={"unique": True}` is
-    retrofitted.
-    """
+async def test_unique_together_is_retrofitted_onto_an_existing_table(temp_db: Path):
+    """`__unique_together__` compiles to a table-level `UniqueConstraint`,
+    which SQLite cannot ALTER-add: it was made only with a new table, and a
+    table that existed before stayed without it. It is now added as a
+    composite UNIQUE index, like a per-field unique (found re-running the
+    audit on 0.27.0)."""
     @dataclass
     class Pair(IdModel):
         a: Optional[str] = field(default=None)
@@ -129,8 +125,6 @@ async def test_unique_together_is_NOT_retrofitted_onto_an_existing_table(temp_db
         a: Optional[str] = field(default=None)
         b: Optional[str] = field(default=None)
 
-    assert AsyncDB(temp_db, "t", PairUnique)._table.indexes == set()
-
     db1 = AsyncDB(temp_db, "t", Pair)
     await db1.save(Pair(id="x", a="same", b="same"))
     await db1.close()
@@ -138,8 +132,9 @@ async def test_unique_together_is_NOT_retrofitted_onto_an_existing_table(temp_db
     db2 = AsyncDB(temp_db, "t", PairUnique)
     await db2.get_by_id("x")  # must not raise
     try:
-        await db2.save(PairUnique(id="y", a="same", b="same"))
-        assert len(await db2.find()) == 2  # still accepted — the gap
+        assert await db2.save(PairUnique(id="y", a="same", b="same")) is False
+        assert await db2.save(PairUnique(id="z", a="same", b="other"))
+        assert sorted(r.id for r in await db2.find()) == ["x", "z"]
     finally:
         await db2.close()
 

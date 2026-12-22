@@ -44,15 +44,15 @@ async def test_b7_after_a_failed_fsync_nothing_is_confirmed_durable(tmp_path, mo
     path = tmp_path / "x.db"
     db = AsyncDB(path, "rows", _Row, synchronous="FULL")
     await db.save(_Row(id="before"), skip_errors=False)
-    real, fail = db_cli._fsync_wal, [True]
+    real, fail = db_cli._sync_fd, [True]
 
-    def _once(*args):
+    def _once(fd):
         if fail:
             fail.clear()
             raise OSError(5, "Input/output error")
-        return real(*args)
+        return real(fd)
 
-    monkeypatch.setattr(db_cli, "_fsync_wal", _once)
+    monkeypatch.setattr(db_cli, "_sync_fd", _once)
     with pytest.raises(sa_exc.OperationalError, match="fsync"):
         await db.save(_Row(id="failing"), skip_errors=False)
     # The next fsync would succeed: it is not trusted any more.
@@ -191,7 +191,10 @@ async def test_c5_a_loop_of_writes_gives_the_loop_steps(tmp_path):
 async def test_c5_reads_that_may_read_the_table_leave_the_loop(tmp_path):
     db = AsyncDB(tmp_path / "x.db", "rows", _Row)
     for key, limit, order, bounded in [
-        ({"n": 1}, None, None, True),               # equality on an index
+        ({"n": 1}, None, None, False),              # equality on an index: any number of rows
+        ({"n": 1}, 10, None, True),                 # ...at most 10
+        ({"id": "1"}, None, None, True),            # one row at most
+        ({}, 20, None, True),
         ({"n__gte": 0}, None, None, False),         # a range on it: maybe every row
         ({"kind": "z"}, 1, None, False),            # LIMIT that cannot stop early
         ({}, 20, "-kind", False),                   # LIMIT after sorting the table
@@ -199,6 +202,11 @@ async def test_c5_reads_that_may_read_the_table_leave_the_loop(tmp_path):
         ({}, 50_000, None, False),
     ]:
         assert db._bounded(key, limit, order) is bounded, (key, limit, order)
+    # Counted, not made into objects: on an index it stays on the loop.
+    assert db._bounded({"n": 1}, None, rows=False)
+    # An OFFSET is read too (found re-running the audit on 0.27.0).
+    assert not db._bounded({}, 50, None, 390_000)
+    assert db._bounded({}, 50, None, 100)
     await db.save_batch([_Row(id=str(i), name=str(i), n=i) for i in range(3000)])
     assert len(await db.find(n__gte=0)) == 3000
     assert await db.update_many({"kind": "x"}, n__gte=0) == 3000

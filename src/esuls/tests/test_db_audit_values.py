@@ -6,9 +6,10 @@ The letters are the audit's.
 """
 import asyncio
 import enum
+import uuid
 import sqlite3
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time as dtime, timedelta, timezone
 from decimal import Decimal as D
 from typing import Dict, List, Literal, NewType, Optional, Union
 from zoneinfo import ZoneInfo
@@ -84,8 +85,8 @@ async def test_a2_decimal_order_by_is_numeric(amounts):
 
 async def test_a2_decimal_filter_is_not_taken_for_an_index_lookup(amounts):
     """Its index sorts text: a filter on it scans, so it does not run on the loop."""
-    assert not amounts._bounded({"amount": D(1)}, None)
-    assert amounts._bounded({"acct": "x"}, None)
+    assert not amounts._bounded({"amount": D(1)}, None, rows=False)
+    assert amounts._bounded({"acct": "x"}, None, rows=False)
 
 
 async def test_a2_delete_many_deletes_what_it_says(amounts):
@@ -517,3 +518,35 @@ async def test_c6_two_declarations_of_a_table_keep_their_readers(tmp_path):
     assert (await prices.fetch_all())[0].data == [D("1.10")]
     await prices.close()
     await words.close()
+
+
+
+@dataclass
+class _Inner:
+    when: Optional[date] = None
+    amount: D = D("0")
+
+
+@dataclass
+class _Wire(BaseModel):
+    at: Optional[datetime] = None
+    day: Optional[date] = None
+    clock: Optional["dtime"] = None
+    amount: D = D("0")
+    ref: Optional[uuid.UUID] = None
+    level: _Level = _Level.LOW
+    raw: Optional[bytes] = None
+    names: Dict[int, str] = field(default_factory=dict)
+    prices: List[D] = field(default_factory=list)
+    inner: Optional[_Inner] = None
+
+
+def test_to_dict_from_dict_survive_json():
+    """Found re-running the audit on 0.27.0: from_dict gave back strings."""
+    import json
+    x = _Wire(at=datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc), day=date(2026, 1, 2),
+              clock=dtime(13, 45, 0, 500000), amount=D("12.30"), ref=uuid.UUID(int=7),
+              level=_Level.HIGH, raw=b"\x00\xff", names={1: "a", 2: "b"},
+              prices=[D("1.10")], inner=_Inner(date(2026, 1, 1), D("9.99")))
+    assert _Wire.from_dict(json.loads(json.dumps(x.to_dict()))) == x
+    assert _Wire.from_dict(x.to_dict()) == x

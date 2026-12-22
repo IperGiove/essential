@@ -74,10 +74,12 @@ from sqlalchemy import (
     Boolean, CheckConstraint,
     bindparam, Column, Date, DateTime, Float, ForeignKey, Index, Integer,
     LargeBinary, MetaData, Numeric, Table, Text, UniqueConstraint, and_, delete,
-    event, func, literal, literal_column, select, text, type_coerce, update,
+    event, func, literal, literal_column, select, text, type_coerce, update, case,
 )
+from sqlalchemy import cast as sa_cast
 from sqlalchemy import create_engine
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.dialects.sqlite import dialect as _sqlite_dialect
 from sqlalchemy.engine import URL, Connection, Engine
 from sqlalchemy.pool import StaticPool
 from sqlalchemy.sql import operators as sa_operators
@@ -333,9 +335,9 @@ _db_state_guard = threading.Lock()
 # atomic across them, so two tables that can reference each other are exactly
 # two tables in one file.
 #
-# Never evicted. A MetaData is a pure in-memory description (no connections, no
-# per-loop state), one per path, and paths are resolved and bounded by the
-# application's own set of databases.
+# Kept while an AsyncDB object of the file exists, open or closed, and no
+# longer (`_sweep_files`): one database per tenant left 40 KB per file in the
+# process for good (found re-running the audit on 0.27.0).
 _metadata_by_path: "dict[str, MetaData]" = {}
 # (path, table_name) → the schema class that registered it, so a second AsyncDB
 # claiming the same table can be told apart from a re-import of the same one.
@@ -392,6 +394,42 @@ def _shared_table(db_path: Path, table_name: str, schema_class: type) -> tuple[M
         return metadata, table
 
 
+# AsyncDB objects alive per file, and the files one of them has just left.
+_objects_by_path: "dict[str, int]" = {}
+_gone_paths: "collections.deque[str]" = collections.deque()
+
+
+def _sweep_files() -> None:
+    """Forget what the process keeps for a file no AsyncDB object refers to
+    any more, and that is closed. Called from `AsyncDB()` and `close()`, not
+    from the finalizer: that one runs wherever the GC does, under the guard
+    too."""
+    while _gone_paths:
+        try:
+            path = _gone_paths.popleft()
+        except IndexError:
+            return
+        with _db_state_guard:
+            left = _objects_by_path.get(path, 0) - 1
+            if left > 0:
+                _objects_by_path[path] = left
+                continue
+            _objects_by_path.pop(path, None)
+            if path in _engines_by_path:
+                continue                # dropped without close(): still open
+            _metadata_by_path.pop(path, None)
+            for key in [k for k in _table_owners if k[0] == path]:
+                del _table_owners[key]
+            if not _users_by_path.get(path, True):
+                _users_by_path.pop(path, None)
+            baton = _batons.get(path)
+            if baton is not None and baton._holder is None and not baton._waiting:
+                del _batons[path]
+            # Not `_synchronous_by_path`: an AsyncDB made later without a
+            # mode takes the file's, and forgetting a FULL would make it NORMAL.
+            _dates_checked.difference_update([m for m in _dates_checked if m[0] == path])
+
+
 _db_state_by_loop: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict]" = (
     weakref.WeakKeyDictionary()
 )
@@ -405,6 +443,8 @@ _db_state_by_loop: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict]" 
 # in part, or crash the process (the 0.23.1 audit, A1). An instance that is
 # garbage collected without `close()` leaves the set by itself.
 _users_by_path: "dict[str, weakref.WeakSet]" = {}
+# (file, table) whose dates this process has looked at (`_check_dates_once`).
+_dates_checked: "set[tuple[str, str]]" = set()
 
 
 def _db_loop_state() -> dict:
@@ -414,7 +454,7 @@ def _db_loop_state() -> dict:
       - "locks"            dict[str, _WriteLock]     per-db-path write lock
       - "lock_owners"      dict[str, asyncio.Task]   task inside `transaction()`
       - "queues"           dict[str, _WriteQueue]    per-db-path point writes
-      - "schema_init_lock" asyncio.Lock              serialises schema init
+      - "init_locks"       dict[str, asyncio.Lock]   serialise schema init, per file
       - "read_conns"       dict[str, Connection]     shared read connection
       - "fsyncs"           dict[str, _FsyncRounds]   fsyncs of durable commits
       - "checkpoints"      dict[str, _Checkpoints]   background WAL checkpoints
@@ -428,10 +468,16 @@ def _db_loop_state() -> dict:
             return state
         state = {
             "locks": {}, "lock_owners": {}, "queues": {},
-            "schema_init_lock": asyncio.Lock(), "read_conns": {}, "fsyncs": {},
+            "init_locks": {}, "read_conns": {}, "fsyncs": {},
             "checkpoints": {},
         }
         _db_state_by_loop[loop] = state
+        # Loops closed without `shutdown_asyncgens()` (`run_until_complete`
+        # then `close()`) never ran `_forget_loop`: 200 of them kept 600
+        # descriptors (found re-running the audit on 0.27.0).
+        closed = [old for old in _db_state_by_loop if old is not loop and old.is_closed()]
+    for old in closed:
+        _forget_loop(weakref.ref(old))
     # Outside the guard: starting the generator calls the loop's hook.
     state["end"] = end = _when_the_loop_ends(
         functools.partial(_forget_loop, weakref.ref(loop))
@@ -602,6 +648,13 @@ def _transaction_here(path: str) -> "Optional[_TransactionConn]":
 # listener refuses it (`_attach_pragmas`).
 _in_our_transaction: "set[int]" = set()
 
+# SQL that ends a transaction: COMMIT, END, ROLLBACK but not ROLLBACK TO (a
+# savepoint's), after any comments.
+_ENDS_IT = re.compile(
+    r"(?:\s+|--[^\n]*(?:\n|$)|/\*.*?\*/)*(COMMIT|END|ROLLBACK(?!\s+(TRANSACTION\s+)?TO\b))\b",
+    re.IGNORECASE | re.DOTALL,
+)
+
 
 @contextlib.contextmanager
 def _guarded(dbapi):
@@ -764,7 +817,18 @@ class _JSONDecorator(TypeDecorator):
             # JSON string loses its quotes, so 'se%' matches "sell".
             if op in (sa_operators.like_op, sa_operators.not_like_op,
                       sa_operators.ilike_op, sa_operators.not_ilike_op):
-                plain = func.json_extract(self.expr, "$", type_=Text())
+                # Text that is not JSON (written by another program) as it is:
+                # json_extract failed the whole query on it. A JSON string by
+                # its value. A list or an object as written, its escapes
+                # (\\u00e9) written out: '%café%' found nothing (found
+                # re-running the audit on 0.27.0).
+                x = self.expr
+                plain = type_coerce(case(
+                    (func.json_valid(x) == 0, x),
+                    (func.json_type(x) == "text", func.json_extract(x, "$")),
+                    (func.instr(x, "\\u") > 0, func.esuls_json_text(x)),
+                    else_=x,
+                ), Text())
                 pattern = other[0]
                 if isinstance(pattern, BindParameter):
                     # The compiled path's parameter, typed as the column:
@@ -796,7 +860,13 @@ class _JSONDecorator(TypeDecorator):
     def process_result_value(self, value, dialect):
         if value is None:
             return None
-        decoded = json.loads(value)
+        try:
+            decoded = json.loads(value)
+        except ValueError:
+            # Not JSON: written by another program. As it is, rather than
+            # failing every read of the table (found re-running the audit on
+            # 0.27.0).
+            return value
         if self._reader is not None:
             try:
                 return self._reader(decoded)
@@ -954,10 +1024,10 @@ class _TimeDecorator(TypeDecorator):
 # Decimal column scans, and runs in a thread like any scan (`_bounded`).
 
 _DEC_COLLATION = "esuls_decimal"
-# Wide enough for + - * to be exact: they never round.
-_EXACT = decimal.Context(
-    prec=decimal.MAX_PREC, Emax=decimal.MAX_EMAX, Emin=decimal.MIN_EMIN,
-)
+# Wide enough for + - * of any real amount to be exact. Not unlimited: one
+# stored 1e-20000000 made a sum of twenty million digits (found re-running the
+# audit on 0.27.0); past 1000 digits a result is rounded.
+_EXACT = decimal.Context(prec=1000, Emax=decimal.MAX_EMAX, Emin=decimal.MIN_EMIN)
 
 
 def _to_decimal(value) -> Decimal:
@@ -1041,6 +1111,16 @@ def _register_decimal_sql(dbapi_conn) -> None:
     )
     dbapi_conn.create_aggregate("esuls_dec_sum", 1, _DecimalSum)
     dbapi_conn.create_aggregate("esuls_dec_avg", 1, _DecimalAvg)
+    dbapi_conn.create_function("esuls_json_text", 1, _json_text, deterministic=True)
+
+
+def _json_text(stored):
+    """A JSON list or object as esuls wrote it, with its non-ASCII characters
+    as themselves instead of \\u escapes: what LIKE on such a column matches."""
+    try:
+        return json.dumps(json.loads(stored), ensure_ascii=False)
+    except (ValueError, TypeError):
+        return stored
 
 
 _DEC_COMPARE = frozenset({
@@ -1064,6 +1144,42 @@ class _Done:
 _DONE = _Done()
 
 
+def _init_takes(cls) -> Optional[tuple]:
+    """The names `cls(...)` takes positionally, in order, or None if it takes
+    anything else. Rows are made positionally only when these are exactly the
+    table's columns: an `InitVar` or an `__init__` of its own shifted every
+    value after it (found re-running the audit on 0.27.0)."""
+    try:
+        params = list(inspect.signature(cls).parameters.values())
+    except (TypeError, ValueError):
+        return None
+    if any(p.kind is not inspect.Parameter.POSITIONAL_OR_KEYWORD for p in params):
+        return None
+    return tuple(p.name for p in params)
+
+
+def _many_values(lhs, values: list):
+    """A long IN list as `SELECT CAST(value AS TEXT) FROM json_each(?)`, or None.
+
+    Each value is first converted as the column converts it (a Decimal, a
+    UUID, a date, an enum, a JSON-stored string become what is stored), and
+    compared as text: `json_each` gives a number no affinity, so a TEXT column
+    never equalled it, and a JSON column holds '"abc"' where json_each gave
+    abc. Unconverted, `__in` found nothing and `__not_in` everything (found
+    re-running the audit on 0.27.0). A column whose stored values are no
+    JSON scalars (bytes) keeps the ordinary IN.
+    """
+    try:
+        process = lhs.type.dialect_impl(_SQLITE).bind_processor(_SQLITE)
+        stored = [v if v is None or process is None else process(v) for v in values]
+    except Exception:
+        return None
+    if not all(v is None or type(v) in (int, str, float) for v in stored):
+        return None
+    rows = func.json_each(literal(json.dumps(stored), type_=Text())).table_valued("value")
+    return select(sa_cast(rows.c.value, Text())).scalar_subquery()
+
+
 def _first(value, *_):
     return value
 
@@ -1084,6 +1200,21 @@ def _is_clause(value) -> bool:
 
 
 _UNSET: Any = object()
+
+
+def _changes(dbapi) -> int:
+    """`total_changes`, or 0 on a connection closed under the transaction (its
+    COMMIT then says so)."""
+    try:
+        return dbapi.total_changes
+    except sqlite3.Error:
+        return 0
+
+
+async def _a_step() -> None:
+    _yielded.t = monotonic()
+    await asyncio.sleep(0)
+_SQLITE = _sqlite_dialect()
 # The largest LIMIT a read may run with on the event loop (`AsyncDB._bounded`).
 _INLINE_LIMIT = 1000
 _MANY_IN = 1000
@@ -1091,7 +1222,14 @@ _MANY_IN = 1000
 # How long inline work may keep the event loop before giving it a step
 # (`AsyncDB._ensure_engines`), and when it last did.
 _YIELD_EVERY = 0.010
-_yielded = [0.0]
+class _YieldClock(threading.local):
+    """When this thread's loop last got a step from `_ensure_engines`. One per
+    process let a loop in another thread reset it: this one then stopped
+    yielding, 140 ms stalls (found re-running the audit on 0.27.0)."""
+    t = 0.0
+
+
+_yielded = _YieldClock()
 
 # Keywords of the methods that take column names as keywords too. A column
 # with one of these names was not filtered on: `delete_many(status="failed",
@@ -1107,6 +1245,39 @@ _READ_KEYWORDS = frozenset({
 
 def _is_connection(value) -> bool:
     return isinstance(value, (Connection, _AwaitableConn))
+
+
+def _is_number_type(t) -> bool:
+    """INTEGER or REAL storage (a Decimal's is TEXT)."""
+    if isinstance(t, TypeDecorator):
+        t = t.impl_instance if hasattr(t, "impl_instance") else t.impl
+    return isinstance(t, (Integer, Numeric))
+
+
+class _NumberColumn(TypeDecorator):
+    """What `AsyncDB.col()` gives for a column of plain numbers: the same
+    column, whose arithmetic and comparisons with a Decimal column are the
+    Decimal's. `col("qty") * col("price")` multiplied as REAL and stored 15
+    digits of a total (found re-running the audit on 0.27.0)."""
+    impl = Integer
+    cache_ok = True
+
+    def __init__(self, impl_type):
+        super().__init__()
+        self.impl = impl_type
+
+    def load_dialect_impl(self, dialect):
+        return dialect.type_descriptor(self.impl)
+
+    class comparator_factory(TypeDecorator.Comparator):
+        def operate(self, op, *other, **kwargs):
+            right = other[0] if other else None
+            if _is_clause(right) and isinstance(getattr(right, "type", None), _DecimalDecorator):
+                if op in _DEC_ARITHMETIC:
+                    return getattr(func, _DEC_ARITHMETIC[op])(self.expr, right, type_=right.type)
+                if op in _DEC_COMPARE:
+                    return op(_decimal_ordered(sa_cast(self.expr, Text())), right)
+            return super().operate(op, *other, **kwargs)
 
 
 def _decimal_ordered(expr) -> ColumnElement:
@@ -1129,18 +1300,27 @@ class _DecimalDecorator(TypeDecorator):
         def _value(self, value):
             return value if _is_clause(value) else literal(value, type_=self.expr.type)
 
+        def _compared(self, value):
+            # A column of numbers as text, for the collation to compare it by
+            # number: with an INTEGER column on the other side SQLite turned
+            # the Decimal into a REAL first (found re-running the audit on
+            # 0.27.0).
+            if _is_clause(value) and _is_number_type(getattr(value, "type", None)):
+                return sa_cast(value, Text())
+            return self._value(value)
+
         def operate(self, op, *other, **kwargs):
             if op in _DEC_COMPARE and other[0] is not None:
-                return op(_decimal_ordered(self.expr), self._value(other[0]))
+                return op(_decimal_ordered(self.expr), self._compared(other[0]))
             if op is sa_operators.between_op:
                 return _decimal_ordered(self.expr).between(
-                    self._value(other[0]), self._value(other[1]),
+                    self._compared(other[0]), self._compared(other[1]),
                     symmetric=kwargs.get("symmetric", False),
                 )
             if op in (sa_operators.in_op, sa_operators.not_in_op):
                 values = other[0]
                 if isinstance(values, (list, tuple, set, frozenset)):
-                    values = [self._value(v) for v in values]
+                    values = [self._compared(v) for v in values]
                 left = _decimal_ordered(self.expr)
                 return left.in_(values) if op is sa_operators.in_op else left.not_in(values)
             if op in (sa_operators.asc_op, sa_operators.desc_op):
@@ -1254,6 +1434,15 @@ class _FromJSONText(TypeDecorator):
 
 
 _NUMBERS = frozenset({int, float})
+
+
+def _is_integer_type(t) -> bool:
+    """INTEGER storage: also a NewType or alias over int (`_FromJSONText`),
+    whose autoincrement key got a UUID and "datatype mismatch" (found
+    re-running the audit on 0.27.0)."""
+    return isinstance(t, Integer) or (
+        isinstance(t, _FromJSONText) and isinstance(t._impl_type, Integer)
+    )
 
 
 def _literal_type(tp):
@@ -1634,12 +1823,21 @@ def _attach_pragmas(
         # Only in one of esuls's transactions (`_guarded`), and not a BEGIN:
         # a caller who commits inside `transaction()` and goes on starts one.
         dbapi = conn.connection.dbapi_connection
-        if (
-            id(dbapi) in _in_our_transaction
-            and not dbapi.in_transaction
-            and statement.lstrip()[:5].upper() != "BEGIN"
-        ):
-            raise sqlite3.OperationalError(_LOST)
+        if id(dbapi) not in _in_our_transaction:
+            return
+        if not dbapi.in_transaction and statement.lstrip()[:5].upper() != "BEGIN":
+            # As SQLAlchemy's own errors: raised here, before its execute,
+            # a bare sqlite3 error would reach the caller unwrapped.
+            raise _wrap_db_error(sqlite3.OperationalError(_LOST), statement, None, conn.dialect)
+        if _ENDS_IT.match(statement):
+            # SQLAlchemy would not know: the block, committed, was then told
+            # it had been rolled back, and a retry wrote it twice (found
+            # re-running the audit on 0.27.0).
+            raise sa_exc.InvalidRequestError(
+                f"{statement.strip()[:40]!r} inside an esuls transaction: the "
+                f"block commits when it ends, or rolls back on an exception; "
+                f"to end it early use conn.commit() or conn.rollback()"
+            )
 
 
 class _EngineDisposalMarker:
@@ -1671,15 +1869,15 @@ def _maybe_warn_undisposed_engine(db_path: str, marker: _EngineDisposalMarker) -
 
     Runs in `weakref.finalize` context, so it must be import-time-safe and
     not require a running event loop. We only warn — the actual fd-level
-    cleanup is the OS's responsibility (the aiosqlite worker thread is
-    daemon-marked so it dies with the process either way).
+    cleanup is the OS's responsibility. The engines are registered per file
+    until `close()`, so in practice this runs at interpreter exit.
     """
     if marker.disposed:
         return
     warnings.warn(
         f"AsyncDB engine for {db_path!r} was garbage-collected without "
-        f"`await db.close()`. File descriptors and the aiosqlite worker "
-        f"thread will leak until process exit. Always call `await db.close()` "
+        f"`await db.close()`. Its connections stayed open until process "
+        f"exit. Always call `await db.close()` "
         f"or use `async with AsyncDB(...)`.",
         ResourceWarning,
         stacklevel=2,
@@ -1856,39 +2054,113 @@ def _needs_shared_fsync(db_path: Path) -> bool:
 _sync_fd = getattr(os, "fdatasync", os.fsync)
 
 
+class _WalFd:
+    """A descriptor of a file's -wal, kept open from its first commit to close().
+
+    Linux reports a failed writeback once to each open descriptor of the file,
+    and to one opened afterwards only if nobody has seen it yet. A descriptor
+    opened for each fsync missed an error another process, or the background
+    checkpoint, had seen first: the fsync succeeded, and the commits it
+    confirmed as durable were lost in a power cut (found re-running the audit
+    on 0.27.0).
+    """
+    __slots__ = ("fd", "ino", "guard")
+
+    def __init__(self):
+        self.fd: Optional[int] = None
+        self.ino: Optional[tuple] = None
+        self.guard = threading.Lock()
+
+    def keep(self, wal: str) -> bool:
+        """Have a descriptor of the -wal there is now; False if there is none."""
+        try:
+            st = os.stat(wal)
+        except FileNotFoundError:
+            return False
+        if self.ino != (st.st_dev, st.st_ino):
+            fd = os.open(wal, os.O_RDONLY)  # a WAL made anew: the old one is gone
+            self.drop()
+            self.fd, self.ino = fd, (st.st_dev, st.st_ino)
+        return True
+
+    def drop(self) -> None:
+        if self.fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(self.fd)
+        self.fd = self.ino = None
+
+
+_wal_fds: "dict[str, _WalFd]" = {}
+
+
+def _keep_wal_fd(path: str) -> None:
+    """Open the descriptor `_fsync_wal` uses, if not yet: right after a commit,
+    before its pages can be written back."""
+    kept = _wal_fds.get(path)
+    if kept is None:
+        kept = _wal_fds.setdefault(path, _WalFd())
+    if kept.fd is None:
+        with kept.guard, contextlib.suppress(OSError):
+            kept.keep(path + "-wal")
+
+
+def _drop_wal_fd(path: str) -> None:
+    kept = _wal_fds.pop(path, None)
+    if kept is not None:
+        with kept.guard:
+            kept.drop()
+
+
 def _fsync_wal(path: str, sync_dir: bool) -> None:
     """Flush the file's WAL: every frame written before the call is on disk after it.
 
     The first time, the directory too, as SQLite does for a WAL it created:
     otherwise the WAL's own directory entry could be lost with the frames.
     """
-    try:
-        fd = os.open(path + "-wal", os.O_RDONLY)
-    except FileNotFoundError:
-        return      # no WAL: a checkpoint moved everything into the file, and synced it
-    try:
-        _sync_fd(fd)
-    finally:
-        os.close(fd)
+    kept = _wal_fds.get(path)
+    if kept is None:
+        kept = _wal_fds.setdefault(path, _WalFd())
+    with kept.guard:
+        if not kept.keep(path + "-wal"):
+            return  # no WAL: a checkpoint moved everything into the file, and synced it
+        try:
+            _sync_fd(kept.fd)
+        except OSError as e:
+            raise _FsyncFailed(*e.args) from e
     if sync_dir:
         try:
             dir_fd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
         except OSError:
             return  # a platform that cannot open directories (Windows): nothing to sync
         try:
-            os.fsync(dir_fd)
+            try:
+                os.fsync(dir_fd)
+            except OSError as e:
+                raise _FsyncFailed(*e.args) from e
         finally:
             os.close(dir_fd)
 
 
+class _FsyncFailed(OSError):
+    """The fsync itself failed, not opening the file for it: only this makes
+    a file distrusted (`_fsync_failed`). Running out of descriptors once (a
+    burst of readers) did, and every durable write failed afterwards, while
+    committing (found re-running the audit on 0.27.0)."""
+
+
 class _FsyncRounds:
-    """The fsyncs of one file's WAL, in one event loop."""
-    __slots__ = ("next", "task", "dir_synced")
+    """The fsyncs of one file's WAL, in one event loop.
+
+    On a thread of their own: in the loop's default pool a durable save()
+    waited behind long reads, 15 s behind 24 unindexed finds (found
+    re-running the audit on 0.27.0)."""
+    __slots__ = ("next", "task", "dir_synced", "thread")
 
     def __init__(self):
         self.next: "Optional[asyncio.Future]" = None
         self.task: "Optional[asyncio.Task]" = None
         self.dir_synced = False
+        self.thread = _WriterThread("esuls-fsync")
 
 
 def _durability_ticket(db_path: Path) -> "asyncio.Future":
@@ -1908,6 +2180,7 @@ def _durability_ticket(db_path: Path) -> "asyncio.Future":
     if rounds.next is None:
         rounds.next = loop.create_future()
     ticket = rounds.next
+    _keep_wal_fd(key)
     if rounds.task is None:
         # Under `asyncio.eager_task_factory` the task runs at once, up to its
         # first await, and takes `rounds.next` with it: returning that, None,
@@ -1946,11 +2219,20 @@ async def _run_fsyncs(rounds: _FsyncRounds, path: str) -> None:
                 failed = _fsync_failed.get(path)
                 if failed is not None:
                     raise failed
-                await asyncio.to_thread(_fsync_wal, path, not rounds.dir_synced)
+                await rounds.thread.run(
+                    functools.partial(_fsync_wal, path, not rounds.dir_synced)
+                )
             except Exception as e:
-                _fsync_failed.setdefault(path, e)
+                if isinstance(e, _FsyncFailed):
+                    _fsync_failed.setdefault(path, e)
+                    error = _fsync_error(path, e)
+                else:
+                    error = sa_exc.OperationalError(
+                        f"committed, but not confirmed on disk: the fsync of "
+                        f"{path}-wal could not run", None, e,
+                    )
                 if not current.done():
-                    current.set_exception(_fsync_error(path, e))
+                    current.set_exception(error)
             else:
                 rounds.dir_synced = True
                 if not current.done():
@@ -2268,6 +2550,9 @@ def _forget_the_parents_connections() -> None:
     across a fork. So the child fails on such a file, saying so, and works on
     any other.
     """
+    # Made anew, not waited for: another thread of the parent may have held
+    # it at the fork, and nobody in the child would ever release it.
+    _db_state_guard._at_fork_reinit()
     with _db_state_guard:
         _open_in_the_parent.update(_engines_by_path)
         _inherited_at_fork.append((
@@ -2283,6 +2568,10 @@ def _forget_the_parents_connections() -> None:
         users = [db for group in _users_by_path.values() for db in list(group)]
         _users_by_path.clear()
     _wal_syncs.clear()
+    _dates_checked.clear()
+    for kept in list(_wal_fds.values()):
+        kept.drop()                     # the child's copies of the parent's
+    _wal_fds.clear()
     for db in users:
         db._engines = None
         db._schema_ready = False
@@ -2330,19 +2619,35 @@ def _wake(fut: "asyncio.Future") -> None:
         fut.set_result(None)
 
 
+# How long a loop handed the baton has to take it, before it passes on.
+_BATON_ANSWER = 0.1
+
+
 class _Baton:
-    """Which `_WriteLock`, and so which event loop, may write to a file."""
-    __slots__ = ("_mutex", "_holder", "_waiting")
+    """Which `_WriteLock`, and so which event loop, may write to a file.
+
+    Handed over to the next waiting loop, which takes it when it runs. A loop
+    that does not run (stopped between two `run_until_complete()`, or busy)
+    kept it: every other loop's writes failed after 30 s with the file free,
+    and for good once that loop closed (found re-running the audit on 0.27.0).
+    So the waiting loops look every `_BATON_ANSWER`, and take back a baton
+    handed over longer ago than that and not yet taken. The slow loop's writer
+    finds it gone when its loop runs, and waits again.
+    """
+    __slots__ = ("_mutex", "_holder", "_waiting", "_handed")
 
     def __init__(self):
         self._mutex = threading.Lock()
         self._holder: Optional[object] = None
         self._waiting: "collections.deque" = collections.deque()
+        # When the holder was handed the baton, until it takes it.
+        self._handed: Optional[float] = None
 
     def try_take(self, holder) -> bool:
         with self._mutex:
             if self._holder is None:
                 self._holder = holder
+                self._handed = None
                 return True
             return False
 
@@ -2350,19 +2655,42 @@ class _Baton:
         """Wait for it, at most `timeout`; then "database is locked", as when
         another process keeps the file."""
         loop = asyncio.get_running_loop()
-        with self._mutex:
-            if self._holder is None:
-                self._holder = holder
-                return
-            entry = (holder, loop, loop.create_future())
-            self._waiting.append(entry)
+        end = loop.time() + timeout
+        entry = None
         try:
-            async with asyncio.timeout(timeout):
-                await entry[2]
+            while True:
+                with self._mutex:
+                    if self._holder is None or self._holder is holder:
+                        self._holder, self._handed = holder, None
+                        if entry is not None:
+                            with contextlib.suppress(ValueError):
+                                self._waiting.remove(entry)
+                        return
+                    if (self._handed is not None
+                            and monotonic() - self._handed > _BATON_ANSWER):
+                        self._holder = self._handed = None   # not taken: on to the next
+                        if entry is not None:
+                            with contextlib.suppress(ValueError):
+                                self._waiting.remove(entry)
+                        self._hand_on()
+                        if self._holder is holder or self._holder is None:
+                            self._holder, self._handed = holder, None
+                            return
+                        entry = None
+                    if entry is None or entry[2].done():
+                        if entry is not None:
+                            with contextlib.suppress(ValueError):
+                                self._waiting.remove(entry)
+                        entry = (holder, loop, loop.create_future())
+                        self._waiting.append(entry)
+                left = end - loop.time()
+                if left <= 0:
+                    raise TimeoutError
+                await asyncio.wait((entry[2],), timeout=min(left, _BATON_ANSWER))
         except BaseException as e:
             with self._mutex:
                 handed = self._holder is holder
-                if not handed:
+                if entry is not None:
                     with contextlib.suppress(ValueError):
                         self._waiting.remove(entry)
             if handed:                  # it came as we gave up: pass it on
@@ -2378,15 +2706,21 @@ class _Baton:
         with self._mutex:
             if self._holder is not holder:
                 return
-            self._holder = None
-            while self._waiting:
-                nxt, loop, fut = self._waiting.popleft()
-                try:
-                    loop.call_soon_threadsafe(_wake, fut)
-                except RuntimeError:    # that loop is closed
-                    continue
-                self._holder = nxt
-                return
+            self._holder = self._handed = None
+            self._hand_on()
+
+    def _hand_on(self) -> None:
+        """To the first waiting loop still open; under `_mutex`."""
+        while self._waiting:
+            nxt, loop, fut = self._waiting.popleft()
+            if loop.is_closed():
+                continue
+            try:
+                loop.call_soon_threadsafe(_wake, fut)
+            except RuntimeError:        # closed meanwhile
+                continue
+            self._holder, self._handed = nxt, monotonic()
+            return
 
 
 _batons: "dict[str, _Baton]" = {}
@@ -2490,11 +2824,15 @@ def _refuse_to_wait_for_itself(state: dict, key: str, what: str) -> None:
     """A write that takes the lock, from inside this task's own `transaction()`
     on the file, would wait for the block it is part of: forever, with the file
     locked for every other process too (the 0.23.1 audit, B9)."""
-    if state["lock_owners"].get(key) is asyncio.current_task():
+    if (state["lock_owners"].get(key) is asyncio.current_task()
+            or _migrating.get() == key or _transaction_here(key) is not None):
+        # A task the block started counts as the block: `gather(db.save(a),
+        # db.save(b))` in there waited forever (found re-running the audit on
+        # 0.27.0).
         raise RuntimeError(
-            f"{what} without conn= inside this task's own write transaction() "
-            f"on {key} would wait for that transaction to end, i.e. forever: "
-            f"pass conn=conn to write inside it"
+            f"{what} without conn= inside a write transaction() on {key}, or a "
+            f"task it started, would wait for that transaction to end, i.e. "
+            f"forever if the block waits for it: pass conn=conn to write inside it"
         )
 
 
@@ -2635,6 +2973,21 @@ async def _open_write(db_path: Path, deadline: float) -> "tuple[Engine, sqlite3.
     raise AssertionError("unreachable")  # pragma: no cover
 
 
+async def _in_thread_to_the_end(fn, *args):
+    """`asyncio.to_thread`, where a cancellation waits for the thread first.
+
+    For work on a connection that goes back to the pool afterwards: a
+    cancelled `stream()` gave it back while the thread still read on it, and
+    the next readers got its old snapshot (found re-running the audit on
+    0.27.0)."""
+    fut = asyncio.get_running_loop().run_in_executor(None, functools.partial(fn, *args))
+    if await _wait_out(fut):
+        if not fut.cancelled():
+            fut.exception()             # retrieved: the cancellation wins
+        raise asyncio.CancelledError()
+    return fut.result()
+
+
 async def _wait_out(fut: "asyncio.Future") -> bool:
     """Wait for `fut` even if the caller is cancelled meanwhile.
 
@@ -2680,9 +3033,10 @@ class _WriterThread:
     or when it has been idle for a while. Leaving an idle one behind would make
     a later `os.fork()` in this process unsafe.
     """
-    __slots__ = ("_jobs", "_guard", "_thread", "_loop_end")
+    __slots__ = ("_jobs", "_guard", "_thread", "_loop_end", "_name")
 
-    def __init__(self):
+    def __init__(self, name: str = "esuls-writer"):
+        self._name = name
         self._jobs: "queue.SimpleQueue" = queue.SimpleQueue()
         self._guard = threading.Lock()
         self._thread: "Optional[threading.Thread]" = None
@@ -2701,7 +3055,7 @@ class _WriterThread:
             if self._thread is None:
                 # Daemon: idle, it must not hold up the interpreter's exit.
                 thread = threading.Thread(
-                    target=self._work, name="esuls-writer", daemon=True,
+                    target=self._work, name=self._name, daemon=True,
                 )
                 thread.start()
                 self._thread = thread
@@ -3008,7 +3362,19 @@ async def _run_checkpoint(cp: _Checkpoints, db_path: Path) -> None:
                 raise asyncio.CancelledError()
             cp.last = fut.result()
     except Exception as e:
-        logger.debug(f"background checkpoint of {key} skipped: {e}")
+        if _io_error(e):
+            # SQLite fsyncs the WAL before a checkpoint: an I/O error there
+            # is an fsync that failed, and was then seen by no esuls round
+            # (found re-running the audit on 0.27.0).
+            _fsync_failed.setdefault(key, e)
+            logger.error(f"checkpoint of {key} failed: {e}")
+        else:
+            logger.debug(f"background checkpoint of {key} skipped: {e}")
+
+
+def _io_error(e: BaseException) -> bool:
+    """SQLITE_IOERR, any of its extended codes."""
+    return isinstance(e, sqlite3.Error) and (getattr(e, "sqlite_errorcode", 0) & 0xFF) == 10
 
 
 class _FastStmt:
@@ -3237,8 +3603,17 @@ def _run_group(dbapi, batch: list) -> list:
             try:
                 rowcount = dbapi.execute(stmt.sql, params).rowcount
             except Exception as e:
+                own = _wrap_db_error(e, stmt.sql, params, stmt.dialect)
+                if not _in_transaction(dbapi):
+                    # SQLite rolled it all back (a full disk): the writes before
+                    # this one went with it, the rest have not run. They go
+                    # again; every one was told "no such savepoint", the
+                    # disk's error hidden (found re-running the audit on 0.27.0).
+                    done = len(outcomes)
+                    return [*[(None, _AGAIN)] * done, (None, own),
+                            *[(None, _AGAIN)] * (len(batch) - done - 1)]
                 dbapi.execute("ROLLBACK TO esuls_write")
-                outcomes.append((None, _wrap_db_error(e, stmt.sql, params, stmt.dialect)))
+                outcomes.append((None, own))
             else:
                 outcomes.append((rowcount, None))
             dbapi.execute("RELEASE esuls_write")
@@ -3252,6 +3627,10 @@ def _run_group(dbapi, batch: list) -> list:
             for _, own in outcomes
         ]
     return outcomes
+
+
+# A member of a group whose transaction SQLite ended: queued again.
+_AGAIN = object()
 
 
 def _settle_when_durable(batch: list, outcomes: list, ticket: "asyncio.Future") -> None:
@@ -3304,16 +3683,33 @@ async def _drain_writes(queue: _WriteQueue, db_path: Path, lock: _WriteLock) -> 
                 if not batch:
                     continue
                 try:
+                    # Until the first deadline: with the last, the oldest write
+                    # waited up to twice its 30 s (found re-running the audit
+                    # on 0.27.0). The others go back in the queue.
                     writer, dbapi = await _open_write(
-                        db_path, max(item[3] for item in batch)
+                        db_path, min(item[3] for item in batch)
                     )
                 except Exception as e:
-                    _settle(batch, [(None, e)] * len(batch))
+                    now = loop.time()
+                    if "database is locked" in str(e):
+                        later = [item for item in batch if item[3] > now and not item[2].done()]
+                        _settle([i for i in batch if i not in later],
+                                [(None, e)] * (len(batch) - len(later)))
+                        queue.pending.extendleft(reversed(later))
+                    else:
+                        _settle(batch, [(None, e)] * len(batch))
                     batch = []
                     continue
                 # Again, now that the lock is ours: the wait for it can be long,
-                # and a caller that gave up meanwhile must not be written.
+                # and a caller that gave up meanwhile must not be written. What
+                # was queued meanwhile joins the group: a write that came a
+                # step of the loop later (`_YIELD_EVERY`) made a COMMIT of its
+                # own.
                 batch = [item for item in batch if not item[2].done()]
+                while queue.pending and len(batch) < _MAX_GROUP:
+                    item = queue.pending.popleft()
+                    if not item[2].done():
+                        batch.append(item)
                 if not batch:
                     _rollback_quietly(dbapi)
                     continue
@@ -3331,6 +3727,12 @@ async def _drain_writes(queue: _WriteQueue, db_path: Path, lock: _WriteLock) -> 
                     _rollback_quietly(dbapi)
                     err = _wrap_db_error(e, None, None, writer.dialect)
                     outcomes = [(None, err)] * len(batch)
+                if any(out[1] is _AGAIN for out in outcomes):
+                    queue.pending.extendleft(reversed(
+                        [item for item, out in zip(batch, outcomes) if out[1] is _AGAIN]))
+                    kept = [(item, out) for item, out in zip(batch, outcomes)
+                            if out[1] is not _AGAIN]
+                    batch, outcomes = [k[0] for k in kept], [k[1] for k in kept]
                 _after_commit(db_path, dbapi)
                 if writer in _shared_fsync_writers:
                     # Committed, not yet durable: the callers hear back after the
@@ -3545,7 +3947,24 @@ class _Ran:
         return getattr(self.result, name)
 
 
-_ENDS_TRANSACTION = re.compile(r"^\s*(COMMIT|END|ROLLBACK|BEGIN)\b", re.IGNORECASE)
+_ENDS_TRANSACTION = re.compile(
+    r"(?:\s+|--[^\n]*(?:\n|$)|/\*.*?\*/)*"
+    r"(COMMIT|END|ROLLBACK(?!\s+(TRANSACTION\s+)?TO\b)|BEGIN)\b",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _no_transaction_end(action, *_):
+    """SQLite authorizer for migrations: no BEGIN, COMMIT, END or ROLLBACK
+    (savepoints, a ROLLBACK TO included, are another action and pass)."""
+    return sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_TRANSACTION else sqlite3.SQLITE_OK
+
+
+# The file whose migrations the running code is part of: a task they start
+# inherits it, and an AsyncDB of that file used there would wait for them.
+_migrating: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar(
+    "esuls_migrating", default=None,
+)
 
 
 class _MigrationConn(_AwaitableConn):
@@ -3647,12 +4066,16 @@ class _ModelBase:
 
     @classmethod
     def from_dict(cls: Type[SchemaType], data: dict) -> SchemaType:
-        """Decode any `b64:...` strings back into bytes for bytes-typed fields.
+        """The object `to_dict()` was made from, also after a trip through JSON.
 
-        Non-bytes fields pass through unchanged — a `str` field that happens
-        to hold the literal text `"b64:..."` is preserved as-is.
+        Each field is read back by its annotation, as a JSON column is: dates,
+        times, Decimals, UUIDs, enums, nested dataclasses, dict keys. Only
+        bytes were, and `from_dict(json.loads(json.dumps(x.to_dict())))` gave
+        strings where `x` had dates (found re-running the audit on 0.27.0).
+        A `str` field that happens to hold the literal text `"b64:..."` is
+        preserved as-is; a value of another shape is kept as it came.
         """
-        type_hints = get_type_hints(cls)
+        type_hints, readers = _transport_readers(cls)
         converted: Dict[str, Any] = {}
         for k, v in data.items():
             if (
@@ -3661,6 +4084,11 @@ class _ModelBase:
                 and _is_bytes_field(type_hints.get(k))
             ):
                 converted[k] = base64.b64decode(v[len(_B64_PREFIX):])
+            elif v is not None and (read := readers.get(k)) is not None:
+                try:
+                    converted[k] = read(v)
+                except Exception:
+                    converted[k] = v
             else:
                 converted[k] = v
         return cls(**converted)
@@ -3670,7 +4098,7 @@ class _ModelBase:
             return None
         if isinstance(value, datetime):
             return value.isoformat()
-        if isinstance(value, date):
+        if isinstance(value, (date, time)):
             return value.isoformat()
         if isinstance(value, bytes):
             return _B64_PREFIX + base64.b64encode(value).decode("ascii")
@@ -3685,12 +4113,26 @@ class _ModelBase:
         if isinstance(value, (list, tuple, set, frozenset)):
             return [self._serialize_value(v) for v in value]
         if isinstance(value, dict):
-            return {k: self._serialize_value(v) for k, v in value.items()}
+            return {_stringify_dict_key(k): self._serialize_value(v) for k, v in value.items()}
         if hasattr(value, "to_dict"):
             return value.to_dict()
         if is_dataclass(value):
-            return asdict(value)
+            # Field by field: `asdict` left the dates of a nested dataclass
+            # as dates, which json.dumps refuses.
+            return {f.name: self._serialize_value(getattr(value, f.name)) for f in fields(value)}
         return value
+
+
+@functools.lru_cache(maxsize=None)
+def _transport_readers(cls) -> tuple:
+    """(type hints, field -> reader) for `from_dict`, once per class."""
+    hints = get_type_hints(cls)
+    readers = {}
+    for f in fields(cls):
+        read = _json_reader(hints.get(f.name))
+        if read is not None and not _is_bytes_field(hints.get(f.name)):
+            readers[f.name] = read
+    return hints, readers
 
 
 @dataclass
@@ -3829,6 +4271,10 @@ class AsyncDB(Generic[SchemaType]):
             )
         self.db_path = Path(db_path).expanduser().resolve()
         self._path_str = str(self.db_path)
+        _sweep_files()
+        with _db_state_guard:
+            _objects_by_path[self._path_str] = _objects_by_path.get(self._path_str, 0) + 1
+        weakref.finalize(self, _gone_paths.append, self._path_str)
         if synchronous is not None:
             _declare_synchronous(self._path_str, synchronous)
         self.schema_class = schema_class
@@ -3879,7 +4325,6 @@ class AsyncDB(Generic[SchemaType]):
         # bookkeeping is not a rounding error.
         self._engines: Optional[tuple[Engine, Engine]] = None
         self._schema_ready = False
-        self._had_table = False
         # The background rewrite of dates stored in another zone, if started.
         self._datetimes_fixed: "Optional[asyncio.Task]" = None
         # Point-write statements compiled once per shape (see `_FastStmt`).
@@ -3917,9 +4362,7 @@ class AsyncDB(Generic[SchemaType]):
         # when the dataclass takes its fields in that order, without a dict.
         names = tuple(c.name for c in self._table.columns)
         every = fields(schema_class)
-        if not later and all(not f.kw_only for f in every) and tuple(
-            f.name for f in every
-        ) == names:
+        if not later and _init_takes(schema_class) == names:
             self._make_row = schema_class
         else:
             self._make_row = lambda *r, _k=names, _m=self._make: _m(dict(zip(_k, r)))
@@ -3948,6 +4391,15 @@ class AsyncDB(Generic[SchemaType]):
         self._indexed_columns.difference_update(
             c.name for c in self._table.columns if isinstance(c.type, _DecimalDecorator)
         )
+        # Those where a value is in one row at most.
+        pk = [c.name for c in self._table.primary_key]
+        self._unique_columns: set[str] = set(pk) if len(pk) == 1 else set()
+        self._unique_columns.update(c.name for c in self._table.columns if c.unique)
+        self._unique_columns.update(
+            ix.columns[0].name for ix in self._table.indexes
+            if ix.unique and len(ix.columns) == 1
+        )
+        self._unique_columns &= self._indexed_columns
 
     # ──────────────── engines + write lock ────────────────
 
@@ -3964,7 +4416,8 @@ class AsyncDB(Generic[SchemaType]):
             self.__dict__["_stmt_by_id_cache"] = stmt
         return stmt
 
-    def _bounded(self, filters: Dict[str, Any], limit: Optional[int], order_by=None) -> bool:
+    def _bounded(self, filters: Dict[str, Any], limit: Optional[int], order_by=None,
+                 offset=None, *, rows: bool = True) -> bool:
         """Is this read guaranteed to touch a bounded slice of the table?
 
         The whole point of executing inline is that a point read is 4
@@ -3979,28 +4432,63 @@ class AsyncDB(Generic[SchemaType]):
         when it happens to match two rows, because the schema is what we can
         check and the data is not.
         """
-        # An equality on an index reads the rows that have that value. A range
-        # on it may read the whole table, as `find(n__gte=0)` did, on the
-        # loop: every task of the process stood still meanwhile (the 0.23.1
-        # audit, C5).
-        for key in filters:
-            name, op = self._split_key(key)
-            if name in self._indexed_columns and op in ("eq", "in"):
-                return True
+        # A range on an index may read the whole table, as `find(n__gte=0)`
+        # did, on the loop: every task of the process stood still meanwhile
+        # (the 0.23.1 audit, C5). An equality reads the rows that have that
+        # value: one on a unique column, any number on another index, where
+        # `find(name="a")` made 100,000 objects in 212 ms on the loop, and an
+        # `in` of 40,000 ids as many (found re-running the audit on 0.27.0).
+        # Rows that are only counted (`rows=False`) cost little each.
         # A LIMIT bounds the work only when SQLite can stop early: no filter
         # it has to test row by row (`exists(kind="zzz")` read the table to
         # find nothing), no ORDER BY on a column without an index (it sorts
-        # everything first), and not a limit of 100,000.
-        if type(limit) is not int or limit > _INLINE_LIMIT or filters:
+        # everything first), and not a limit of 100,000, or an OFFSET that
+        # reads 390,000 rows to skip them.
+        small = (type(limit) is int and type(offset) in (int, type(None))
+                 and limit + (offset or 0) <= _INLINE_LIMIT)
+        on_index = bool(filters)
+        for key, value in filters.items():
+            name, op = self._split_key(key)
+            if name not in self._indexed_columns or op not in ("eq", "in"):
+                on_index = False
+                continue
+            if op == "in" and (not isinstance(value, (list, tuple, set, frozenset))
+                               or len(value) > _INLINE_LIMIT):
+                on_index = False
+                continue
+            if name in self._unique_columns or not rows:
+                return True
+        if on_index and small and not order_by:
+            return True
+        if not small or filters:
             return False
         for entry in [order_by] if isinstance(order_by, str) else (order_by or ()):
             if str(entry).lstrip("-") not in self._indexed_columns:
                 return False
         return True
 
+    def _pending_tx(self) -> Optional[Connection]:
+        """The open transaction this table's schema was just made in, if any.
+
+        A table first used inside another table's `transaction()` is created
+        or altered in that transaction (`_ensure_schema_initialized`), and
+        until it commits no other connection sees it: a read of it from a
+        reader connection failed with "no such table" or "no such column"
+        (found re-running the audit on 0.27.0). Its reads run on the
+        transaction's connection meanwhile.
+        """
+        if self._db_key in _initialized_dbs:
+            return None
+        tx = _transaction_here(self._path_str)
+        return None if tx is None else _raw_conn(tx)
+
     async def _read(self, fn, *, bounded: bool):
         """Execute a read: inline when bounded, in a worker thread otherwise."""
         _, reader = await self._ensure_engines()
+        if not self._schema_ready:
+            tx = self._pending_tx()
+            if tx is not None:
+                return fn(tx)
 
         def _run():
             with reader.connect() as conn:
@@ -4106,8 +4594,8 @@ class AsyncDB(Generic[SchemaType]):
         as the list lasted, 1.5 s for 20,000 (the 0.23.1 audit, C5).
         """
         now = monotonic()
-        if now - _yielded[0] > _YIELD_EVERY:
-            _yielded[0] = now
+        if now - _yielded.t > _YIELD_EVERY:
+            _yielded.t = now
             await asyncio.sleep(0)
         if self._engines is None:
             _refuse_if_open_in_the_parent(self._path_str)
@@ -4115,6 +4603,12 @@ class AsyncDB(Generic[SchemaType]):
             self._engines = _get_engines(self.db_path)
             with _db_state_guard:
                 _users_by_path.setdefault(self._path_str, weakref.WeakSet()).add(self)
+            if not self._schema_ready:
+                await self._ensure_schema_initialized()
+            # A table made ready inside a transaction, by an instance without
+            # engines then: its dates are looked at now that it has them.
+            self._check_dates_once()
+            return self._engines
         if not self._schema_ready:
             await self._ensure_schema_initialized()
         return self._engines
@@ -4157,17 +4651,19 @@ class AsyncDB(Generic[SchemaType]):
             # once that commits — if the caller rolls back, the CREATE TABLE
             # rolls back too and the next call must redo it.
             #
-            # No `schema_init_lock` here: the caller's transaction already
+            # No init lock here: the caller's transaction already
             # holds the write lock, and taking the init lock under it would
             # invert the order the normal path takes them in (init, then
             # write) — two tasks, each holding the lock the other waits for.
             await self._init_or_migrate_schema(_raw_conn(conn))
             if isinstance(conn, _TransactionConn):
                 conn.on_commit.append(functools.partial(_initialized_dbs.add, self._db_key))
+                conn.on_commit.append(self._check_dates_once)
             return
         state = _db_loop_state()
         key = self._path_str
-        if state.get("init_owner", {}).get(key) is asyncio.current_task():
+        if (state.get("init_owner", {}).get(key) is asyncio.current_task()
+                or _migrating.get() == key):
             # From inside a migration: it would wait for the migration it is
             # part of, forever (the 0.23.1 audit, C12).
             raise RuntimeError(
@@ -4175,7 +4671,13 @@ class AsyncDB(Generic[SchemaType]):
                 f"same file would wait for the migration to end: in upgrade(conn) "
                 f"use conn.execute(...), or this AsyncDB's writes with conn=conn"
             )
-        async with state["schema_init_lock"]:
+        # One per file: with one per loop, a first use on another file inside
+        # a transaction() waited for an init that waited for that transaction,
+        # for good (found re-running the audit on 0.27.0).
+        init_lock = state["init_locks"].get(key)
+        if init_lock is None:
+            init_lock = state["init_locks"][key] = asyncio.Lock()
+        async with init_lock:
             if self._db_key in _initialized_dbs:
                 self._schema_ready = True
                 return
@@ -4192,10 +4694,22 @@ class AsyncDB(Generic[SchemaType]):
                     state["lock_owners"].pop(key, None)
             _initialized_dbs.add(self._db_key)
             self._schema_ready = True
-            if self._had_table and self._datetime_columns():
-                self._datetimes_fixed = asyncio.get_running_loop().create_task(
-                    self._fix_stored_datetimes()
-                )
+            self._check_dates_once()
+
+    def _check_dates_once(self) -> None:
+        """Start `_fix_stored_datetimes`, once per process and table, from
+        whichever path made the table ready: started only on the normal one,
+        it never ran where a table's first use was inside a transaction
+        (found re-running the audit on 0.27.0)."""
+        mark = (self._path_str, self.table_name)
+        if self._engines is None or mark in _dates_checked or not self._datetime_columns():
+            return              # without engines: `_ensure_engines` calls again
+        _dates_checked.add(mark)
+        # In a context of its own: started inside a transaction() block, it is
+        # no part of it, and its write waits for the block to end.
+        self._datetimes_fixed = asyncio.get_running_loop().create_task(
+            self._fix_stored_datetimes(), context=contextvars.Context(),
+        )
 
     def _datetime_columns(self) -> list[str]:
         return [c.name for c in self._table.columns
@@ -4215,7 +4729,11 @@ class AsyncDB(Generic[SchemaType]):
             where = " OR ".join(
                 f"(typeof(\"{c}\") = 'text' AND \"{c}\" NOT GLOB :g)" for c in cols
             )
-            _, reader = await self._ensure_engines()
+            # The engines as they are: reopened from here, the file came back
+            # after its last close() (found re-running the audit on 0.27.0).
+            if self._engines is None:
+                return 0
+            reader = self._engines[1]
 
             def _look() -> bool:
                 with reader.connect() as conn:
@@ -4300,8 +4818,30 @@ class AsyncDB(Generic[SchemaType]):
                 with _guarded(dbapi), writer.begin() as conn:
                     if conn.execute(text("PRAGMA foreign_keys")).scalar():
                         raise RuntimeError("foreign keys still on: migrations not run")
-                    applied = await _apply_pending_migrations(conn, self.migrations_dir)
-                    broken = conn.execute(text("PRAGMA foreign_key_check")).fetchall()
+                    # Broken references already in the file (written with
+                    # foreign keys off, by the sqlite3 shell say) are not the
+                    # migrations' doing: only new ones fail them.
+                    before = set(conn.execute(text("PRAGMA foreign_key_check")).fetchall())
+                    if before:
+                        logger.warning(
+                            f"{self.db_path}: {len(before)} broken foreign key "
+                            f"reference(s) already in the file, e.g. table "
+                            f"{next(iter(before))[0]!r}"
+                        )
+                    # SQLite itself refuses BEGIN/COMMIT/ROLLBACK meanwhile:
+                    # `executescript()` and the sqlite3 connection's `commit()`
+                    # ended the transaction where `_MigrationConn` could not
+                    # see, and the migration then ran again at every start
+                    # (found re-running the audit on 0.27.0).
+                    dbapi.set_authorizer(_no_transaction_end)
+                    token = _migrating.set(self._path_str)
+                    try:
+                        applied = await _apply_pending_migrations(conn, self.migrations_dir)
+                    finally:
+                        _migrating.reset(token)
+                        dbapi.set_authorizer(None)
+                    broken = [r for r in conn.execute(text("PRAGMA foreign_key_check")).fetchall()
+                              if r not in before]
                     if broken:
                         raise RuntimeError(
                             f"migrations {applied} leave {len(broken)} broken foreign "
@@ -4317,8 +4857,13 @@ class AsyncDB(Generic[SchemaType]):
             with contextlib.suppress(sqlite3.Error):
                 off.execute("PRAGMA foreign_keys=ON")
         if applied:
-            # The other tables of the file look at themselves again.
+            # The other tables of the file look at themselves again, those
+            # already in use too: an index a rebuild dropped stayed missing
+            # (found re-running the audit on 0.27.0).
             with _db_state_guard:
+                for db in list(_users_by_path.get(self._path_str, ())):
+                    if db is not self:
+                        db._schema_ready = False
                 prefix = f"{self.db_path}:"
                 for k in [k for k in _initialized_dbs if k.startswith(prefix)]:
                     _initialized_dbs.discard(k)
@@ -4353,7 +4898,6 @@ class AsyncDB(Generic[SchemaType]):
             {"n": self.table_name},
         )
         table_exists = result.fetchone() is not None
-        self._had_table = table_exists
 
         # Whether the DATABASE is new, which is a different question from
         # whether this TABLE is new — and the distinction decides whether the
@@ -4380,7 +4924,12 @@ class AsyncDB(Generic[SchemaType]):
             self._own_the_declaration()
             _unclash_index_names(conn, self._metadata)
             try:
-                self._metadata.create_all(conn)
+                # This table and those it refers to, parents first; not every
+                # table of the file: a sibling was made from whatever
+                # declaration of it was constructed last, a read model without
+                # the model's CHECK and UNIQUE (found re-running the audit on
+                # 0.27.0). Each table is made at its own first use.
+                self._metadata.create_all(conn, tables=self._tables_needed())
             except sa_exc.NoReferencedTableError as e:
                 raise sa_exc.NoReferencedTableError(
                     f"{e.args[0] if e.args else e}\n\n"
@@ -4444,7 +4993,12 @@ class AsyncDB(Generic[SchemaType]):
         # `metadata.create_all`: with checkfirst it skips an existing table
         # WHOLESALE, indexes included, so a `metadata={"unique": True}` added to
         # a live table was silently never enforced.
-        await self._ensure_indexes(conn)
+        left_out = await self._ensure_indexes(conn)
+        if left_out and self.strict_schema:
+            raise RuntimeError(
+                f"strict_schema=True: UNIQUE on {self.table_name} ({', '.join(left_out)}) "
+                f"not enforced: the table holds duplicates. See the error above."
+            )
 
         # Drift detection: surface mismatches the retrofit cannot fix.
         await self._check_schema_drift(conn, retrofit_names)
@@ -4456,8 +5010,23 @@ class AsyncDB(Generic[SchemaType]):
         transaction is a good part of what esuls adds to SQLite there."""
         if (self._schema_ready and conn.__class__ is _TransactionConn
                 and conn.path == self._path_str):
-            return _DONE
+            if monotonic() - _yielded.t <= _YIELD_EVERY:
+                return _DONE
+            # A step for the loop every `_YIELD_EVERY`, as `_ensure_engines`
+            # gives one: 10,000 save(conn=) held it 185 ms (found re-running
+            # the audit on 0.27.0). Nothing else writes meanwhile: the block
+            # holds the lock.
+            return _a_step()
         return self._ensure_schema_initialized(conn)
+
+    async def _on_conn(self, conn: "ConnLike", fn, long: bool):
+        """`fn()` for a `conn=` write: in the writer thread if `long`, as the
+        same write without `conn=` runs. Inline, a batch of 50,000 held the
+        loop 959 ms, `save_each` of 20,000 5.7 s (found re-running the audit
+        on 0.27.0). The transaction holds the lock, so the thread is free."""
+        if long and conn.__class__ is _TransactionConn:
+            return await self._write_lock_in(_db_loop_state()).thread.run(fn)
+        return fn()
 
     def _check_same_file(self, conn: "ConnLike") -> None:
         """`conn=` must be a connection to this AsyncDB's file. One of another
@@ -4479,6 +5048,21 @@ class AsyncDB(Generic[SchemaType]):
                 f"{self.db_path}: SQLite cannot write two files in one transaction"
             )
 
+    def _tables_needed(self) -> list:
+        """This table and, recursively, those its foreign keys refer to."""
+        needed, todo = {}, [self._table]
+        while todo:
+            table = todo.pop()
+            if table.name in needed:
+                continue
+            needed[table.name] = table
+            for col in table.columns:
+                for fk in col.foreign_keys:
+                    parent = self._metadata.tables.get(fk.target_fullname.rpartition(".")[0])
+                    if parent is not None:
+                        todo.append(parent)
+        return list(needed.values())
+
     def _own_the_declaration(self) -> None:
         """Make this instance's Table the one the file's MetaData holds.
 
@@ -4497,6 +5081,13 @@ class AsyncDB(Generic[SchemaType]):
                 self._metadata._add_table(self._table.name, self._table.schema, self._table)
                 _table_owners[(self._path_str, self.table_name)] = self.schema_class
 
+    def _unique_alone(self, name: str) -> bool:
+        col = self._table.c[name]
+        if col.unique or col.primary_key:
+            return True
+        return any(ix.unique and [c.name for c in ix.columns] == [name]
+                   for ix in self._table.indexes)
+
     def _default_sql(self, col: Column, dialect) -> str:
         """` DEFAULT <value>` for a column added to an existing table, or "".
 
@@ -4508,7 +5099,10 @@ class AsyncDB(Generic[SchemaType]):
         single value for every row.
         """
         f = next((f for f in fields(self.schema_class) if f.name == col.name), None)
-        if f is None:
+        if f is None or self._unique_alone(col.name):
+            # A unique column keeps NULL in the rows already there: one
+            # default for all of them made its UNIQUE index impossible (found
+            # re-running the audit on 0.27.0).
             return ""
         if f.default is not dataclasses.MISSING:
             value = f.default
@@ -4563,15 +5157,36 @@ class AsyncDB(Generic[SchemaType]):
         )).fetchall())
 
         skipped: list[str] = []
-        for index in self._table.indexes:
-            cols = [c.name for c in index.columns]
-            if (tuple(cols), bool(index.unique)) in present:
+        # The declared indexes, and the composite UNIQUE constraints
+        # (`__unique_together__`): made only with a new table, they were never
+        # added to an existing one.
+        wanted = [(index, [c.name for c in index.columns], bool(index.unique))
+                  for index in self._table.indexes]
+        for constraint in self._table.constraints:
+            if isinstance(constraint, UniqueConstraint) and len(constraint.columns) > 1:
+                wanted.append((None, [c.name for c in constraint.columns], True))
+        for index, cols, unique in wanted:
+            if (tuple(cols), unique) in present:
                 continue
-            if taken.get(index.name, self.table_name) != self.table_name:
-                index.name = _clash_free_name(index, self.table_name)
+            name = index.name if index is not None else (
+                f"uq_{self.table_name}_" + "_".join(cols))
+            if name in taken:
+                # Another table's, or this table's on other columns (a column
+                # renamed by a migration keeps its index and the index its
+                # name): IF NOT EXISTS then made nothing, and said it had
+                # (found re-running the audit on 0.27.0).
+                base = (_clash_free_name(index, self.table_name) if index is not None
+                        else f"uq{len(self.table_name)}_{self.table_name}_" + "_".join(cols))
+                name, n = base, 1
+                while name in taken:
+                    n += 1
+                    name = f"{base}_{n}"
+                if index is not None:
+                    index.name = name
+            taken[name] = self.table_name
             quoted = ", ".join(f'"{c}"' for c in cols)
 
-            if index.unique:
+            if unique:
                 # NULLs are NOT duplicates: SQL treats them as distinct, so a
                 # UNIQUE index permits any number of rows with a NULL in the
                 # indexed column(s) — which is the whole reason a nullable
@@ -4590,19 +5205,19 @@ class AsyncDB(Generic[SchemaType]):
                     skipped.extend(cols)
                     logger.error(
                         f"{self.table_name}: duplicate values in "
-                        f"({', '.join(cols)}) — UNIQUE index {index.name!r} NOT "
+                        f"({', '.join(cols)}) — UNIQUE index {name!r} NOT "
                         "created. Deduplicate, then restart to enforce it."
                     )
                     continue
 
-            unique_sql = "UNIQUE " if index.unique else ""
+            unique_sql = "UNIQUE " if unique else ""
             conn.execute(text(
-                f'CREATE {unique_sql}INDEX IF NOT EXISTS "{index.name}" '
+                f'CREATE {unique_sql}INDEX IF NOT EXISTS "{name}" '
                 f'ON "{self.table_name}" ({quoted})'
             ))
             logger.info(
                 f"{self.table_name}: created missing {unique_sql.lower()}index "
-                f"{index.name!r} on ({', '.join(cols)})"
+                f"{name!r} on ({', '.join(cols)})"
             )
         return skipped
 
@@ -4785,6 +5400,26 @@ class AsyncDB(Generic[SchemaType]):
         "engine GC'd without close" `ResourceWarning`.
         """
         key = self._path_str
+        state = _db_loop_state()
+        with _db_state_guard:
+            others = [db for db in _users_by_path.get(key, ()) if db is not self]
+        if not others and (
+            state["lock_owners"].get(key) is asyncio.current_task() or _transaction_here(key)
+        ):
+            # The last user, which would wait for the lock. Before anything
+            # changes: it took the instance off the file's users, then refused
+            # (found re-running the audit on 0.27.0).
+            raise RuntimeError(
+                f"close() of {key} inside a write transaction() on it, or a task "
+                f"it started, would wait for the transaction to end: close after the block"
+            )
+        fixing = self._datetimes_fixed
+        if fixing is not None and not fixing.done():
+            # It reopened the file after its last close() (found re-running
+            # the audit on 0.27.0); it starts again at the next first use.
+            fixing.cancel()
+            await asyncio.wait((fixing,))
+            _dates_checked.discard((key, self.table_name))
         self._engines = None
         self._schema_ready = False
         with _db_state_guard:
@@ -4794,12 +5429,6 @@ class AsyncDB(Generic[SchemaType]):
                 users.discard(self)
                 if users:
                     return              # another AsyncDB still uses the file
-        state = _db_loop_state()
-        if state["lock_owners"].get(key) is asyncio.current_task():
-            raise RuntimeError(
-                f"close() of {key} inside this task's own write transaction() "
-                f"would wait for the transaction to end: close after the block"
-            )
         queue = state["queues"].get(key)
         if queue is not None and queue.task is not None:
             await asyncio.wait((queue.task,))
@@ -4808,9 +5437,14 @@ class AsyncDB(Generic[SchemaType]):
             await asyncio.wait((cp.task,))
         lock = self._write_lock_in(state)
         async with lock:
+            with _db_state_guard:
+                if _users_by_path.get(key):
+                    return              # an AsyncDB started using it meanwhile
             rounds = state["fsyncs"].pop(key, None)
-            if rounds is not None and rounds.task is not None:
-                await asyncio.wait((rounds.task,))
+            if rounds is not None:
+                if rounds.task is not None:
+                    await asyncio.wait((rounds.task,))
+                rounds.thread.stop()
             sync = _wal_syncs.pop(key, None)
             _fsync_failed.pop(key, None)
             lock.turn.end()
@@ -4822,6 +5456,17 @@ class AsyncDB(Generic[SchemaType]):
             if pair is not None:
                 await self._dispose(pair, sync)
             lock.turn.close()
+            with _db_state_guard:
+                for mark in [m for m in _dates_checked if m[0] == key]:
+                    _dates_checked.discard(mark)
+        if not lock.locked() and not lock.waiting:
+            # Nothing of this loop for the file is left to keep.
+            state["locks"].pop(key, None)
+            state["queues"].pop(key, None)
+        init_lock = state["init_locks"].get(key)
+        if init_lock is not None and not init_lock.locked():
+            state["init_locks"].pop(key, None)
+        _sweep_files()
 
     async def _dispose(self, pair: "tuple[Engine, Engine]", sync: "Optional[_WalSync]") -> None:
         writer, reader = pair
@@ -4833,9 +5478,12 @@ class AsyncDB(Generic[SchemaType]):
             if marker is not None:
                 marker.disposed = True
 
+        wal_of = self._path_str
+
         def _teardown() -> None:
             if sync is not None and sync.running():
                 sync.thread.join()      # it has the -wal open
+            _drop_wal_fd(wal_of)
             for engine in (reader, writer):
                 try:
                     engine.dispose()
@@ -4954,6 +5602,7 @@ class AsyncDB(Generic[SchemaType]):
         """
         writer, dbapi = await _open_write(self.db_path, deadline)
         conn = _TransactionConn(writer, dbapi, self._path_str)
+        changes = dbapi.total_changes
 
         def _commit() -> None:
             try:
@@ -4977,12 +5626,20 @@ class AsyncDB(Generic[SchemaType]):
             try:
                 yield conn
                 conn._dbapi = None
-                if _is_durable(writer):
+                # Over for the tasks it started: during a durable COMMIT, in a
+                # thread, they made a first use on its connection (found
+                # re-running the audit on 0.27.0).
+                conn.done = True
+                # A long one in the thread too, even without fsync: the COMMIT
+                # writes its pages to the WAL, 60 ms for 50,000 rows on the
+                # loop (found re-running the audit on 0.27.0).
+                if _is_durable(writer) or _changes(dbapi) - changes > _INLINE_LIMIT:
                     await self._write_lock_in(_db_loop_state()).thread.run(_commit)
                 else:
                     _commit()
             except BaseException:
                 conn._dbapi = None
+                conn.done = True
                 if conn._sa is not None and conn._trans.is_active:
                     conn._trans.rollback()
                 # Without SQLAlchemy; and after a COMMIT that SQLite refused (a
@@ -5127,7 +5784,10 @@ class AsyncDB(Generic[SchemaType]):
 
         Raises `ValueError` for a name the schema doesn't declare.
         """
-        return self._table.c[self._validate_column(name)]
+        column = self._table.c[self._validate_column(name)]
+        if type(column.type) in (Integer, Float):
+            return type_coerce(column, _NumberColumn(column.type))
+        return column
 
     def _split_key(self, key: str) -> "tuple[str, str]":
         """A filter key as (column, operator). A column may have "__" in its
@@ -5255,7 +5915,7 @@ class AsyncDB(Generic[SchemaType]):
         data = asdict(item)
         if data.get("id") is None and "id" in data:
             id_col = self._table.c.get("id")
-            if id_col is not None and isinstance(id_col.type, Integer):
+            if id_col is not None and _is_integer_type(id_col.type):
                 # Let SQLite assign rowid: a NULL does it as well as no value.
                 # A batch keeps the NULL: executemany binds every row with
                 # the columns of the first, and a new row first made the ids
@@ -5305,12 +5965,10 @@ class AsyncDB(Generic[SchemaType]):
                 # SQLite takes at most 32,766 parameters: 40,000 ids failed
                 # with "too many SQL variables" (the 0.23.1 audit, C12). Past
                 # _MANY_IN they go as one JSON array, read by json_each.
-                if len(value) > _MANY_IN and all(
-                    type(v) in (int, str, float) for v in value
-                ):
-                    value = select(func.json_each(
-                        literal(json.dumps(value), type_=Text())
-                    ).table_valued("value").c.value).scalar_subquery()
+                if len(value) > _MANY_IN:
+                    many = _many_values(lhs, value)
+                    if many is not None:
+                        value = many
             return lhs.in_(value) if op == "in" else lhs.not_in(value)
         if op == "is_null":
             # is_null=True → IS NULL; is_null=False → IS NOT NULL.
@@ -5571,6 +6229,8 @@ class AsyncDB(Generic[SchemaType]):
         can interleave on the connection. A failure retires the connection,
         as `_read` does.
         """
+        if conn is None and not self._schema_ready:
+            conn = self._pending_tx()
         if conn is not None:
             dbapi = conn.connection.dbapi_connection
             return query.rows(dbapi, values) if make is None else query.objects(dbapi, values, make)
@@ -5600,7 +6260,12 @@ class AsyncDB(Generic[SchemaType]):
             if name not in self._valid_columns or op not in _FAST_FILTER_OPS:
                 return None
             if op in ("is_null", "not_null"):
-                terms.append((name, op, bool(value), ()))
+                # The flag is written in the SQL, and the plans are kept by the
+                # value's type: 1 and 0 would share one (found re-running the
+                # audit on 0.27.0). Anything but a bool takes SQLAlchemy's path.
+                if type(value) is not bool:
+                    return None
+                terms.append((name, op, value, ()))
                 continue
             if op == "between":
                 if not isinstance(value, (tuple, list)) or len(value) != 2:
@@ -5644,8 +6309,9 @@ class AsyncDB(Generic[SchemaType]):
             plan = self._find_plans.get(shape, _NOT_NOW)
         except TypeError:                   # something unhashable: no plan
             shape, plan = None, None
-        if self._schema_ready and monotonic() - _yielded[0] <= _YIELD_EVERY:
-            reader = self._engines[1]           # what `_ensure_engines` would do
+        engines = self._engines
+        if self._schema_ready and engines is not None and monotonic() - _yielded.t <= _YIELD_EVERY:
+            reader = engines[1]                 # what `_ensure_engines` would do
         else:
             _, reader = await self._ensure_engines()
         if plan is _NOT_NOW:
@@ -5657,7 +6323,7 @@ class AsyncDB(Generic[SchemaType]):
             return False, None
         query, bounded, binds = plan
         values = {name: filters[k] if j is None else filters[k][j] for name, k, j in binds}
-        if bounded:
+        if bounded or (not self._schema_ready and self._pending_tx() is not None):
             return True, self._fast_read_rows(reader, query, values, None, make)
 
         # Compiled too, in a thread on a connection of the pool.
@@ -5684,7 +6350,8 @@ class AsyncDB(Generic[SchemaType]):
             for i, (_, op, _, operands) in enumerate(spec[0])
             for j in range(len(operands))
         )
-        return query, self._bounded(filters, limit, order_by), binds
+        return query, self._bounded(filters, limit, order_by, offset,
+                                    rows=kind != "count"), binds
 
     def _fast_find_call(self, spec, dialect):
         """(cache key, bind values) for a `_find_spec`, or None.
@@ -5955,15 +6622,30 @@ class AsyncDB(Generic[SchemaType]):
 
         if conn is not None:
             await self._ready_on(conn)
-            rows = [self._item_to_row(it, null_id=True) for it in items]
             stmt = self._build_upsert(conflict_target)
             # In a SAVEPOINT: failing on its 3rd row, the batch left the first
             # two in the transaction, committed if the caller handled the
             # error (the 0.23.1 audit, C7).
             raw = _raw_conn(conn)
-            with raw.begin_nested():
-                raw.execute(stmt, rows)
-            return len(rows)
+            dbapi = raw.connection.dbapi_connection
+
+            def _batch() -> int:
+                # The rows made here too, in the thread for a long batch.
+                rows = [self._item_to_row(it, null_id=True) for it in items]
+                raw.exec_driver_sql("SAVEPOINT esuls_batch")
+                try:
+                    raw.execute(stmt, rows)
+                except BaseException:
+                    # Undone only if there is still a transaction: after a full
+                    # disk SQLite has rolled it all back, and a ROLLBACK TO would
+                    # replace the disk's error with one about the savepoint.
+                    if _in_transaction(dbapi):
+                        raw.exec_driver_sql("ROLLBACK TO esuls_batch")
+                        raw.exec_driver_sql("RELEASE esuls_batch")
+                    raise
+                raw.exec_driver_sql("RELEASE esuls_batch")
+                return len(rows)
+            return await self._on_conn(conn, _batch, len(items) > _INLINE_LIMIT)
 
         await self._ensure_engines()
 
@@ -6028,7 +6710,8 @@ class AsyncDB(Generic[SchemaType]):
 
         if conn is not None:
             await self._ready_on(conn)
-            return _loop(_raw_conn(conn))
+            raw = _raw_conn(conn)
+            return await self._on_conn(conn, functools.partial(_loop, raw), len(items) > 10)
 
         await self._ensure_engines()
         return await self._locked_write(_loop, max_retries=max_retries, in_thread=True)
@@ -6045,8 +6728,9 @@ class AsyncDB(Generic[SchemaType]):
         # also compiled once, and run on the raw connection (`_FastRead`).
         stmt = self._stmt_by_id
         if _FAST_READS:
-            if self._schema_ready and monotonic() - _yielded[0] <= _YIELD_EVERY:
-                reader = self._engines[1]       # what `_ensure_engines` would do
+            engines = self._engines
+            if self._schema_ready and engines is not None and monotonic() - _yielded.t <= _YIELD_EVERY:
+                reader = engines[1]             # what `_ensure_engines` would do
             else:
                 _, reader = await self._ensure_engines()
             query = self._by_id
@@ -6121,7 +6805,7 @@ class AsyncDB(Generic[SchemaType]):
         # long read, not on the loop afterwards (600 ms for 300,000 rows).
         return await self._read(
             lambda c: [self._make(dict(row)) for row in c.execute(stmt).mappings()],
-            bounded=self._bounded(filters, limit, order_by),
+            bounded=self._bounded(filters, limit, order_by, offset),
         )
 
     async def find_columns(
@@ -6171,7 +6855,7 @@ class AsyncDB(Generic[SchemaType]):
 
         return await self._read(
             lambda c: [dict(row) for row in c.execute(stmt).mappings()],
-            bounded=self._bounded(filters, limit, order_by),
+            bounded=self._bounded(filters, limit, order_by, offset),
         )
 
     async def count(self, **filters) -> int:
@@ -6184,7 +6868,7 @@ class AsyncDB(Generic[SchemaType]):
             stmt = stmt.where(clause)
         return await self._read(
             lambda c: c.execute(stmt).scalar_one(),
-            bounded=self._bounded(filters, None),
+            bounded=self._bounded(filters, None, rows=False),
         )
 
     async def fetch_all(self) -> List[SchemaType]:
@@ -6360,8 +7044,11 @@ class AsyncDB(Generic[SchemaType]):
         if limit is not None:
             stmt = stmt.limit(limit)
 
-        rows = await self._read(lambda c: c.execute(stmt).mappings().all(), bounded=False)
-        return [dict(row) for row in rows]
+        # The dicts in the thread too: 155 ms on the loop for a group by id
+        # (found re-running the audit on 0.27.0).
+        return await self._read(
+            lambda c: [dict(row) for row in c.execute(stmt).mappings()], bounded=False,
+        )
 
     def _grouped(self, name: str) -> ColumnElement:
         """The column as GROUP BY and DISTINCT must see it: 9.5 and 9.50 are
@@ -6422,15 +7109,20 @@ class AsyncDB(Generic[SchemaType]):
                     stmt = stmt.order_by(col.asc())
 
         _, reader = await self._ensure_engines()
+        tx = None if self._schema_ready else self._pending_tx()
+        if tx is not None:
+            for row in tx.execute(stmt).mappings().all():
+                yield self._make(dict(row))
+            return
         with reader.connect() as conn:
             # In the thread too: an ORDER BY without an index sorts the whole
             # table before the first row, and that is here (100 ms for
             # 300,000 rows, on the loop).
-            result = await asyncio.to_thread(
+            result = await _in_thread_to_the_end(
                 conn.execution_options(yield_per=batch_size).execute, stmt
             )
             while True:
-                rows = await asyncio.to_thread(result.mappings().fetchmany, batch_size)
+                rows = await _in_thread_to_the_end(result.mappings().fetchmany, batch_size)
                 if not rows:
                     break
                 for row in rows:
@@ -6480,8 +7172,9 @@ class AsyncDB(Generic[SchemaType]):
 
         if conn is not None:
             await self._ready_on(conn)
-            result = _raw_conn(conn).execute(stmt)
-            return result.rowcount
+            raw = _raw_conn(conn)
+            return await self._on_conn(
+                conn, lambda: raw.execute(stmt).rowcount, not self._bounded(filters, None))
 
         await self._ensure_engines()
         # Same rule as reads: a filter the schema cannot bound may scan the
@@ -6577,8 +7270,9 @@ class AsyncDB(Generic[SchemaType]):
 
         if conn is not None:
             await self._ready_on(conn)
-            result = _raw_conn(conn).execute(stmt)
-            return result.rowcount
+            raw = _raw_conn(conn)
+            return await self._on_conn(
+                conn, lambda: raw.execute(stmt).rowcount, not self._bounded(filters, None))
 
         await self._ensure_engines()
         # Same rule as reads: a filter the schema cannot bound may scan the

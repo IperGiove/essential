@@ -133,9 +133,10 @@ async def test_bounded_reads_run_on_the_event_loop(db):
     try:
         for read in (
             lambda: db.get_by_id(row.id),            # by primary key
-            lambda: db.find(name="a"),               # by an indexed column
+            lambda: db.find(name="a", limit=10),     # by an indexed column, with a LIMIT
+            lambda: db.count(name="a"),              # counted on an index
             lambda: db.find(limit=10),               # bounded by LIMIT
-            lambda: db.find(name__in=["a"]),         # the SQLAlchemy path
+            lambda: db.find(name__in=["a"], limit=5),  # the SQLAlchemy path
         ):
             seen.clear()
             await read()
@@ -178,8 +179,11 @@ def test_bounded_classifies_by_schema_not_by_data(db_path=None, tmp_path=None):
     """`_bounded` is a schema question, answered without touching the data."""
     d = AsyncDB("/tmp/_esuls_bounded_check.db", "rows", _Row)
     assert d._bounded({"id": "x"}, None) is True          # primary key
-    assert d._bounded({"name": "x"}, None) is True        # declared index
-    assert d._bounded({"name__in": ["x"]}, None) is True  # op suffix stripped
+    assert d._bounded({"name": "x"}, None) is False       # declared index: any number of rows
+    assert d._bounded({"name": "x"}, 10) is True          # ...10 at most
+    assert d._bounded({"name": "x"}, None, rows=False) is True   # ...only counted
+    assert d._bounded({"name__in": ["x"]}, 10) is True    # op suffix stripped
+    assert d._bounded({"id__in": ["x"] * 1001}, None) is False   # 1001 lookups
     assert d._bounded({"name__like": "x%"}, None) is False  # LIKE: no index lookup
     assert d._bounded({"name__gte": "x"}, None) is False  # a range: maybe every row
     assert d._bounded({"other": "x"}, None) is False      # no index
