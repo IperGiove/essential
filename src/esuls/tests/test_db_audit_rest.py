@@ -235,7 +235,7 @@ def _disk_timeline(monkeypatch):
     return text
 
 
-async def test_c5_a_loop_of_writes_gives_the_loop_steps(tmp_path, monkeypatch):
+async def test_c5_a_loop_of_writes_gives_the_loop_steps(tmp_path, monkeypatch, capsys):
     timeline = _disk_timeline(monkeypatch)
     db = AsyncDB(tmp_path / "x.db", "rows", _Row)
     await db.count()
@@ -250,8 +250,14 @@ async def test_c5_a_loop_of_writes_gives_the_loop_steps(tmp_path, monkeypatch):
     # and more on a slower machine; with them, a step every 10 ms. The margin
     # is for slow CI runners (one saw 61 ms with a limit of 60).
     gap = await _worst_gap(many)
+    story = timeline(gap)
+    if os.environ.get("GITHUB_ACTIONS"):
+        # What the runners' disks do, pass or fail (temporary).
+        with capsys.disabled():
+            print(f"\n[c5] the loop stood still {gap:.3f} s at most\n{gap.where}\n"
+                  f"{story}")
     assert gap < 0.15, (f"the loop stood still {gap:.3f} s; its thread meanwhile:\n"
-                        f"{gap.where}\ntimeline:\n{timeline(gap)}")
+                        f"{gap.where}\ntimeline:\n{story}")
     await db.close()
 
 
