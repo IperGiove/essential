@@ -235,29 +235,29 @@ def _disk_timeline(monkeypatch):
     return text
 
 
-async def test_c5_a_loop_of_writes_gives_the_loop_steps(tmp_path, monkeypatch, capsys):
+async def test_c5_a_loop_of_writes_gives_the_loop_steps(tmp_path, monkeypatch):
     timeline = _disk_timeline(monkeypatch)
     db = AsyncDB(tmp_path / "x.db", "rows", _Row)
     await db.count()
 
-    async def many():
-        for i in range(12_000):
-            await db.save(_Row(id=str(i), name=str(i)), skip_errors=False)
-        for i in range(12_000):
-            await db.get_by_id(str(i))
+    def many(run):
+        async def _many():
+            for i in range(12_000):
+                await db.save(_Row(id=f"{run}{i}", name=f"{run}{i}"), skip_errors=False)
+            for i in range(12_000):
+                await db.get_by_id(f"{run}{i}")
+        return _many
 
     # Without the steps the loop stands still for the whole run, ~0.4 s here
-    # and more on a slower machine; with them, a step every 10 ms. The margin
-    # is for slow CI runners (one saw 61 ms with a limit of 60).
-    gap = await _worst_gap(many)
-    story = timeline(gap)
-    if os.environ.get("GITHUB_ACTIONS"):
-        # What the runners' disks do, pass or fail (temporary).
-        with capsys.disabled():
-            print(f"\n[c5] the loop stood still {gap:.3f} s at most\n{gap.where}\n"
-                  f"{story}")
-    assert gap < 0.15, (f"the loop stood still {gap:.3f} s; its thread meanwhile:\n"
-                        f"{gap.where}\ntimeline:\n{story}")
+    # and more on a slower machine; with them, a step every 10 ms. Twice, and
+    # the shorter of the two: a shared CI runner stops a process now and then
+    # for 0.2-0.3 s wherever it is (its fsyncs took 2-6 ms), and that is no
+    # stop of esuls's. A loop that never gets a step stops in both runs.
+    first = await _worst_gap(many("a"))
+    second = await _worst_gap(many("b"))
+    gap = min(first, second, key=float)
+    assert gap < 0.15, (f"the loop stood still {first:.3f} and {second:.3f} s; its "
+                        f"thread meanwhile:\n{gap.where}\ntimeline:\n{timeline(gap)}")
     await db.close()
 
 
