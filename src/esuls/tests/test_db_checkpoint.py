@@ -63,7 +63,7 @@ class _Spy:
     def install(self, monkeypatch):
         real = db_cli._checkpoint_file
 
-        def _checkpoint_file(path):
+        def _checkpoint_file(path, *rest):
             self.threads.append(threading.current_thread())
             self.running.set()
             try:
@@ -72,7 +72,7 @@ class _Spy:
                 time.sleep(self.hold)
                 if self.error is not None:
                     raise self.error
-                self.results.append(real(path))
+                self.results.append(real(path, *rest))
                 return self.results[-1]
             finally:
                 self.running.clear()

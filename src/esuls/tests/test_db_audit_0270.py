@@ -445,7 +445,7 @@ async def test_a_checkpoint_io_error_counts_as_a_failed_fsync(tmp_path, monkeypa
     db = AsyncDB(tmp_path / "x.db", "rows", _Row, synchronous="FULL")
     await db.save(_Row(id="a"), skip_errors=False)
 
-    def _eio(path):
+    def _eio(path, *rest):
         e = sqlite3.OperationalError("disk I/O error")
         e.sqlite_errorcode = 10 | (4 << 8)          # SQLITE_IOERR_FSYNC
         raise e
@@ -873,3 +873,59 @@ def test_a_fork_while_another_thread_holds_the_guard_does_not_hang_the_child():
     os.kill(pid, 9)
     os.waitpid(pid, 0)
     pytest.fail("the child hung in the fork handler")
+
+
+# ─── the disk's waits stay off the loop (L10, and the CI of 0.28.0) ─────
+
+
+async def test_the_checkpoint_starts_the_wal_over_itself(tmp_path):
+    """After a checkpoint the next commit starts the WAL over and fsyncs its
+    header: on the loop, 0.3-1.5 s on a CI runner's disk. The checkpoint's
+    thread does it now, so the commits after it append to a WAL already
+    started over."""
+    path = tmp_path / "x.db"
+    db = AsyncDB(path, "rows", _Row)
+    for i in range(300):
+        await db.save(_Row(name=str(i)), skip_errors=False)
+    key = str(path)
+    before = db_cli._wal_salts_at(key, 1)
+    cp = db_cli._Checkpoints()
+    await db_cli._run_checkpoint(cp, path)
+    after = db_cli._wal_salts_at(key, 1)
+    assert before is not None and after != before          # started over already
+    assert cp.last == (after, 0)
+    await db.save(_Row(name="next"), skip_errors=False)
+    assert db_cli._wal_salts_at(key, 1) == after             # appended, no restart
+    assert await db.count() == 301
+    await db.close()
+
+
+async def test_the_first_use_waits_for_the_disk_in_threads(tmp_path, monkeypatch):
+    """A new file's switch to WAL and its first commit fsync four or five
+    times: on the loop they held it 0.64 s with a 100 ms fsync. An index made
+    for an existing table read the whole table there."""
+    ran = []
+    real = db_cli._own_thread_to_the_end
+
+    async def spy(fn, *args):
+        ran.append(str(args[0]) if args else getattr(fn, "__qualname__", repr(fn)))
+        return await real(fn, *args)
+
+    monkeypatch.setattr(db_cli, "_own_thread_to_the_end", spy)
+    path = tmp_path / "x.db"
+    db = AsyncDB(path, "rows", _Row)
+    await db.save(_Row(name="a"), skip_errors=False)
+    assert any("<lambda>" in r for r in ran), ran            # the switch to WAL
+    assert any("commit" in r.lower() for r in ran), ran      # the first commit
+    await db.close()
+
+    @dataclass
+    class _Indexed(IdModel):
+        name: str = field(default="", metadata={"index": True})
+        n: int = field(default=0, metadata={"index": True})
+
+    ran.clear()
+    db = AsyncDB(path, "rows", _Indexed)
+    assert await db.count() == 1
+    assert any("CREATE INDEX" in r for r in ran), ran
+    await db.close()

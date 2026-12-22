@@ -340,7 +340,9 @@ async def test_a_turn_that_never_comes_does_not_stop_the_writes(db, other):
     for i in range(20):
         async with db.transaction() as conn:
             await db.save(_Row(name=f"y{i}"), conn=conn, skip_errors=False)
-    assert time.perf_counter() - t1 < 0.1
+    # Waiting for the turn again would cost 0.1 s each, 2 s in all. Half of
+    # that leaves room for FULL's 20 fsyncs on a slow disk (0.4 s at 20 ms).
+    assert time.perf_counter() - t1 < 1.0
     other.free_turn()
     await _until(lambda: _turn(db).line is None)
     assert other.take_turn(), "the turn that came late was kept"

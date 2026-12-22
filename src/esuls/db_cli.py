@@ -2836,17 +2836,22 @@ def _refuse_to_wait_for_itself(state: dict, key: str, what: str) -> None:
         )
 
 
-async def _retry_while_busy(attempt: Callable[[], Any], deadline: float) -> Any:
+async def _retry_while_busy(
+    attempt: Callable[[], Any], deadline: float, *, in_thread: bool = False,
+) -> Any:
     """Run `attempt()` until SQLite stops answering "busy", pausing ON THE LOOP.
 
     The pauses are SQLite's own schedule (`_BUSY_DELAYS`). Gives up with
     SQLite's "database is locked" once `deadline` (loop time) has passed —
-    however many attempts that took.
+    however many attempts that took. With `in_thread`, each attempt runs in a
+    thread of its own, for one that can wait for the disk.
     """
     loop = asyncio.get_running_loop()
     step = 0
     while True:
         try:
+            if in_thread:
+                return await _own_thread_to_the_end(attempt)
             return attempt()
         except sqlite3.OperationalError as e:
             if not _is_sqlite_busy(e):
@@ -2937,8 +2942,13 @@ async def _ensure_wal(db_path: Path) -> None:
         # Closing the last connection to a file checkpoints its WAL: after a
         # crash that can be a large one, and this runs on the loop.
         probe.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+        # In a thread: switching a new file to WAL is a small transaction of
+        # the rollback journal, three fsyncs and the directory's, which held
+        # the loop 0.3 s with a 100 ms fsync; a CI runner's disk froze it
+        # 0.5 s (the audit of 0.27.0, L10).
         await _retry_while_busy(
             lambda: probe.execute("PRAGMA journal_mode=WAL").fetchone(), deadline,
+            in_thread=True,
         )
     except sqlite3.Error:
         return
@@ -2971,6 +2981,17 @@ async def _open_write(db_path: Path, deadline: float) -> "tuple[Engine, sqlite3.
                 continue
             raise _wrap_db_error(e, "BEGIN IMMEDIATE", None, writer.dialect) from e
     raise AssertionError("unreachable")  # pragma: no cover
+
+
+async def _own_thread_to_the_end(fn, *args):
+    """`fn(*args)` in a thread of its own (`_in_own_thread`), where a
+    cancellation waits for the thread first: for work on a connection, or for
+    one that waits for the disk."""
+    fut = _in_own_thread(fn, *args)
+    if await _wait_out(fut):
+        fut.exception()                 # retrieved: the cancellation wins
+        raise asyncio.CancelledError()
+    return fut.result()
 
 
 async def _in_thread_to_the_end(fn, *args):
@@ -3301,14 +3322,55 @@ def _after_commit(db_path: Path, dbapi) -> None:
     cp.task = asyncio.get_running_loop().create_task(_run_checkpoint(cp, db_path))
 
 
-def _checkpoint_file(path: str) -> "tuple[Optional[bytes], int]":
-    """Checkpoint the file on a connection of its own; returns `_Checkpoints.last`."""
+def _checkpoint_file(path: str, writer=None) -> "tuple[Optional[bytes], int]":
+    """Checkpoint the file on a connection of its own; returns `_Checkpoints.last`.
+
+    With `writer`, the writer connection in the empty transaction that holds
+    the write lock, the WAL is started over here as well (`_restart_wal`).
+    """
     raw = sqlite3.connect(path, timeout=0, isolation_level=None)
     try:
-        _, pages, _ = raw.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
-        return _wal_salts_at(path, 1), max(pages, 0)
+        _, pages, copied = raw.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
     finally:
         raw.close()
+    salts = _wal_salts_at(path, 1)
+    if writer is not None and 0 < pages == copied and _restart_wal(writer):
+        after = _wal_salts_at(path, 1)
+        if after != salts:
+            return after, 0
+    return salts, max(pages, 0)
+
+
+def _restart_wal(dbapi) -> bool:
+    """Start the WAL over from its first page, in the checkpoint's thread.
+
+    After a checkpoint has copied the whole WAL into the file, the next commit
+    writes from the WAL's beginning again, and SQLite first fsyncs the WAL's
+    new header: that commit ran on the event loop, and the loop stood still
+    for the fsync, 0.3-1.5 s on a CI runner's disk (12,000 saves, 5 of them).
+    Here a commit that changes nothing (`user_version` written as it is) takes
+    that fsync instead, under the same write lock.
+
+    The empty transaction is restarted first: its snapshot is from before the
+    checkpoint, and a writer on one never starts the WAL over. False when
+    another program took the lock in between (busy_timeout is 0) or the WAL
+    could not start over; the next commit does it then, as before.
+    """
+    try:
+        dbapi.execute("ROLLBACK")
+        dbapi.execute("BEGIN IMMEDIATE")
+    except sqlite3.Error:
+        return False
+    try:
+        (version,) = dbapi.execute("PRAGMA user_version").fetchone()
+        dbapi.execute(f"PRAGMA user_version = {int(version)}")
+        dbapi.execute("COMMIT")
+        return True
+    except sqlite3.Error as e:
+        _rollback_quietly(dbapi)
+        if _io_error(e):
+            raise               # the header's fsync failed: `_run_checkpoint` says so
+        return False
 
 
 def _in_own_thread(fn, *args) -> "asyncio.Future":
@@ -3353,7 +3415,7 @@ async def _run_checkpoint(cp: _Checkpoints, db_path: Path) -> None:
                 db_path, pair[0], dbapi, loop.time() + _WRITE_LOCK_TIMEOUT
             )
             try:
-                fut = _in_own_thread(_checkpoint_file, key)
+                fut = _in_own_thread(_checkpoint_file, key, dbapi)
                 cancelled = await _wait_out(fut)
             finally:
                 _rollback_quietly(dbapi)
@@ -4873,9 +4935,19 @@ class AsyncDB(Generic[SchemaType]):
         writer, dbapi = await _open_write(self.db_path, deadline)
         _pre_begun.add(id(dbapi))
         try:
-            with _guarded(dbapi), writer.begin() as own_conn:   # takes over the transaction
-                await self._init_or_migrate_schema(own_conn)
-                _still_open(dbapi, writer.dialect)
+            with _guarded(dbapi), writer.connect() as own_conn:
+                trans = own_conn.begin()                # takes over the transaction
+                try:
+                    await self._init_or_migrate_schema(own_conn)
+                    _still_open(dbapi, writer.dialect)
+                    # In a thread: the first commit of a new file creates its
+                    # WAL and fsyncs it and the directory, on the loop 0.17 s
+                    # with a 100 ms fsync (the audit of 0.27.0, L10).
+                    await _own_thread_to_the_end(trans.commit)
+                except BaseException:
+                    if trans.is_active:
+                        trans.rollback()
+                    raise
         finally:
             _pre_begun.discard(id(dbapi))
             if _in_transaction(dbapi):            # never taken over, or a COMMIT refused
@@ -5197,7 +5269,7 @@ class AsyncDB(Generic[SchemaType]):
                 # happily. For a composite index the row is exempt if ANY of its
                 # columns is NULL, matching SQLite's own rule.
                 not_null = " AND ".join(f'"{c}" IS NOT NULL' for c in cols)
-                dupes = conn.execute(text(
+                dupes = await _own_thread_to_the_end(conn.execute, text(
                     f'SELECT COUNT(*) FROM (SELECT 1 FROM "{self.table_name}" '
                     f"WHERE {not_null} GROUP BY {quoted} HAVING COUNT(*) > 1)"
                 ))
@@ -5211,7 +5283,9 @@ class AsyncDB(Generic[SchemaType]):
                     continue
 
             unique_sql = "UNIQUE " if unique else ""
-            conn.execute(text(
+            # In a thread: it reads the whole table, 221 ms on the loop for
+            # 300,000 rows (the audit of 0.27.0, L10).
+            await _own_thread_to_the_end(conn.execute, text(
                 f'CREATE {unique_sql}INDEX IF NOT EXISTS "{name}" '
                 f'ON "{self.table_name}" ({quoted})'
             ))
