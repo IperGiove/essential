@@ -176,12 +176,15 @@ async def test_c5_a_loop_of_writes_gives_the_loop_steps(tmp_path):
     await db.count()
 
     async def many():
-        for i in range(4000):
+        for i in range(12_000):
             await db.save(_Row(id=str(i), name=str(i)), skip_errors=False)
-        for i in range(4000):
+        for i in range(12_000):
             await db.get_by_id(str(i))
 
-    assert await _worst_gap(many) < 0.06
+    # Without the steps the loop stands still for the whole run, ~0.4 s here
+    # and more on a slower machine; with them, a step every 10 ms. The margin
+    # is for slow CI runners (one saw 61 ms with a limit of 60).
+    assert await _worst_gap(many) < 0.15
     await db.close()
 
 
