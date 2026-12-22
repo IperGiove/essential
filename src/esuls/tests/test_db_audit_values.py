@@ -483,6 +483,7 @@ async def test_c6_a_table_made_by_an_older_esuls_reads_its_json_text(tmp_path, w
     path = tmp_path / "old.db"
     _raw(path, "CREATE TABLE t (id TEXT PRIMARY KEY, cents TEXT, alias TEXT, num TEXT)")
     _raw(path, "INSERT INTO t VALUES ('a', '9', '10', '1.5')")
+    _raw(path, "INSERT INTO t VALUES ('b', '10', '9', '10.5')")
 
     @dataclass
     class _Old(IdModel):
@@ -493,7 +494,11 @@ async def test_c6_a_table_made_by_an_older_esuls_reads_its_json_text(tmp_path, w
     db = AsyncDB(path, "t", _Old, strict_schema=True)        # not a reason to stop
     got = await db.get_by_id("a")
     assert (got.cents, got.alias, got.num) == (9, 10, 1.5)
-    assert any("compare as text" in w for w in warnings_logged)
+    # Compared as numbers, by CAST (0.29.0): as text '10' < '9'.
+    assert [r.id for r in await db.find(cents__gt=9)] == ["b"]
+    assert [r.id for r in await db.find(order_by="cents")] == ["a", "b"]
+    assert [r.id for r in await db.find(num__lt=2)] == ["a"]
+    assert not warnings_logged
     await db.close()
 
 

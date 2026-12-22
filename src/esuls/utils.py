@@ -6,18 +6,26 @@ import their dependency, so this module stays light for users that only
 need run_parallel.
 """
 import asyncio
+import inspect
 from pathlib import Path
-from typing import Awaitable, List, TypeVar, Union
+from typing import Awaitable, Callable, List, TypeVar, Union
 
 T = TypeVar("T")
 
 
 async def run_parallel(
-    *coroutines: Awaitable[T],
+    *tasks: Union[Awaitable[T], Callable[[], Awaitable[T]]],
     limit: int = 20,
     return_exceptions: bool = True,
 ) -> List[Union[T, BaseException]]:
-    """Run parallel coroutines with a semaphore limit, preserving order.
+    """Run tasks in parallel, at most `limit` at a time, preserving order.
+
+    Each task is a coroutine (`fetch(1)`) or a function without arguments that
+    returns one (`lambda: fetch(1)`). A function is called only when the task
+    gets its place: with 10,000 tasks and `limit=20`, only 20 coroutines exist
+    at a time. The README showed functions and the code took only coroutines:
+    every call answered `TypeError: 'function' object can't be awaited`, in
+    the results, since exceptions are returned.
 
     `return_exceptions` defaults to True so a single failure does not leave
     its siblings running as orphan tasks. With raw `asyncio.gather` and
@@ -32,15 +40,25 @@ async def run_parallel(
     classic "wait for everyone, surface failures in the result" semantics
     iterate the returned list and check `isinstance(r, BaseException)`.
     """
+    if limit < 1:
+        raise ValueError(f"limit must be at least 1, not {limit!r}: nothing would run")
+    for task in tasks:
+        if not inspect.isawaitable(task) and not callable(task):
+            raise TypeError(
+                f"run_parallel() takes coroutines or functions returning one, "
+                f"not {type(task).__name__}"
+            )
 
     semaphore = asyncio.Semaphore(limit)
 
-    async def limited_coroutine(coro: Awaitable[T]) -> T:
+    async def limited(task) -> T:
         async with semaphore:
-            return await coro
+            if not inspect.isawaitable(task):
+                task = task()
+            return await task
 
     results = await asyncio.gather(
-        *[limited_coroutine(coro) for coro in coroutines],
+        *[limited(task) for task in tasks],
         return_exceptions=return_exceptions,
     )
 

@@ -50,6 +50,12 @@ async def main():
 asyncio.run(main())
 ```
 
+Each task is a coroutine (`fetch_data(1)`) or a function without arguments that
+returns one (`lambda: fetch_data(1)`). A function is called only when its task
+gets a place, so with `limit=20` only 20 coroutines exist at a time, however
+many tasks there are. Results come back in the order of the tasks; an
+exception comes back in its place, unless `return_exceptions=False`.
+
 ### Database Client (AsyncDB)
 
 Built on SQLAlchemy 2.0 Core async. Dataclass-as-schema ergonomics; SQLite
@@ -155,14 +161,25 @@ use the public `utcnow()` clock (always timezone-aware UTC).
   on it reads the table, in a thread.
 - `datetime` is stored in UTC, whatever zone the value or the filter is in, and
   read back in UTC. Rows an older version stored with another offset are
-  rewritten in UTC once, in the background.
+  rewritten in UTC once, in the background. A `time` with an offset is stored
+  and read back in UTC too (09:00+02:00 as 07:00+00:00), so that it compares
+  right; a `time` without one stays as it is.
 - An `Enum` stores its values; a value the enum does not have is refused when
-  written (`ValueError`).
+  written (`ValueError`). One whose values are ints compares as numbers, also
+  when it is not an `IntEnum`.
 - `NewType` and `type X = ...` aliases are stored as the type they stand for;
-  `int | float` as a number. Lists, dicts and dataclasses are JSON, and come
-  back as their annotation says: `List[Decimal]` as Decimals, a nested
-  dataclass as itself, `Dict[date, int]` with dates for keys. `like` on a JSON
-  column matches its text.
+  `int | float` as a number. Up to 0.28 an alias over anything but a number was
+  JSON (`Money = NewType("Money", Decimal)` held `"9.50"`, compared as text):
+  the first start of 0.29 rewrites such a column, under the write lock, and a
+  background check rewrites rows an older process writes afterwards — except
+  for an alias over `str`, whose values cannot tell. Upgrade every process of a
+  file together.
+- Lists, dicts, tuples and dataclasses are JSON, and come back as their
+  annotation says: `List[Decimal]` as Decimals, `Tuple[Decimal, date]` as a list
+  of a Decimal and a date, a nested dataclass as itself, `Dict[date, int]` with
+  dates for keys. `like` on a JSON column matches its text.
+- `update_fields(id, n=db.col("n") + 1)` takes SQL expressions, as
+  `update_many` does.
 - `save(..., on_conflict="email")` updates the existing row and keeps its id.
 - A column named like a keyword of the method (`max_retries`, `conn`, `limit`)
   is filtered with `name__eq=...`; the write methods take `max_retries=` and a

@@ -689,6 +689,21 @@ def _raw_conn(conn: "ConnLike") -> Connection:
 # converted str-holding-"123" into int 123.
 
 
+def _unquoted(value):
+    """A value an older esuls stored as JSON text ('"9.50"'), as the text in
+    it; anything else as it is. A NewType or `type X = ...` alias over a
+    Decimal, a date, a UUID, a str... was a JSON column up to 0.28 (the audit
+    of 0.27.0, V4); a row a process of then writes still comes that way."""
+    if isinstance(value, str) and value[:1] == '"':
+        try:
+            out = json.loads(value)
+        except ValueError:
+            return value
+        if isinstance(out, str):
+            return out
+    return value
+
+
 def _json_encode_default(v):
     """JSON default for nested values embedded in list/dict/set columns."""
     if isinstance(v, datetime):
@@ -755,6 +770,8 @@ def _enum_member(enum_cls, value):
     try:
         return enum_cls(value)
     except ValueError:
+        if (plain := _unquoted(value)) is not value:
+            return _enum_member(enum_cls, plain)
         for member in enum_cls:
             if str(member.value) == str(value):
                 return member
@@ -897,13 +914,21 @@ def _json_reader(tp) -> Optional[Callable[[Any], Any]]:
         return lambda v: _enum_member(tp, v)
     if isinstance(tp, type) and is_dataclass(tp):
         hints = get_type_hints(tp)
-        readers = {f.name: _json_reader(hints.get(f.name)) for f in fields(tp) if f.init}
+        readers = {f.name: _json_reader(hints.get(f.name)) for f in fields(tp)}
+        init = {f.name for f in fields(tp) if f.init}
 
         def _dataclass(v):
             if not isinstance(v, dict) or not set(v) <= set(readers):
                 return v
-            return tp(**{k: x if x is None or readers[k] is None else readers[k](x)
-                         for k, x in v.items()})
+            values = {k: x if x is None or readers[k] is None else readers[k](x)
+                      for k, x in v.items()}
+            obj = tp(**{k: x for k, x in values.items() if k in init})
+            # A field with init=False was written too, and made the row come
+            # back as a dict (the audit of 0.27.0).
+            for k, x in values.items():
+                if k not in init:
+                    object.__setattr__(obj, k, x)
+            return obj
         return _dataclass
     origin, args = get_origin(tp), get_args(tp)
     if origin in (list, set, frozenset) or (origin is tuple and len(args) == 2 and args[1] is ...):
@@ -911,6 +936,15 @@ def _json_reader(tp) -> Optional[Callable[[Any], Any]]:
         if elem is None:
             return None
         return lambda v: [x if x is None else elem(x) for x in v] if isinstance(v, list) else v
+    if origin is tuple and args and args != ((),):
+        # A tuple of fixed length, `Tuple[Decimal, Decimal]`: came back as
+        # strings (the audit of 0.27.0). A list, as other tuples.
+        each = [_json_reader(a) for a in args]
+        if all(r is None for r in each):
+            return None
+        return lambda v: [
+            x if x is None or r is None else r(x) for x, r in zip(v, each)
+        ] if isinstance(v, list) and len(v) == len(each) else v
     if origin is dict and len(args) == 2:
         key, val = _coercion_for_key_type(_resolve_alias(args[0])), _json_reader(args[1])
         if key is None and val is None:
@@ -936,7 +970,7 @@ class _UTCDateTimeDecorator(TypeDecorator):
     compared as text, so "the last 30 minutes, Rome time" counted nothing
     and `delete_many(created_at__lt=...)` deleted what it should have kept
     (the 0.23.1 audit, A3). Rows stored that way before are rewritten in UTC
-    (`AsyncDB._fix_stored_datetimes`).
+    (`AsyncDB._fix_stored_values`).
 
     Naive datetimes on the bind path are assumed UTC (legacy data from
     before the UTC switch). The result path always returns tz-aware UTC.
@@ -955,12 +989,38 @@ class _UTCDateTimeDecorator(TypeDecorator):
         if value is None:
             return None
         if not isinstance(value, datetime):
-            value = datetime.fromisoformat(value)
+            try:
+                value = datetime.fromisoformat(value)
+            except ValueError:
+                value = datetime.fromisoformat(_unquoted(value))
         if value.tzinfo is timezone.utc:       # what is written: nothing to do
             return value
         if value.tzinfo is None:
             return value.replace(tzinfo=timezone.utc)
         return value.astimezone(timezone.utc)
+
+
+def _fixed(kind: str, value):
+    """`value` as the column stores it now (`AsyncDB._fix_stored_values`); None
+    if it cannot be read."""
+    if kind == "datetime":
+        return _in_utc_text(value)
+    if kind == "time":
+        return _time_in_utc_text(value)
+    return _from_old_json(kind, value)
+
+
+# A time of day written with an offset: '09:00:00+02:00', '09:00:00.5-05:00'.
+_OFFSET_TEXT_GLOB = "*[0-9][+-][0-9][0-9]:[0-9][0-9]"
+
+
+def _time_in_utc_text(value) -> Optional[str]:
+    """A stored time as `_TimeDecorator` writes it, or None if it is none."""
+    try:
+        t = time.fromisoformat(_unquoted(value))
+    except (TypeError, ValueError):
+        return None
+    return _TimeDecorator.text(t)
 
 
 # What `_UTCDateTimeDecorator` writes, as a GLOB: the date, 'T', the time, and
@@ -973,7 +1033,7 @@ _UTC_TEXT_GLOB = (
 def _in_utc_text(value) -> Optional[str]:
     """A stored date as `_UTCDateTimeDecorator` writes it, or None if it is none."""
     try:
-        dt = datetime.fromisoformat(value)
+        dt = datetime.fromisoformat(_unquoted(value))
     except (TypeError, ValueError):
         return None
     if dt.tzinfo is None:
@@ -997,6 +1057,19 @@ class _TimeDecorator(TypeDecorator):
     def process_bind_param(self, value, dialect):
         if value is None:
             return None
+        return self.text(value)
+
+    @staticmethod
+    def text(value: time) -> str:
+        """In UTC when it has an offset, as datetimes are: compared as text,
+        09:00+02:00 came after 08:00+00:00 though it is an hour before it (the
+        audit of 0.27.0). A time without one stays as it is."""
+        offset = value.utcoffset()
+        if offset:
+            moment = datetime.combine(date(2000, 1, 1), value) - offset
+            value = moment.time().replace(tzinfo=timezone.utc)
+        elif offset is not None and value.tzinfo is not timezone.utc:
+            value = value.replace(tzinfo=timezone.utc)
         return value.isoformat()
 
     def process_result_value(self, value, dialect):
@@ -1004,7 +1077,10 @@ class _TimeDecorator(TypeDecorator):
             return None
         if isinstance(value, time):
             return value
-        return time.fromisoformat(value)
+        try:
+            return time.fromisoformat(value)
+        except ValueError:
+            return time.fromisoformat(_unquoted(value))
 
 
 # ─── Decimal: stored as text, compared and computed as numbers ───────────
@@ -1038,6 +1114,8 @@ def _to_decimal(value) -> Decimal:
         return value
     if isinstance(value, float):
         return Decimal(repr(value))
+    if isinstance(value, str) and value[:1] == '"':
+        value = _unquoted(value)
     return Decimal(value)
 
 
@@ -1249,6 +1327,8 @@ def _is_connection(value) -> bool:
 
 def _is_number_type(t) -> bool:
     """INTEGER or REAL storage (a Decimal's is TEXT)."""
+    if isinstance(t, _FromJSONText):
+        t = t._impl_type
     if isinstance(t, TypeDecorator):
         t = t.impl_instance if hasattr(t, "impl_instance") else t.impl
     return isinstance(t, (Integer, Numeric))
@@ -1359,7 +1439,12 @@ class _UUIDDecorator(TypeDecorator):
         return None if value is None else str(value)
 
     def process_result_value(self, value, dialect):
-        return None if value is None else uuid.UUID(value)
+        if value is None:
+            return None
+        try:
+            return uuid.UUID(value)
+        except ValueError:
+            return uuid.UUID(_unquoted(value))
 
 
 class _EnumDecorator(TypeDecorator):
@@ -1373,9 +1458,26 @@ class _EnumDecorator(TypeDecorator):
     impl = Text
     cache_ok = True
 
+    class comparator_factory(TypeDecorator.Comparator):
+        def operate(self, op, *other, **kwargs):
+            t = self.expr.type
+            if t.text_column and op in _ORDERING:
+                # Ints in a TEXT column: as text 10 < 5, and `prio >= MID`
+                # missed HIGH (the audit of 0.27.0, V7). Equality needs none.
+                other = tuple(o if _is_clause(o) else literal(o, type_=t) for o in other)
+                return op(sa_cast(self.expr, Integer()), *other, **kwargs)
+            return super().operate(op, *other, **kwargs)
+
     def __init__(self, enum_cls, *, impl_cls=Text):
         self.enum_cls = enum_cls
         self._impl_cls = impl_cls
+        # Every value an int (and not a bool): compared as numbers.
+        self.numbers = all(
+            isinstance(m.value, int) and not isinstance(m.value, bool) for m in enum_cls
+        )
+        # Kept as text: by CAST then. An IntEnum's INTEGER column needs none,
+        # unless an older esuls made it TEXT (`_check_schema_drift`).
+        self.text_column = self.numbers and impl_cls is Text
         super().__init__()
 
     @property
@@ -1404,16 +1506,26 @@ class _EnumDecorator(TypeDecorator):
 
 
 class _FromJSONText(TypeDecorator):
-    """A plain INTEGER / REAL / NUMERIC column for an annotation that esuls up to
-    0.23 stored as JSON text: a `NewType`, a `type X = ...` alias, `int | float`,
-    an int `Literal`. A table made then still has a TEXT column holding '5': it
-    is read back as the number, and compared as text until rebuilt (the drift
-    check says so)."""
+    """A plain INTEGER / REAL / NUMERIC / BOOLEAN column for an annotation that
+    esuls stored as JSON text: a `NewType`, a `type X = ...` alias, `int |
+    float`, an int `Literal` (up to 0.23), a bool under an alias (up to 0.28).
+    A table made then still has a TEXT column holding '5': it is read back as
+    the number, and compared as one, by CAST (`text_column`, set by the
+    schema check): as text 10 < 9."""
     impl = Integer
     cache_ok = True
 
+    class comparator_factory(TypeDecorator.Comparator):
+        def operate(self, op, *other, **kwargs):
+            t = self.expr.type
+            if t.text_column and op in _ORDERING:
+                return op(sa_cast(self.expr, t._impl_type), *other, **kwargs)
+            return super().operate(op, *other, **kwargs)
+
     def __init__(self, impl_type):
         self._impl_type = impl_type
+        # A TEXT column of an older table: compared by number with CAST.
+        self.text_column = False
         super().__init__()
 
     def load_dialect_impl(self, dialect):
@@ -1423,14 +1535,58 @@ class _FromJSONText(TypeDecorator):
         return None                 # the number as it is: no conversion
 
     def result_processor(self, dialect, coltype):
+        is_bool = isinstance(self._impl_type, Boolean)
+
         def _process(value):
             if isinstance(value, str):
                 try:
-                    return json.loads(value)
+                    value = json.loads(value)
                 except ValueError:
                     return value
+            if is_bool and value is not None:
+                return bool(value)
             return value
         return _process
+
+
+# Operators whose answer depends on the order of values, ORDER BY included.
+_ORDERING = frozenset({
+    sa_operators.lt, sa_operators.le, sa_operators.gt, sa_operators.ge,
+    sa_operators.between_op, sa_operators.not_between_op,
+    sa_operators.asc_op, sa_operators.desc_op,
+})
+
+
+class _DateText(TypeDecorator):
+    """A date under a NewType or a `type X = ...` alias: ISO text, as
+    SQLAlchemy's Date writes it on SQLite, in a TEXT column as esuls up to
+    0.28 made it for one."""
+    impl = Text
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        if value is None:
+            return None
+        return f"{value.year:04d}-{value.month:02d}-{value.day:02d}"
+
+    def process_result_value(self, value, dialect):
+        if value is None or isinstance(value, date):
+            return value
+        return date.fromisoformat(_unquoted(value))
+
+
+class _BytesFromJSON(TypeDecorator):
+    """bytes under a NewType or a `type X = ...` alias: a BLOB; up to 0.28 it
+    was JSON text, '"b64:..."'."""
+    impl = LargeBinary
+    cache_ok = True
+
+    def process_result_value(self, value, dialect):
+        if isinstance(value, str):
+            text_ = _unquoted(value)
+            if text_.startswith(_B64_PREFIX):
+                return base64.b64decode(text_[len(_B64_PREFIX):])
+        return value
 
 
 _NUMBERS = frozenset({int, float})
@@ -1456,16 +1612,116 @@ def _literal_type(tp):
     return None
 
 
+def _was_json_until_0_28(ftype, sa_type) -> Optional[str]:
+    """How the rows an older esuls wrote for this column differ, if they do: a
+    NewType or alias over anything but a number, a list or a dict was JSON
+    text up to 0.28 (`_rewrite_json_aliases`). "str" text that may be a
+    JSON string too; "bool" 'true' and 'false'; "bytes" '"b64:..."'; "json"
+    any other quoted text, which no value of the type is."""
+    if ftype is None or _resolve_alias(ftype) is ftype:
+        return None
+    if isinstance(sa_type, _FromJSONText):
+        return "bool" if isinstance(sa_type._impl_type, Boolean) else None
+    if isinstance(sa_type, _JSONDecorator):
+        return None
+    if isinstance(sa_type, _BytesFromJSON):
+        return "bytes"
+    if type(sa_type) is Text:
+        return "str"
+    return "json"
+
+
+def _old_json_where(c: str, kind: str) -> str:
+    """SQL: the rows of column `c` an older esuls wrote as JSON (`_was_json_until_0_28`)."""
+    q = f'"{c}"'
+    if kind == "bool":
+        return f"{q} IN ('true', 'false')"
+    if kind == "bytes":
+        return f"typeof({q}) = 'text' AND {q} GLOB '\"b64:*'"
+    return (f"typeof({q}) = 'text' AND {q} GLOB '\"*' "
+            f"AND json_valid({q}) AND json_type({q}) = 'text'")
+
+
+def _is_old_json(kind: str, value) -> bool:
+    if kind == "bool":
+        return value in ("true", "false")
+    if not isinstance(value, str) or value[:1] != '"' or _unquoted(value) is value:
+        return False
+    return kind != "bytes" or _unquoted(value).startswith(_B64_PREFIX)
+
+
+def _from_old_json(kind: str, value):
+    """A value an older esuls wrote as JSON, as the column stores it now; None
+    if it is none of those."""
+    if not _is_old_json(kind, value):
+        return None
+    if kind == "bool":
+        return int(value == "true")
+    if kind == "bytes":
+        return base64.b64decode(_unquoted(value)[len(_B64_PREFIX):])
+    return _unquoted(value)
+
+
+def _rewrite_json_aliases(conn, table: str, columns: "list[tuple[str, str, str]]") -> "dict[str, int]":
+    """Rewrite the rows an older esuls wrote as JSON, in a table it made.
+
+    Once, at the first start of this version: a column whose oldest and
+    newest values are still JSON is rewritten whole. A `str` column cannot be
+    told from its values alone — a JSON string is text too — so only that
+    look decides; for the other types the background check
+    (`_fix_stored_values`) also finds rows a process of an older version
+    writes afterwards. Dates and times go to UTC at once, or they would be
+    compared with their old offsets until that check. `OR IGNORE`: a row
+    whose new value a UNIQUE index already holds stays as it was, and is
+    read back all the same.
+
+    `columns`: (name, kind of JSON, how to convert: "datetime", "time",
+    "bytes", "bool", or the kind itself for SQL's json_extract).
+    """
+    done = {}
+    for c, kind, conv in columns:
+        ends = [conn.execute(text(
+            f'SELECT "{c}" FROM "{table}" WHERE "{c}" IS NOT NULL ORDER BY rowid {way} LIMIT 1'
+        )).first() for way in ("ASC", "DESC")]
+        if any(end is None or not _is_old_json(kind, end[0]) for end in ends):
+            continue
+        where = _old_json_where(c, kind)
+        if conv in ("datetime", "time", "bytes"):
+            rows = conn.execute(text(f'SELECT rowid, "{c}" FROM "{table}" WHERE {where}')).fetchall()
+            params = [{"v": v, "r": r} for r, old in rows
+                      if (v := _fixed(conv, old) if conv != "bytes" else _from_old_json(kind, old))
+                      is not None]
+            if params:
+                conn.execute(text(
+                    f'UPDATE OR IGNORE "{table}" SET "{c}" = :v WHERE rowid = :r'), params)
+            done[c] = len(params)
+            continue
+        new = f'("{c}" = \'true\')' if kind == "bool" else f'json_extract("{c}", \'$\')'
+        done[c] = conn.execute(text(
+            f'UPDATE OR IGNORE "{table}" SET "{c}" = {new} WHERE {where}'
+        )).rowcount
+    return {c: n for c, n in done.items() if n}
+
+
 def _python_to_sa_type(ftype):
     """Map a Python type (already unwrapped from Optional) to a SQLA type."""
     if ftype is not None and _resolve_alias(ftype) is not ftype:
         inner = _resolve_alias(ftype)
         mapped = _python_to_sa_type(_unwrap_optional(inner))
-        # Numbers used to be JSON: read old rows' text back as numbers. The
-        # rest stays JSON, as it always was, read back by the annotation.
-        if type(mapped) in (Integer, Float):
+        # Stored as what it stands for. Up to 0.28 everything but numbers
+        # was JSON: `Money = NewType("Money", Decimal)` held '"9.50"', compared
+        # and summed as text, a datetime kept its offset (the audit of 0.27.0,
+        # V4). Old rows are rewritten (`_rewrite_json_aliases`), and read back
+        # meanwhile: each type also takes the JSON text (`_unquoted`).
+        if type(mapped) in (Integer, Float, Boolean):
             return _FromJSONText(type(mapped)())
-        return _JSONDecorator(reader=_json_reader(inner))
+        if type(mapped) is Date:
+            return _DateText()
+        if type(mapped) is LargeBinary:
+            return _BytesFromJSON()
+        if isinstance(mapped, _JSONDecorator):
+            return _JSONDecorator(reader=_json_reader(inner))
+        return mapped
     if get_origin(ftype) is Literal:
         if _literal_type(ftype) is int:
             return _FromJSONText(Integer())
@@ -1592,6 +1848,7 @@ def _table_from_schema(metadata: MetaData, table_name: str, schema_class: type) 
         declared = type_hints.get(f.name)
         ftype = _unwrap_optional(declared)
         sa_type = _python_to_sa_type(ftype)
+        was_json = _was_json_until_0_28(ftype, sa_type)
 
         has_default = (
             f.default is not dataclasses.MISSING
@@ -1614,6 +1871,8 @@ def _table_from_schema(metadata: MetaData, table_name: str, schema_class: type) 
             primary_key=bool(f.metadata.get("primary_key")),
             nullable=nullable and not f.metadata.get("primary_key"),
         )
+        if was_json:
+            col.info["esuls_was_json"] = was_json
         columns.append(col)
 
         if f.metadata.get("unique"):
@@ -4846,26 +5105,39 @@ class AsyncDB(Generic[SchemaType]):
             self._check_dates_once()
 
     def _check_dates_once(self) -> None:
-        """Start `_fix_stored_datetimes`, once per process and table, from
+        """Start `_fix_stored_values`, once per process and table, from
         whichever path made the table ready: started only on the normal one,
         it never ran where a table's first use was inside a transaction
         (found re-running the audit on 0.27.0)."""
         mark = (self._path_str, self.table_name)
-        if self._engines is None or mark in _dates_checked or not self._datetime_columns():
+        if self._engines is None or mark in _dates_checked or not self._fixable_columns():
             return              # without engines: `_ensure_engines` calls again
         _dates_checked.add(mark)
         # In a context of its own: started inside a transaction() block, it is
         # no part of it, and its write waits for the block to end.
         self._datetimes_fixed = asyncio.get_running_loop().create_task(
-            self._fix_stored_datetimes(), context=contextvars.Context(),
+            self._fix_stored_values(), context=contextvars.Context(),
         )
 
-    def _datetime_columns(self) -> list[str]:
-        return [c.name for c in self._table.columns
-                if isinstance(c.type, _UTCDateTimeDecorator)]
+    def _fixable_columns(self) -> "list[tuple[str, str]]":
+        """The columns `_fix_stored_values` looks at, and how: "datetime" and
+        "time" for values with an offset other than UTC, or else the kind of
+        JSON an older esuls wrote (`_was_json_until_0_28`; not "str", whose
+        values cannot tell)."""
+        out = []
+        for c in self._table.columns:
+            if isinstance(c.type, _UTCDateTimeDecorator):
+                out.append((c.name, "datetime"))
+            elif isinstance(c.type, _TimeDecorator):
+                out.append((c.name, "time"))
+            elif c.info.get("esuls_was_json") not in (None, "str"):
+                out.append((c.name, c.info["esuls_was_json"]))
+        return out
 
-    async def _fix_stored_datetimes(self) -> int:
-        """Rewrite in UTC the dates an older esuls stored with another offset.
+    async def _fix_stored_values(self) -> int:
+        """Rewrite the values an older esuls, or a process of one, stored
+        otherwise: dates and times with an offset other than UTC, the JSON
+        text of a NewType or alias (the audit of 0.27.0, V4).
 
         In the background, once per process and table: looking costs ~150 ms
         per million rows and column, too much to hold the write lock for at
@@ -4873,11 +5145,20 @@ class AsyncDB(Generic[SchemaType]):
         any, take the lock. Returns how many rows were rewritten.
         """
         try:
-            cols = self._datetime_columns()
+            fixable = self._fixable_columns()
+            cols = [c for c, _ in fixable]
+            kinds = dict(fixable)
             table = self.table_name
-            where = " OR ".join(
-                f"(typeof(\"{c}\") = 'text' AND \"{c}\" NOT GLOB :g)" for c in cols
-            )
+
+            def _wrong(c: str, kind: str) -> str:
+                if kind == "datetime":
+                    return f"(typeof(\"{c}\") = 'text' AND \"{c}\" NOT GLOB :g)"
+                if kind == "time":
+                    return (f"(typeof(\"{c}\") = 'text' AND \"{c}\" GLOB :tz "
+                            f"AND \"{c}\" NOT GLOB '*+00:00')")
+                return f"({_old_json_where(c, kind)})"
+
+            where = " OR ".join(_wrong(c, k) for c, k in fixable)
             # The engines as they are: reopened from here, the file came back
             # after its last close() (found re-running the audit on 0.27.0).
             if self._engines is None:
@@ -4888,7 +5169,7 @@ class AsyncDB(Generic[SchemaType]):
                 with reader.connect() as conn:
                     return conn.execute(
                         text(f'SELECT 1 FROM "{table}" WHERE {where} LIMIT 1'),
-                        {"g": _UTC_TEXT_GLOB},
+                        {"g": _UTC_TEXT_GLOB, "tz": _OFFSET_TEXT_GLOB},
                     ).first() is not None
 
             if not await asyncio.to_thread(_look):
@@ -4898,13 +5179,13 @@ class AsyncDB(Generic[SchemaType]):
             def _rewrite(conn) -> int:
                 rows = conn.execute(
                     text(f'SELECT rowid, {names} FROM "{table}" WHERE {where}'),
-                    {"g": _UTC_TEXT_GLOB},
+                    {"g": _UTC_TEXT_GLOB, "tz": _OFFSET_TEXT_GLOB},
                 ).fetchall()
                 done = 0
                 for rowid, *values in rows:
                     fixed = {
                         c: u for c, v in zip(cols, values)
-                        if isinstance(v, str) and (u := _in_utc_text(v)) not in (None, v)
+                        if isinstance(v, str) and (u := _fixed(kinds[c], v)) not in (None, v)
                     }
                     if fixed:
                         sets = ", ".join(f'"{c}" = :{c}' for c in fixed)
@@ -4918,12 +5199,13 @@ class AsyncDB(Generic[SchemaType]):
             done = await self._locked_write(_rewrite, in_thread=True)
             if done:
                 logger.info(
-                    f"{table}: {done} rows had dates stored with an offset other "
-                    f"than UTC, compared wrongly as text; rewritten in UTC"
+                    f"{table}: {done} rows had dates or times with an offset other "
+                    f"than UTC, or values stored as JSON by esuls up to 0.28, "
+                    f"compared wrongly as text; rewritten"
                 )
             return done
         except Exception as e:
-            logger.warning(f"{self.table_name}: stored dates not checked: {e}")
+            logger.warning(f"{self.table_name}: stored values not checked: {e}")
             return 0
 
     async def _run_migrations(self) -> None:
@@ -5148,6 +5430,25 @@ class AsyncDB(Generic[SchemaType]):
                 )
             )
             retrofit_names.add(col.name)
+        # Values of a NewType or alias an older esuls wrote as JSON (the audit
+        # of 0.27.0, V4). In a thread: it reads the column, the whole of it
+        # the first time.
+        aliases = [
+            (c.name, c.info["esuls_was_json"],
+             "datetime" if isinstance(c.type, _UTCDateTimeDecorator)
+             else "time" if isinstance(c.type, _TimeDecorator)
+             else c.info["esuls_was_json"])
+            for c in self._table.columns
+            if c.info.get("esuls_was_json") and c.name not in retrofit_names
+        ]
+        if aliases:
+            rewritten = await _own_thread_to_the_end(
+                _rewrite_json_aliases, conn, self.table_name, aliases)
+            for c, n in rewritten.items():
+                logger.info(
+                    f"{self.table_name}.{c}: {n} values stored as JSON by esuls up "
+                    f"to 0.28 rewritten as {self._table.c[c].type.compile(dialect=conn.dialect)}"
+                )
         # Pick up any index declared since the table was created. NOT
         # `metadata.create_all`: with checkfirst it skips an existing table
         # WHOLESALE, indexes included, so a `metadata={"unique": True}` added to
@@ -5422,20 +5723,26 @@ class AsyncDB(Generic[SchemaType]):
             if live_row is None:
                 continue  # should not happen post-retrofit
             live_type = (live_row[2] or "")
-            if (
-                isinstance(col.type, _FromJSONText)
-                and _normalise_sql_type(live_type) == "TEXT"
-            ):
-                # Made by esuls up to 0.23, which stored this annotation as
-                # JSON. Read back as numbers, but compared as text: not the
-                # application's drift, so not a reason to stop it.
-                logger.warning(
-                    f"column {self.table_name}.{name}: TEXT, made when esuls "
-                    f"stored this annotation as JSON. Its values read back as "
-                    f"numbers but compare as text (10 < 9): rebuild the column "
-                    f"as {declared_ddl} with a migration to compare numbers."
-                )
+            live_text = _normalise_sql_type(live_type) == "TEXT"
+            if isinstance(col.type, (_FromJSONText, _EnumDecorator)) and live_text:
+                # Made by esuls when it stored this annotation as JSON (up to
+                # 0.23 for numbers, 0.28 for the rest), or as text. Compared by
+                # number with a CAST, which no index serves; as text 10 < 9.
+                if isinstance(col.type, _EnumDecorator) and not col.type.numbers:
+                    continue
+                if isinstance(col.type, _FromJSONText) and isinstance(col.type._impl_type, Boolean):
+                    continue        # true or false: no order to keep
+                if not col.type.text_column:
+                    col.type.text_column = True
+                    logger.info(
+                        f"column {self.table_name}.{name}: TEXT, made when esuls "
+                        f"stored this annotation as JSON; compared as numbers by "
+                        f"CAST, which no index serves. Rebuild the column as "
+                        f"{declared_ddl} with a migration to use one."
+                    )
                 continue
+            if col.info.get("esuls_was_json") and live_text:
+                continue            # TEXT as esuls made it up to 0.28: holds the same
             if (
                 isinstance(col.type, _DecimalDecorator) and live_type
                 and _normalise_sql_type(live_type) != "TEXT"
@@ -7178,20 +7485,27 @@ class AsyncDB(Generic[SchemaType]):
         # (in/not_in/like/is_null/between/...), not just numeric comparators.
         if having:
             for key, val in having.items():
-                parts = key.split("__", 1)
-                alias = parts[0]
-                if alias not in alias_to_expr:
+                # The alias itself may hold "__": `sum=["price__usd"]` is
+                # "sum_price__usd", and splitting at the first "__" found
+                # "sum_price" (the audit of 0.27.0). The longest alias the
+                # key starts with, then the operator.
+                # (`max` and `min` are this method's own arguments here.)
+                alias = next(iter(sorted(
+                    (a for a in alias_to_expr if key == a or key.startswith(a + "__")),
+                    key=len, reverse=True,
+                )), None)
+                if alias is None:
                     raise ValueError(
                         f"having key {key!r} references unknown alias "
-                        f"{alias!r}; available: {sorted(alias_to_expr)}"
+                        f"{key.split('__', 1)[0]!r}; available: {sorted(alias_to_expr)}"
                     )
                 lhs = alias_to_expr[alias]
-                if len(parts) > 1 and parts[1] not in self.OPERATOR_MAP:
+                op = key[len(alias) + 2:] or "eq"
+                if op not in self.OPERATOR_MAP:
                     raise ValueError(
-                        f"having key {key!r}: unknown operator {parts[1]!r}; "
+                        f"having key {key!r}: unknown operator {op!r}; "
                         f"valid: {sorted(self.OPERATOR_MAP)}"
                     )
-                op = parts[1] if len(parts) > 1 else "eq"
                 stmt = stmt.having(self._apply_op(lhs, op, val, _key_for_error=key))
 
         # order_by accepts aliases (e.g. "count", "sum_amount") so users
@@ -7372,6 +7686,13 @@ class AsyncDB(Generic[SchemaType]):
             return False
         for k in values:
             self._validate_column(k)
+        for v in values.values():
+            if isinstance(v, ClauseElement):
+                # An SQL expression, `n=db.col("n") + 1`: no value to bind, so
+                # not the compiled statement, which failed binding it (the
+                # audit of 0.27.0). `update_many` builds it; one row, by its key.
+                key = {self._pk_column().name: record_id}
+                return (await self.update_many(values, conn=conn, **key)) > 0
         self._check_enums(values)
         # Only auto-set updated_at if the schema actually declares it
         # (an IdModel-only schema has no timestamp columns).
@@ -7391,6 +7712,7 @@ class AsyncDB(Generic[SchemaType]):
     async def update_many(
         self,
         values: Dict[str, Any],
+        /,
         *,
         max_retries: int = _UNSET,
         conn: Optional["ConnLike"] = None,
