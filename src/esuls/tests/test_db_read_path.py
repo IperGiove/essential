@@ -148,6 +148,21 @@ async def test_find_returns_what_sqlalchemy_returned(db, monkeypatch, spy, kwarg
     assert fast == slow
 
 
+@pytest.mark.parametrize("kwargs", [k for k in _COMPILED if "order_by" not in k
+                                    and "offset" not in k], ids=repr)
+async def test_count_exists_find_one_return_what_sqlalchemy_returned(db, monkeypatch, spy, kwargs):
+    """The same compiled path, for count(), exists() and find_one()."""
+    filters = {k: v for k, v in kwargs.items() if k != "limit"}
+    same_value = lambda a, b: a == b
+    same_presence = lambda a, b: (a is None) == (b is None)   # which row: unordered
+    for read, same in ((lambda: db.count(**filters), same_value),
+                       (lambda: db.exists(**filters), same_value),
+                       (lambda: db.find_one(**filters), same_presence)):
+        fast, slow, took_fast = await _both(read, monkeypatch, spy)
+        assert took_fast, "expected the compiled path"
+        assert same(fast, slow), (fast, slow)
+
+
 @pytest.mark.parametrize("kwargs", _SQLALCHEMY, ids=repr)
 async def test_shapes_it_cannot_match_take_the_sqlalchemy_path(db, monkeypatch, spy, kwargs):
     try:

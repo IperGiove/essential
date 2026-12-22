@@ -1600,6 +1600,11 @@ async def test_find_one_respects_order_by(temp_db, db):
     assert latest.value == 2 and earliest.value == 0
 
 
+def _dbmod_for_exists():
+    import esuls.db_cli as m
+    return m
+
+
 async def test_exists_uses_select_1_not_count(temp_db, db, monkeypatch):
     """exists() compiles to SELECT 1 ... LIMIT 1, not SELECT COUNT(*).
 
@@ -1617,6 +1622,15 @@ async def test_exists_uses_select_1_not_count(temp_db, db, monkeypatch):
     def _capture(_conn, _cursor, statement, *_):
         captured.append(statement)
 
+    # The compiled path runs on the sqlite3 connection, out of SQLAlchemy's
+    # sight: its SQL is the plan's.
+    assert await db.exists(name="x") is True
+    assert await db.exists(name="missing") is False
+    compiled = [plan[0].query.sql for shape, plan in db._find_plans.items()
+                if shape[0] == "exists" and plan]
+    assert compiled and all("COUNT" not in s.upper() and "LIMIT 1" in s for s in compiled)
+
+    monkeypatch.setattr(_dbmod_for_exists(), "_FAST_READS", False)
     assert await db.exists(name="x") is True
     assert await db.exists(name="missing") is False
 

@@ -74,7 +74,7 @@ from sqlalchemy import (
     Boolean, CheckConstraint,
     bindparam, Column, Date, DateTime, Float, ForeignKey, Index, Integer,
     LargeBinary, MetaData, Numeric, Table, Text, UniqueConstraint, and_, delete,
-    event, func, literal, select, text, type_coerce, update,
+    event, func, literal, literal_column, select, text, type_coerce, update,
 )
 from sqlalchemy import create_engine
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -1051,6 +1051,32 @@ _DEC_ARITHMETIC = {
     sa_operators.add: "esuls_dec_add", sa_operators.sub: "esuls_dec_sub",
     sa_operators.mul: "esuls_dec_mul", sa_operators.truediv: "esuls_dec_div",
 }
+
+
+class _Done:
+    """An awaitable already done, with nothing to give."""
+    __slots__ = ()
+
+    def __await__(self):
+        return iter(())
+
+
+_DONE = _Done()
+
+
+def _first(value, *_):
+    return value
+
+
+def _value_shape(value):
+    """What of a filter value decides how `find()` compiles it: its type, and
+    for a bool (a null test's flag) or a pair (`between`) the value's own."""
+    kind = type(value)
+    if kind is bool:
+        return value
+    if kind is tuple or kind is list:
+        return kind, len(value), tuple([type(v) for v in value])
+    return kind
 
 
 def _is_clause(value) -> bool:
@@ -2993,7 +3019,7 @@ class _FastStmt:
     apply (`TypeDecorator.process_bind_param` and the dialect's own), so the
     bytes stored are identical; only the per-call rebuilding is gone.
     """
-    __slots__ = ("sql", "keys", "processors", "dialect")
+    __slots__ = ("sql", "keys", "processors", "dialect", "_plain")
 
     def __init__(self, compiled, dialect):
         if compiled.positiontup is None:  # pragma: no cover - sqlite is qmark
@@ -3005,6 +3031,8 @@ class _FastStmt:
             for k in self.keys
         )
         self.dialect = dialect
+        # Nothing to convert: the values as they are, in order.
+        self._plain = all(p is None for p in self.processors)
 
     def bind(self, values: Dict[str, Any]) -> tuple:
         """The positional parameters for `values`, converted for sqlite3.
@@ -3013,10 +3041,12 @@ class _FastStmt:
         SQLAlchemy converted it during execute.
         """
         try:
-            return tuple(
+            if self._plain:
+                return tuple([values[k] for k in self.keys])
+            return tuple([
                 values[k] if proc is None else proc(values[k])
                 for k, proc in zip(self.keys, self.processors)
-            )
+            ])
         except Exception as e:
             raise _wrap_db_error(e, self.sql, values, self.dialect) from e
 
@@ -3073,6 +3103,24 @@ class _FastRead:
             for i, proc in processors:
                 r[i] = proc(r[i])
             out.append(dict(zip(keys, r)))
+        return out
+
+    def objects(self, dbapi, values: Dict[str, Any], make) -> list:
+        """The rows for `values` as `make(*row)`: no dict in between."""
+        params = self.query.bind({**self.fixed, **values} if self.fixed else values)
+        try:
+            raw = dbapi.execute(self.query.sql, params).fetchall()
+        except sqlite3.Error as e:
+            raise _wrap_db_error(e, self.query.sql, params, self.query.dialect) from e
+        processors = self.processors
+        if not processors:
+            return [make(*r) for r in raw]
+        out = []
+        for r in raw:
+            r = list(r)
+            for i, proc in processors:
+                r[i] = proc(r[i])
+            out.append(make(*r))
         return out
 
 
@@ -3780,8 +3828,9 @@ class AsyncDB(Generic[SchemaType]):
                 f"throwaway database use a file in a temporary directory"
             )
         self.db_path = Path(db_path).expanduser().resolve()
+        self._path_str = str(self.db_path)
         if synchronous is not None:
-            _declare_synchronous(str(self.db_path), synchronous)
+            _declare_synchronous(self._path_str, synchronous)
         self.schema_class = schema_class
         self.table_name = _validate_identifier(table_name)
         self.strict_schema = strict_schema
@@ -3835,6 +3884,7 @@ class AsyncDB(Generic[SchemaType]):
         self._datetimes_fixed: "Optional[asyncio.Task]" = None
         # Point-write statements compiled once per shape (see `_FastStmt`).
         self._fast_cache: Dict[tuple, _FastStmt] = {}
+        self._keyword_columns = bool(self._valid_columns & {"max_retries", "conn"})
         shadowed = sorted(self._valid_columns & _READ_KEYWORDS)
         if shadowed:
             logger.warning(
@@ -3863,6 +3913,22 @@ class AsyncDB(Generic[SchemaType]):
             self._make = _make
         else:
             self._make = lambda row, _cls=schema_class: _cls(**row)
+        # A whole row, in the table's column order, as an object: positionally
+        # when the dataclass takes its fields in that order, without a dict.
+        names = tuple(c.name for c in self._table.columns)
+        every = fields(schema_class)
+        if not later and all(not f.kw_only for f in every) and tuple(
+            f.name for f in every
+        ) == names:
+            self._make_row = schema_class
+        else:
+            self._make_row = lambda *r, _k=names, _m=self._make: _m(dict(zip(_k, r)))
+        # The compiled reads `find()` took, by the shape of its arguments.
+        self._find_plans: Dict[tuple, Any] = {}
+        self._by_id: Optional[_FastRead] = None
+        self._pk_target: Optional[tuple] = None
+        # (loop, connection, sqlite3 connection) of the loop's shared reader.
+        self._hot_read: Optional[tuple] = None
         # Enum columns, and how a value written to them is checked.
         self._enum_columns: Dict[str, Callable[[Any], Any]] = {
             c.name: c.type.coerce for c in self._table.columns
@@ -3987,7 +4053,7 @@ class AsyncDB(Generic[SchemaType]):
         """
         state = _db_loop_state()
         conns = state.setdefault("read_conns", {})
-        key = str(self.db_path)
+        key = self._path_str
         conn = conns.get(key)
         if conn is None or conn.closed:
             conn = reader.connect().execution_options(isolation_level="AUTOCOMMIT")
@@ -4010,7 +4076,7 @@ class AsyncDB(Generic[SchemaType]):
             state = _db_loop_state()
         except RuntimeError:
             return
-        conn = state.get("read_conns", {}).pop(str(self.db_path), None)
+        conn = state.get("read_conns", {}).pop(self._path_str, None)
         if conn is not None:
             try:
                 conn.close()
@@ -4029,7 +4095,7 @@ class AsyncDB(Generic[SchemaType]):
         return self._write_lock_in(_db_loop_state())
 
     def _write_lock_in(self, state: dict) -> _WriteLock:
-        return _write_lock(state, str(self.db_path))
+        return _write_lock(state, self._path_str)
 
     async def _ensure_engines(self) -> tuple[Engine, Engine]:
         """Get/create the (writer, reader) pair; run schema init if needed.
@@ -4044,11 +4110,11 @@ class AsyncDB(Generic[SchemaType]):
             _yielded[0] = now
             await asyncio.sleep(0)
         if self._engines is None:
-            _refuse_if_open_in_the_parent(str(self.db_path))
+            _refuse_if_open_in_the_parent(self._path_str)
             await _ensure_wal(self.db_path)     # before the first connection opens it
             self._engines = _get_engines(self.db_path)
             with _db_state_guard:
-                _users_by_path.setdefault(str(self.db_path), weakref.WeakSet()).add(self)
+                _users_by_path.setdefault(self._path_str, weakref.WeakSet()).add(self)
         if not self._schema_ready:
             await self._ensure_schema_initialized()
         return self._engines
@@ -4084,7 +4150,7 @@ class AsyncDB(Generic[SchemaType]):
             # always failed in the block's own task, and deadlocked the process
             # for good if another task had the init lock meanwhile (the 0.23.1
             # audit, A5). The block's transaction is the one to use.
-            conn = _transaction_here(str(self.db_path))
+            conn = _transaction_here(self._path_str)
         if conn is not None:
             # Inline path: schema-init runs on the caller's conn so it's
             # atomic with the rest of their transaction. Marked as done only
@@ -4100,7 +4166,7 @@ class AsyncDB(Generic[SchemaType]):
                 conn.on_commit.append(functools.partial(_initialized_dbs.add, self._db_key))
             return
         state = _db_loop_state()
-        key = str(self.db_path)
+        key = self._path_str
         if state.get("init_owner", {}).get(key) is asyncio.current_task():
             # From inside a migration: it would wait for the migration it is
             # part of, forever (the 0.23.1 audit, C12).
@@ -4383,11 +4449,23 @@ class AsyncDB(Generic[SchemaType]):
         # Drift detection: surface mismatches the retrofit cannot fix.
         await self._check_schema_drift(conn, retrofit_names)
 
+    def _ready_on(self, conn: "ConnLike"):
+        """`_ensure_schema_initialized(conn)`, as an awaitable that costs
+        nothing in the usual case: an esuls transaction on this file, with
+        the table ready. A coroutine made and awaited at every write of a
+        transaction is a good part of what esuls adds to SQLite there."""
+        if (self._schema_ready and conn.__class__ is _TransactionConn
+                and conn.path == self._path_str):
+            return _DONE
+        return self._ensure_schema_initialized(conn)
+
     def _check_same_file(self, conn: "ConnLike") -> None:
         """`conn=` must be a connection to this AsyncDB's file. One of another
         file wrote this table, and its schema and migrations, into that file
         (the 0.23.1 audit, B19): SQLite cannot make two files one transaction."""
-        if isinstance(conn, _TransactionConn):
+        if conn.__class__ is _TransactionConn:
+            if conn.path == self._path_str:
+                return
             path = conn.path
         else:
             database = getattr(getattr(_raw_conn(conn), "engine", None), "url", None)
@@ -4395,7 +4473,7 @@ class AsyncDB(Generic[SchemaType]):
             if not database or database == ":memory:":
                 return
             path = str(Path(database).resolve())
-        if path != str(self.db_path):
+        if path != self._path_str:
             raise ValueError(
                 f"conn= is a connection to {path}, and this AsyncDB is on "
                 f"{self.db_path}: SQLite cannot write two files in one transaction"
@@ -4417,7 +4495,7 @@ class AsyncDB(Generic[SchemaType]):
                 if current is not None:
                     self._metadata.remove(current)
                 self._metadata._add_table(self._table.name, self._table.schema, self._table)
-                _table_owners[(str(self.db_path), self.table_name)] = self.schema_class
+                _table_owners[(self._path_str, self.table_name)] = self.schema_class
 
     def _default_sql(self, col: Column, dialect) -> str:
         """` DEFAULT <value>` for a column added to an existing table, or "".
@@ -4706,7 +4784,7 @@ class AsyncDB(Generic[SchemaType]):
         recognises this as a clean teardown and does NOT emit the
         "engine GC'd without close" `ResourceWarning`.
         """
-        key = str(self.db_path)
+        key = self._path_str
         self._engines = None
         self._schema_ready = False
         with _db_state_guard:
@@ -4777,7 +4855,7 @@ class AsyncDB(Generic[SchemaType]):
             # audit, C10). A fresh connection has run no queries, hence
             # 0x10002: look at every table. `mode=rw`: a file deleted
             # meanwhile is not created again, empty.
-            uri = "file:" + urllib.parse.quote(str(self.db_path)) + "?mode=rw"
+            uri = "file:" + urllib.parse.quote(self._path_str) + "?mode=rw"
             try:
                 raw = sqlite3.connect(uri, uri=True, timeout=5.0)
             except sqlite3.Error as e:
@@ -4821,7 +4899,7 @@ class AsyncDB(Generic[SchemaType]):
         await self._ensure_engines()          # crea il file se non c'è ancora
 
         def _run() -> tuple[int, int, int]:
-            raw = sqlite3.connect(str(self.db_path), timeout=30.0)
+            raw = sqlite3.connect(self._path_str, timeout=30.0)
             try:
                 row = raw.execute(f"PRAGMA wal_checkpoint({mode})").fetchone()
                 return tuple(row) if row else (0, 0, 0)
@@ -4875,7 +4953,7 @@ class AsyncDB(Generic[SchemaType]):
         the lock is released.
         """
         writer, dbapi = await _open_write(self.db_path, deadline)
-        conn = _TransactionConn(writer, dbapi, str(self.db_path))
+        conn = _TransactionConn(writer, dbapi, self._path_str)
 
         def _commit() -> None:
             try:
@@ -4991,7 +5069,7 @@ class AsyncDB(Generic[SchemaType]):
                             dbapi.execute("PRAGMA query_only=0")
             else:
                 state = _db_loop_state()
-                key = str(self.db_path)
+                key = self._path_str
                 lock = self._write_lock_in(state)
                 if lock.locked():
                     _refuse_to_wait_for_itself(state, key, "transaction()")
@@ -5078,6 +5156,8 @@ class AsyncDB(Generic[SchemaType]):
     def _columns_first(self, into: dict, max_retries, conn):
         """Move into `into` the keywords that name a column of the schema
         rather than the method's own parameter; returns the connection."""
+        if not self._keyword_columns:
+            return conn
         if max_retries is not _UNSET and "max_retries" in self._valid_columns:
             into["max_retries"] = max_retries
         if conn is not None and "conn" in self._valid_columns and not _is_connection(conn):
@@ -5086,6 +5166,8 @@ class AsyncDB(Generic[SchemaType]):
         return conn
 
     def _check_enums(self, values: dict) -> None:
+        if not self._enum_columns:
+            return
         for name, coerce in self._enum_columns.items():
             v = values.get(name)
             if v is not None and not _is_clause(v):
@@ -5115,7 +5197,10 @@ class AsyncDB(Generic[SchemaType]):
              (order-insensitive).
         """
         if on_conflict is None:
-            return (self._pk_column().name,)
+            target = self._pk_target
+            if target is None:
+                target = self._pk_target = (self._pk_column().name,)
+            return target
         if isinstance(on_conflict, str):
             targets = (on_conflict,)
         else:
@@ -5180,9 +5265,10 @@ class AsyncDB(Generic[SchemaType]):
                     data.pop("id")
             else:
                 data["id"] = str(uuid.uuid4())
-        for name, coerce in self._enum_columns.items():
-            if data.get(name) is not None:
-                data[name] = coerce(data[name])
+        if self._enum_columns:
+            for name, coerce in self._enum_columns.items():
+                if data.get(name) is not None:
+                    data[name] = coerce(data[name])
         now = utcnow()
         if self._stamps_created and data.get("created_at") is None:
             data["created_at"] = now
@@ -5354,7 +5440,7 @@ class AsyncDB(Generic[SchemaType]):
         state = _db_loop_state()
         lock = self._write_lock_in(state)
         if lock.locked():
-            _refuse_to_wait_for_itself(state, str(self.db_path), "a write")
+            _refuse_to_wait_for_itself(state, self._path_str, "a write")
         deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
         used: list = []
 
@@ -5400,7 +5486,7 @@ class AsyncDB(Generic[SchemaType]):
         whatever else arrived meanwhile (`_drain_writes`).
         """
         state = _db_loop_state()
-        key = str(self.db_path)
+        key = self._path_str
         lock = self._write_lock_in(state)
         queue = state["queues"].get(key)
         if queue is None:
@@ -5463,8 +5549,21 @@ class AsyncDB(Generic[SchemaType]):
             self._fast_cache[key] = query
         return query
 
+    def _shared_read_dbapi(self, reader: Engine):
+        """The sqlite3 connection of this loop's shared reader, without the
+        per-loop registry and SQLAlchemy's properties at every read."""
+        loop = asyncio.get_running_loop()
+        hot = self._hot_read
+        if hot is not None and hot[0]() is loop and not hot[1].closed:
+            return hot[2]
+        conn = self._loop_read_conn(reader)
+        dbapi = conn.connection.dbapi_connection
+        # The loop by a weak reference: an ended loop must go (B10).
+        self._hot_read = (weakref.ref(loop), conn, dbapi)
+        return dbapi
+
     def _fast_read_rows(self, reader: Engine, query: _FastRead, values: Dict[str, Any],
-                        conn: Optional[Connection] = None):
+                        conn: Optional[Connection] = None, make=None):
         """Run a compiled read: on `conn`, from a thread, or on this loop's
         shared read connection.
 
@@ -5473,10 +5572,11 @@ class AsyncDB(Generic[SchemaType]):
         as `_read` does.
         """
         if conn is not None:
-            return query.rows(conn.connection.dbapi_connection, values)
-        conn = self._loop_read_conn(reader)
+            dbapi = conn.connection.dbapi_connection
+            return query.rows(dbapi, values) if make is None else query.objects(dbapi, values, make)
+        dbapi = self._shared_read_dbapi(reader)
         try:
-            return query.rows(conn.connection.dbapi_connection, values)
+            return query.rows(dbapi, values) if make is None else query.objects(dbapi, values, make)
         except sa_exc.SQLAlchemyError:
             self._drop_loop_read_conn()
             raise
@@ -5524,6 +5624,68 @@ class AsyncDB(Generic[SchemaType]):
                 orders.append((name, desc))
         return terms, tuple(orders), limit, offset
 
+    async def _compiled_read(self, kind, filters, order_by, limit, offset, make):
+        """(True, rows made by `make`) for a read the compiled path takes, or
+        (False, None) for SQLAlchemy's. `kind`: "find", "count" or "exists".
+
+        What a call compiles to depends on its shape only: which filters, the
+        types of their values, the ordering, the LIMIT. Worked out once per
+        shape, it costs a dict lookup afterwards instead of SQLAlchemy's type
+        questions: `find(email=x, limit=10)` 10.7 µs -> 4.9, against 2.8 for
+        the same SELECT in sqlite3.
+        """
+        try:
+            shape = (
+                kind, tuple(filters), tuple([_value_shape(v) for v in filters.values()]),
+                order_by if order_by is None or isinstance(order_by, str) else tuple(order_by),
+                limit if type(limit) is int else type(limit),
+                offset if type(offset) is int else type(offset),
+            )
+            plan = self._find_plans.get(shape, _NOT_NOW)
+        except TypeError:                   # something unhashable: no plan
+            shape, plan = None, None
+        if self._schema_ready and monotonic() - _yielded[0] <= _YIELD_EVERY:
+            reader = self._engines[1]           # what `_ensure_engines` would do
+        else:
+            _, reader = await self._ensure_engines()
+        if plan is _NOT_NOW:
+            plan = self._find_plan(kind, filters, order_by, limit, offset, reader.dialect)
+            if len(self._find_plans) >= 256:
+                self._find_plans.clear()
+            self._find_plans[shape] = plan
+        if plan is None:
+            return False, None
+        query, bounded, binds = plan
+        values = {name: filters[k] if j is None else filters[k][j] for name, k, j in binds}
+        if bounded:
+            return True, self._fast_read_rows(reader, query, values, None, make)
+
+        # Compiled too, in a thread on a connection of the pool.
+        def _in_thread():
+            with reader.connect() as conn:
+                return self._fast_read_rows(reader, query, values, conn, make)
+        return True, await asyncio.to_thread(_in_thread)
+
+    def _find_plan(self, kind, filters, order_by, limit, offset, dialect):
+        """(compiled read, runs inline, where each parameter comes from) for a
+        read of this shape, or None for SQLAlchemy's path."""
+        spec = self._find_spec(filters, order_by, limit, offset)
+        if spec is None:
+            return None
+        call = self._fast_find_call(spec, dialect)
+        if call is None:
+            return None
+        key, _ = call
+        key = (kind, *key[1:])
+        query = self._fast_read(key, lambda: self._build_fast_find(key), dialect)
+        names = list(filters)
+        binds = tuple(
+            (f"f{i}_{j}", names[i], j if op == "between" else None)
+            for i, (_, op, _, operands) in enumerate(spec[0])
+            for j in range(len(operands))
+        )
+        return query, self._bounded(filters, limit, order_by), binds
+
     def _fast_find_call(self, spec, dialect):
         """(cache key, bind values) for a `_find_spec`, or None.
 
@@ -5548,16 +5710,21 @@ class AsyncDB(Generic[SchemaType]):
                     return None
                 values[f"f{i}_{j}"] = v
             shape.append((name, op, flag))
-        if limit is not None:
-            values["lim"] = limit
-        if offset is not None:
-            values["off"] = offset
-        return ("find", tuple(shape), orders, limit is not None, offset is not None), values
+        # LIMIT and OFFSET are written in the SQL, not bound: SQLite runs
+        # `LIMIT 10` ~2 µs faster than `LIMIT ?` (measured: 4.1 against 6.4
+        # for a lookup by index). They are ints, checked by `_find_spec`, and
+        # a statement is compiled per value used.
+        return ("find", tuple(shape), orders, limit, offset), values
 
     def _build_fast_find(self, key: tuple):
         """The SELECT for a `_fast_find_call` key, its values as named bindparams."""
-        _, shape, orders, has_limit, has_offset = key
-        stmt = select(self._table)
+        kind, shape, orders, limit, offset = key
+        if kind == "count":
+            stmt = select(func.count()).select_from(self._table)
+        elif kind == "exists":
+            stmt = select(literal_column("1")).select_from(self._table)
+        else:
+            stmt = select(self._table)
         for i, (name, op, flag) in enumerate(shape):
             col = self._table.c[name]
             if op in ("is_null", "not_null"):
@@ -5572,12 +5739,12 @@ class AsyncDB(Generic[SchemaType]):
         for name, desc in orders:
             col = self._table.c[name]
             stmt = stmt.order_by(col.desc() if desc else col.asc())
-        if has_limit:
-            stmt = stmt.limit(bindparam("lim", type_=Integer()))
-        elif has_offset:
-            stmt = stmt.limit(-1)       # SQLite refuses OFFSET without LIMIT
-        if has_offset:
-            stmt = stmt.offset(bindparam("off", type_=Integer()))
+        if limit is not None:
+            stmt = stmt.limit(literal_column(str(int(limit))))
+        elif offset is not None:
+            stmt = stmt.limit(literal_column("-1"))  # SQLite refuses OFFSET without LIMIT
+        if offset is not None:
+            stmt = stmt.offset(literal_column(str(int(offset))))
         return stmt
 
     def _fast_stmt(self, key: tuple, build, dialect, column_keys=None) -> _FastStmt:
@@ -5699,7 +5866,7 @@ class AsyncDB(Generic[SchemaType]):
             # Inline path: caller owns the transaction. Schema-init must
             # also run on their conn so the DDL is atomic with the rest.
             try:
-                await self._ensure_schema_initialized(conn)
+                await self._ready_on(conn)
                 self._run_on(conn, functools.partial(
                     self._fast_upsert, conflict_target, row), row)
                 return True
@@ -5787,7 +5954,7 @@ class AsyncDB(Generic[SchemaType]):
                 )
 
         if conn is not None:
-            await self._ensure_schema_initialized(conn)
+            await self._ready_on(conn)
             rows = [self._item_to_row(it, null_id=True) for it in items]
             stmt = self._build_upsert(conflict_target)
             # In a SAVEPOINT: failing on its 3rd row, the batch left the first
@@ -5860,7 +6027,7 @@ class AsyncDB(Generic[SchemaType]):
             return saved
 
         if conn is not None:
-            await self._ensure_schema_initialized(conn)
+            await self._ready_on(conn)
             return _loop(_raw_conn(conn))
 
         await self._ensure_engines()
@@ -5878,10 +6045,17 @@ class AsyncDB(Generic[SchemaType]):
         # also compiled once, and run on the raw connection (`_FastRead`).
         stmt = self._stmt_by_id
         if _FAST_READS:
-            _, reader = await self._ensure_engines()
-            query = self._fast_read(("get_by_id",), lambda: stmt, reader.dialect)
-            rows = self._fast_read_rows(reader, query, {"pk_value": record_id})
-            return self._make(rows[0]) if rows else None
+            if self._schema_ready and monotonic() - _yielded[0] <= _YIELD_EVERY:
+                reader = self._engines[1]       # what `_ensure_engines` would do
+            else:
+                _, reader = await self._ensure_engines()
+            query = self._by_id
+            if query is None:
+                query = self._by_id = _FastRead(stmt, reader.dialect)
+            rows = self._fast_read_rows(
+                reader, query, {"pk_value": record_id}, None, self._make_row,
+            )
+            return rows[0] if rows else None
         row = await self._read(
             lambda c: c.execute(stmt, {"pk_value": record_id}).mappings().first(),
             bounded=True,
@@ -5915,25 +6089,11 @@ class AsyncDB(Generic[SchemaType]):
         values — runs a statement compiled once per shape (`_FastRead`);
         anything else takes the SQLAlchemy path below, with the same results.
         """
-        spec = self._find_spec(filters, order_by, limit, offset)
-        if spec is not None:
-            _, reader = await self._ensure_engines()
-            call = self._fast_find_call(spec, reader.dialect)
-            if call is not None:
-                key, values = call
-                query = self._fast_read(
-                    key, lambda: self._build_fast_find(key), reader.dialect
-                )
-                if self._bounded(filters, limit, order_by):
-                    rows = self._fast_read_rows(reader, query, values)
-                    return [self._make(row) for row in rows]
-
-                # Compiled too, in a thread on a connection of the pool.
-                def _in_thread():
-                    with reader.connect() as conn:
-                        return [self._make(row) for row in
-                                self._fast_read_rows(reader, query, values, conn)]
-                return await asyncio.to_thread(_in_thread)
+        if _FAST_READS:
+            done, rows = await self._compiled_read("find", filters, order_by, limit, offset,
+                                                   self._make_row)
+            if done:
+                return rows
 
         stmt = select(self._table)
         for clause in self._build_filter_clause(filters):
@@ -6015,6 +6175,10 @@ class AsyncDB(Generic[SchemaType]):
         )
 
     async def count(self, **filters) -> int:
+        if _FAST_READS:
+            done, rows = await self._compiled_read("count", filters, None, None, None, _first)
+            if done:
+                return rows[0]
         stmt = select(func.count()).select_from(self._table)
         for clause in self._build_filter_clause(filters):
             stmt = stmt.where(clause)
@@ -6038,6 +6202,11 @@ class AsyncDB(Generic[SchemaType]):
         idiom. `order_by` is supported so "most recent matching row" is
         a one-call operation (`find_one(order_by="-created_at", user=u)`).
         """
+        if _FAST_READS:
+            done, rows = await self._compiled_read("find", filters, order_by, 1, None,
+                                                   self._make_row)
+            if done:
+                return rows[0] if rows else None
         rows = await self.find(order_by=order_by, limit=1, **filters)
         return rows[0] if rows else None
 
@@ -6050,6 +6219,10 @@ class AsyncDB(Generic[SchemaType]):
         Faster than `count(**filters) > 0`, which has to count every
         match across the full table.
         """
+        if _FAST_READS:
+            done, rows = await self._compiled_read("exists", filters, None, 1, None, _first)
+            if done:
+                return bool(rows)
         stmt = select(literal(1)).select_from(self._table)
         clauses = self._build_filter_clause(filters)
         if clauses:
@@ -6276,7 +6449,7 @@ class AsyncDB(Generic[SchemaType]):
         `save()`.
         """
         if conn is not None:
-            await self._ensure_schema_initialized(conn)
+            await self._ready_on(conn)
             return self._run_on(conn, self._fast_delete, {_PK_BIND: record_id}) > 0
 
         await self._ensure_engines()
@@ -6306,7 +6479,7 @@ class AsyncDB(Generic[SchemaType]):
             stmt = stmt.where(clause)
 
         if conn is not None:
-            await self._ensure_schema_initialized(conn)
+            await self._ready_on(conn)
             result = _raw_conn(conn).execute(stmt)
             return result.rowcount
 
@@ -6347,7 +6520,7 @@ class AsyncDB(Generic[SchemaType]):
         params = {**values, _PK_BIND: record_id}
 
         if conn is not None:
-            await self._ensure_schema_initialized(conn)
+            await self._ready_on(conn)
             return self._run_on(
                 conn, functools.partial(self._fast_update, values), params) > 0
 
@@ -6403,7 +6576,7 @@ class AsyncDB(Generic[SchemaType]):
         stmt = stmt.values(**values)
 
         if conn is not None:
-            await self._ensure_schema_initialized(conn)
+            await self._ready_on(conn)
             result = _raw_conn(conn).execute(stmt)
             return result.rowcount
 

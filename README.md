@@ -275,11 +275,12 @@ print(await db.list_migrations())
   on an index, an unindexed filter or ORDER BY, a long LIMIT go to a thread,
   where the rows also become objects. A long run of inline calls
   (`for x in xs: await db.save(x)`) gives the loop a step every 10 ms.
-- `get_by_id`, and a bounded `find` (a LIMIT, or a filter on a key or an
-  indexed column) with plain comparisons, `like`, `between` or null tests,
-  run a SELECT compiled once per shape on the raw sqlite3 connection, with
-  SQLAlchemy's own type conversions: same rows, ~3-4x faster. `__in`,
-  `None` values, column comparisons go through SQLAlchemy as before.
+- `get_by_id`, `find`, `find_one`, `count` and `exists` with plain
+  comparisons, `like`, `between` or null tests run a SELECT compiled once per
+  shape of the call on the raw sqlite3 connection, with SQLAlchemy's own type
+  conversions: the same rows, at 1.5-1.9 times what the same SELECT costs in
+  `sqlite3` (the rest is mostly making the objects). `__in`, `None` values,
+  column comparisons go through SQLAlchemy as before.
 - Reads keep 4 connections open — true concurrent reads under WAL — and open
   more when more `stream()`s or read-only transactions run at once, instead of
   waiting for one. `transaction(read_only=True)` reads one snapshot and

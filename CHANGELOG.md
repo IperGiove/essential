@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.27.0 — 2026-12-22
+
+### Reads close to SQLite's own speed
+
+Measured against `sqlite3` running the same SELECT on the same file, one task,
+best of five rounds of 2,000 calls (Python 3.14.7, SQLite 3.53.1):
+
+| | `sqlite3` | 0.26.0 | now |
+|---|---|---|---|
+| `get_by_id` | 2.6–2.7 µs | 5.7 µs (×2.2) | 4.1 µs (×1.5) |
+| `find(email=, limit=10)` | 2.8–2.9 µs | 11.9 µs (×4.2) | 5.3 µs (×1.8) |
+| `find_one(email=)` | 2.8–2.9 µs | 12.4 µs (×4.4) | 5.2 µs (×1.8) |
+| `count(email=)` | 2.2–2.3 µs | 94 µs (×42) | 4.1 µs (×1.8) |
+| `exists(email=)` | 2.3 µs | 108 µs (×48) | 4.3 µs (×1.9) |
+| `save` | 30–32 µs | 36.7 µs (×1.14) | 36.1 µs (×1.19) |
+| transaction, 2 UPDATE + 1 INSERT | 70–71 µs | 85.6 µs (×1.22) | 81.0 µs (×1.14) |
+
+- `find`, `find_one`, `count` and `exists` take the compiled path (`get_by_id`
+  and bounded `find` had it): what a call compiles to depends only on its shape
+  (which filters, their values' types, the ordering, the LIMIT), so it is worked
+  out once per shape and then costs a dict lookup. `count` and `exists` went
+  through SQLAlchemy, with a BEGIN and a ROLLBACK around every SELECT.
+- LIMIT and OFFSET are written in the compiled SQL instead of bound: SQLite runs
+  `LIMIT 10` about 2 µs faster than `LIMIT ?`.
+- Rows become objects directly, positionally when the dataclass allows it, with
+  no dict in between; the loop's shared read connection is kept at hand.
+- A write inside a transaction no longer makes and awaits a coroutine to check
+  a schema that is ready; parameter binding does without a generator.
+
+Concurrent writes as in 0.26.0, measured alternately: 8 processes × 16 tasks
+NORMAL 8,760–8,953 /s (0.26.0: 8,330–8,939), 1 process × 64 tasks FULL
+7,154–7,535 /s (7,183–7,323).
+
 ## 0.26.0 — 2026-12-22
 
 ### The rest of the audit
