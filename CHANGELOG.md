@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.28.2 — 2026-12-22
+
+### On a slow disk, the COMMIT off the loop
+
+0.28.1 failed its CI too (loop held 1.0 and 1.4 s in 12,000 saves) and was not
+published on PyPI. Under NORMAL the COMMIT runs on the loop, ~30 µs, as
+`sqlite3` would run it; on a slow disk the kernel makes its write() wait while
+the WAL is being fsynced. Reproduced here limiting the process's writes to
+20 MB/s: 0.28.0 holds the loop 0.47-0.62 s, and fails that test as on GitHub.
+
+- A file whose disk shows itself slow — an fsync over 50 ms, those of its first
+  use included, or a COMMIT over a step of the loop (10 ms) — commits in its
+  writer thread, until 10 s after the last such sign. Until one fsync of its WAL
+  has shown the disk fast, the COMMITs made during an fsync go there too.
+  At 20 MB/s, longest stop in 12,000 saves: 472 → 28 ms, same total time.
+- On a fast disk nothing changes: fsyncs take 5-22 ms here, all but ~20 of
+  12,000 saves commit on the loop. `save` and transaction against `sqlite3` as
+  in 0.28.0 (37.0 / 37.2 µs, 85.6 / 85.6 µs, measured alternately).
+
+The suite also runs on a real disk here now, not only on tmpfs, where fsync
+costs nothing.
+
 ## 0.28.1 — 2026-12-22
 
 ### The disk's waits off the event loop
