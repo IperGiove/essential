@@ -167,11 +167,15 @@ async def _worst_gap(work):
     loop_thread = threading.get_ident()
     seen: "collections.Counter[str]" = collections.Counter()
 
+    ended = [0.0]
+
     async def beat():
         while not stop:
             await asyncio.sleep(0.001)
             now = time.perf_counter()
-            worst[0], last[0] = max(worst[0], now - last[0]), now
+            if now - last[0] > worst[0]:
+                worst[0], ended[0] = now - last[0], now
+            last[0] = now
 
     def watch():
         # Where the loop's thread is while the loop stands still: on a CI
@@ -195,11 +199,44 @@ async def _worst_gap(work):
         await task
         watcher.join()
     gap = _Gap(worst[0])
+    gap.ended = ended[0]
     gap.where = "\n".join(f"--- {n} x 5 ms\n{s}" for s, n in seen.most_common(3))
     return gap
 
 
-async def test_c5_a_loop_of_writes_gives_the_loop_steps(tmp_path):
+def _disk_timeline(monkeypatch):
+    """When each fsync of the WAL and each slow COMMIT ran: on a CI runner a
+    failure says nothing else."""
+    events, t0 = [], time.perf_counter()
+    real_fsync, real_inline = db_cli._fsync_wal, db_cli._inline_write
+
+    def fsync(path, sync_dir):
+        start = time.perf_counter()
+        try:
+            return real_fsync(path, sync_dir)
+        finally:
+            events.append((start - t0, "fsync of the WAL", time.perf_counter() - start))
+
+    def inline(*args):
+        start = time.perf_counter()
+        try:
+            return real_inline(*args)
+        finally:
+            took = time.perf_counter() - start
+            if took > 0.005:
+                events.append((start - t0, "COMMIT on the loop", took))
+
+    monkeypatch.setattr(db_cli, "_fsync_wal", fsync)
+    monkeypatch.setattr(db_cli, "_inline_write", inline)
+    def text(gap):
+        events.append((gap.ended - gap - t0, "the loop stands still", float(gap)))
+        return "\n".join(f"{at * 1000:9.1f} ms  {what}: {took * 1000:.1f} ms"
+                         for at, what, took in sorted(events))
+    return text
+
+
+async def test_c5_a_loop_of_writes_gives_the_loop_steps(tmp_path, monkeypatch):
+    timeline = _disk_timeline(monkeypatch)
     db = AsyncDB(tmp_path / "x.db", "rows", _Row)
     await db.count()
 
@@ -213,7 +250,8 @@ async def test_c5_a_loop_of_writes_gives_the_loop_steps(tmp_path):
     # and more on a slower machine; with them, a step every 10 ms. The margin
     # is for slow CI runners (one saw 61 ms with a limit of 60).
     gap = await _worst_gap(many)
-    assert gap < 0.15, f"the loop stood still {gap:.3f} s; its thread meanwhile:\n{gap.where}"
+    assert gap < 0.15, (f"the loop stood still {gap:.3f} s; its thread meanwhile:\n"
+                        f"{gap.where}\ntimeline:\n{timeline(gap)}")
     await db.close()
 
 
