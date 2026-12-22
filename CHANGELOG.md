@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.28.1 — 2026-12-22
+
+### The disk's waits off the event loop
+
+0.28.0 failed its CI and was not published on PyPI: on GitHub's runners the
+event loop stood still 0.34 s and 1.5 s in a loop of 12,000 `save()`, and
+0.5 s opening a new file. The same happens in 0.27.0, with a slow disk: fsync
+slowed to 300 ms, 0.27.0 and 0.28.0 hold the loop 0.31 s and 1.8 s in those two
+tests, as on the runners.
+
+- **After a checkpoint** the next commit started the WAL over and fsynced its
+  header, on the loop: once per checkpoint, every ~4,000 pages. The
+  checkpoint's thread does it now, still under the write lock. With a 300 ms
+  fsync, longest stop in 12,000 saves: 328 → 34 ms.
+- **A new file** (the audit's L10): its switch to WAL and its first commit
+  fsync four or five times, on the loop; an index added to an existing table
+  read the whole table there (221 ms on 300,000 rows). All in a thread now.
+  With a 100 ms fsync, first `save()` on a new file: the loop held 637 → 4 ms.
+
+With fsync slowed to 100 ms no operation holds the loop more than 43 ms
+(opening, saves, transactions, a batch of 20,000, `update_many`, `close()`),
+under NORMAL and FULL. Speed against `sqlite3` as in 0.28.0, measured
+alternately.
+
 ## 0.28.0 — 2026-12-22
 
 ### A second audit
