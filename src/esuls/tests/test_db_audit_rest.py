@@ -6,11 +6,15 @@ seconds, a batch committed in part, statistics never saved, and edge cases:
 paths, long IN lists, primary keys not named `id`. The letters are the audit's.
 """
 import asyncio
+import collections
 import multiprocessing
 import os
 import sqlite3
+import sys
 import textwrap
+import threading
 import time
+import traceback
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -152,23 +156,47 @@ async def test_c4_read_only_means_read_only(tmp_path):
 # ─── C5: the event loop is not held ──────────────────────────────────────
 
 
+class _Gap(float):
+    """The longest stop of the loop, and where its thread was meanwhile."""
+    where: str = ""
+
+
+
 async def _worst_gap(work):
-    worst, stop = [0.0], False
+    worst, stop, last = [0.0], False, [time.perf_counter()]
+    loop_thread = threading.get_ident()
+    seen: "collections.Counter[str]" = collections.Counter()
 
     async def beat():
-        last = time.perf_counter()
         while not stop:
             await asyncio.sleep(0.001)
             now = time.perf_counter()
-            worst[0], last = max(worst[0], now - last), now
+            worst[0], last[0] = max(worst[0], now - last[0]), now
+
+    def watch():
+        # Where the loop's thread is while the loop stands still: on a CI
+        # runner a failure says nothing else.
+        while not stop:
+            time.sleep(0.005)
+            if time.perf_counter() - last[0] > 0.04:
+                frame = sys._current_frames().get(loop_thread)
+                if frame is not None:
+                    seen["".join(traceback.format_stack(frame)[-6:])] += 1
 
     task = asyncio.create_task(beat())
     await asyncio.sleep(0.01)
     worst[0] = 0.0
-    await work()
-    stop = True
-    await task
-    return worst[0]
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
+    try:
+        await work()
+    finally:
+        stop = True
+        await task
+        watcher.join()
+    gap = _Gap(worst[0])
+    gap.where = "\n".join(f"--- {n} x 5 ms\n{s}" for s, n in seen.most_common(3))
+    return gap
 
 
 async def test_c5_a_loop_of_writes_gives_the_loop_steps(tmp_path):
@@ -184,7 +212,8 @@ async def test_c5_a_loop_of_writes_gives_the_loop_steps(tmp_path):
     # Without the steps the loop stands still for the whole run, ~0.4 s here
     # and more on a slower machine; with them, a step every 10 ms. The margin
     # is for slow CI runners (one saw 61 ms with a limit of 60).
-    assert await _worst_gap(many) < 0.15
+    gap = await _worst_gap(many)
+    assert gap < 0.15, f"the loop stood still {gap:.3f} s; its thread meanwhile:\n{gap.where}"
     await db.close()
 
 
