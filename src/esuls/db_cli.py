@@ -2569,6 +2569,9 @@ def _forget_the_parents_connections() -> None:
         _users_by_path.clear()
     _wal_syncs.clear()
     _dates_checked.clear()
+    _flushing.clear()
+    _disk_fast.clear()
+    _off_loop_until.clear()
     for kept in list(_wal_fds.values()):
         kept.drop()                     # the child's copies of the parent's
     _wal_fds.clear()
@@ -2745,6 +2748,7 @@ class _WriteLock(asyncio.Lock):
 
     def __init__(self, path: str):
         super().__init__()
+        self.path = path
         self.turn = _Turn(path)
         self.baton = _baton_of(path)
         self.waiting = 0
@@ -2947,8 +2951,8 @@ async def _ensure_wal(db_path: Path) -> None:
         # the loop 0.3 s with a 100 ms fsync; a CI runner's disk froze it
         # 0.5 s (the audit of 0.27.0, L10).
         await _retry_while_busy(
-            lambda: probe.execute("PRAGMA journal_mode=WAL").fetchone(), deadline,
-            in_thread=True,
+            lambda: _timed_fsync(key, lambda: probe.execute("PRAGMA journal_mode=WAL").fetchone()),
+            deadline, in_thread=True,
         )
     except sqlite3.Error:
         return
@@ -3217,6 +3221,76 @@ class _WalSync:
 _wal_syncs: "dict[str, _WalSync]" = {}
 
 
+# ─── a slow disk: the COMMIT off the loop ────────────────────────────────
+#
+# Under NORMAL a COMMIT writes its pages to the WAL in the page cache and
+# returns, ~30 µs: on the loop, as `sqlite3` itself would run it, since a
+# trip to a thread costs half as much again. On a slow disk the kernel makes
+# that write() wait while the WAL is being fsynced: in 12,000 saves the loop
+# stood still 1.0-1.5 s at a time on GitHub's runners, 0.47 s with the
+# process's writes limited to 20 MB/s here. So on a file whose disk shows
+# itself slow — an fsync over `_SLOW_DISK`, the first use's included, or a
+# COMMIT over a step of the loop — COMMITs run in its writer thread, until
+# `_DISK_CALM` after the last such sign. On a fast disk nothing changes: its
+# fsyncs take 5-22 ms here, and sending the COMMITs made during them to the
+# thread cost `save()` 30%.
+
+# Files whose WAL a thread is fsyncing now, and since when (monotonic).
+_flushing: "dict[str, float]" = {}
+# Files whose last fsync of the WAL took less than `_SLOW_DISK`. Until one
+# has, the COMMITs made during an fsync run in the thread: on a disk not yet
+# known, the first fsync held the loop up to 0.2 s, before it could show the
+# disk slow.
+_disk_fast: "set[str]" = set()
+# Files whose COMMITs run in the writer thread until this time (monotonic).
+_off_loop_until: "dict[str, float]" = {}
+_SLOW_DISK = 0.050
+_DISK_CALM = 10.0
+
+
+def _commits_off_loop(key: str) -> bool:
+    now = monotonic()
+    if _off_loop_until.get(key, 0.0) > now:
+        return True
+    since = _flushing.get(key)
+    return since is not None and (key not in _disk_fast or now - since > _SLOW_DISK)
+
+
+def _note_write_time(key: str, took: float) -> None:
+    """A COMMIT that took longer than a step of the loop: the disk is slow."""
+    if took > _YIELD_EVERY:
+        _off_loop_until[key] = monotonic() + _DISK_CALM
+
+
+def _note_fsync_time(key: str, took: float) -> None:
+    if took > _SLOW_DISK:
+        _off_loop_until[key] = monotonic() + _DISK_CALM
+
+
+def _forget_the_disk(key: str) -> None:
+    _flushing.pop(key, None)
+    _disk_fast.discard(key)
+    _off_loop_until.pop(key, None)
+
+
+def _timed(key: str, fn, *args):
+    """`fn(*args)`, in a thread, noting how long it took (`_note_write_time`)."""
+    t0 = monotonic()
+    try:
+        return fn(*args)
+    finally:
+        _note_write_time(key, monotonic() - t0)
+
+
+def _timed_fsync(key: str, fn, *args):
+    """`fn(*args)`, which fsyncs, noting how long it took (`_note_fsync_time`)."""
+    t0 = monotonic()
+    try:
+        return fn(*args)
+    finally:
+        _note_fsync_time(key, monotonic() - t0)
+
+
 def _wal_salts_at(path: str, frame: int) -> Optional[bytes]:
     """The salts of the current WAL if it has reached `frame` pages, else None."""
     salts, (reached,) = _wal_reaches(path, frame)
@@ -3257,11 +3331,20 @@ def _sync_wal(sync: _WalSync, path: str, salts: bytes, pages: int) -> None:
     Best effort, as the checkpoint is, which fsyncs the WAL again. A failure is
     tried again at the next look.
     """
+    t0 = _flushing[path] = monotonic()
     try:
         _fsync_wal(path, sync.done[0] is None)
         sync.done = (salts, pages)
     except Exception as e:
         logger.debug(f"background fsync of {path}-wal failed: {e}")
+    finally:
+        _flushing.pop(path, None)
+        took = monotonic() - t0
+        _note_fsync_time(path, took)
+        if took > _SLOW_DISK:
+            _disk_fast.discard(path)
+        else:
+            _disk_fast.add(path)
 
 
 def _start_sync(sync: _WalSync, path: str, salts: bytes, pages: int) -> None:
@@ -3586,7 +3669,7 @@ def _try_inline_write(db_path: Path, lock: _WriteLock, stmt: _FastStmt, params: 
     once per write, and 64 concurrent writers fell from 7,890 to 4,926/s.
     """
     writer, _ = _get_engines(db_path)
-    if _is_durable(writer):
+    if _is_durable(writer) or _commits_off_loop(lock.path):
         return _NOT_NOW
     dbapi = _writer_dbapi(writer)
     if not lock.baton.try_take(lock):  # another event loop is writing
@@ -3594,10 +3677,12 @@ def _try_inline_write(db_path: Path, lock: _WriteLock, stmt: _FastStmt, params: 
     try:
         if not lock.turn.take(writer):
             return _NOT_NOW
+        t0 = monotonic()
         try:
             return _inline_write(db_path, writer, dbapi, stmt, params)
         finally:
             lock.turn.end()
+            _note_write_time(lock.path, monotonic() - t0)
     finally:
         lock.baton.give(lock)
 
@@ -3777,14 +3862,16 @@ async def _drain_writes(queue: _WriteQueue, db_path: Path, lock: _WriteLock) -> 
                     continue
                 cancelled = False
                 try:
-                    if _is_durable(writer):
+                    if _is_durable(writer) or _commits_off_loop(lock.path):
                         fut = lock.thread.submit(
-                            functools.partial(_run_group, dbapi, batch)
+                            functools.partial(_timed, lock.path, _run_group, dbapi, batch)
                         )
                         cancelled = await _wait_out(fut)
                         outcomes = fut.result()
                     else:
+                        t0 = monotonic()
                         outcomes = _run_group(dbapi, batch)
+                        _note_write_time(lock.path, monotonic() - t0)
                 except Exception as e:
                     _rollback_quietly(dbapi)
                     err = _wrap_db_error(e, None, None, writer.dialect)
@@ -4943,7 +5030,7 @@ class AsyncDB(Generic[SchemaType]):
                     # In a thread: the first commit of a new file creates its
                     # WAL and fsyncs it and the directory, on the loop 0.17 s
                     # with a 100 ms fsync (the audit of 0.27.0, L10).
-                    await _own_thread_to_the_end(trans.commit)
+                    await _own_thread_to_the_end(_timed_fsync, self._path_str, trans.commit)
                 except BaseException:
                     if trans.is_active:
                         trans.rollback()
@@ -5521,6 +5608,7 @@ class AsyncDB(Generic[SchemaType]):
                 rounds.thread.stop()
             sync = _wal_syncs.pop(key, None)
             _fsync_failed.pop(key, None)
+            _forget_the_disk(key)
             lock.turn.end()
             lock.thread.stop()          # idle: its jobs run under this lock
             self._drop_loop_read_conn()
@@ -5707,10 +5795,15 @@ class AsyncDB(Generic[SchemaType]):
                 # A long one in the thread too, even without fsync: the COMMIT
                 # writes its pages to the WAL, 60 ms for 50,000 rows on the
                 # loop (found re-running the audit on 0.27.0).
-                if _is_durable(writer) or _changes(dbapi) - changes > _INLINE_LIMIT:
-                    await self._write_lock_in(_db_loop_state()).thread.run(_commit)
+                key = self._path_str
+                if (_is_durable(writer) or _changes(dbapi) - changes > _INLINE_LIMIT
+                        or _commits_off_loop(key)):
+                    await self._write_lock_in(_db_loop_state()).thread.run(
+                        functools.partial(_timed, key, _commit))
                 else:
+                    t0 = monotonic()
                     _commit()
+                    _note_write_time(key, monotonic() - t0)
             except BaseException:
                 conn._dbapi = None
                 conn.done = True

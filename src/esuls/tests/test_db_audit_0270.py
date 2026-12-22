@@ -908,7 +908,7 @@ async def test_the_first_use_waits_for_the_disk_in_threads(tmp_path, monkeypatch
     real = db_cli._own_thread_to_the_end
 
     async def spy(fn, *args):
-        ran.append(str(args[0]) if args else getattr(fn, "__qualname__", repr(fn)))
+        ran.append(" ".join([getattr(fn, "__qualname__", repr(fn)), *map(str, args)]))
         return await real(fn, *args)
 
     monkeypatch.setattr(db_cli, "_own_thread_to_the_end", spy)
@@ -928,4 +928,93 @@ async def test_the_first_use_waits_for_the_disk_in_threads(tmp_path, monkeypatch
     db = AsyncDB(path, "rows", _Indexed)
     assert await db.count() == 1
     assert any("CREATE INDEX" in r for r in ran), ran
+    await db.close()
+
+
+def _where_commits_ran(monkeypatch):
+    """The threads `_run_group` and `_inline_write` ran in."""
+    seen = []
+    for name in ("_run_group", "_inline_write"):
+        real = getattr(db_cli, name)
+
+        def spy(*args, _real=real, _name=name):
+            seen.append((_name, threading.current_thread().name))
+            return _real(*args)
+
+        monkeypatch.setattr(db_cli, name, spy)
+    return seen
+
+
+async def test_on_a_slow_disk_the_commits_leave_the_loop(tmp_path, monkeypatch):
+    """A COMMIT's write() waits for a slow disk: on GitHub's runners the loop
+    stood still 1.0-1.5 s in 12,000 saves. A disk that shows itself slow — an
+    fsync over `_SLOW_DISK` — sends the file's COMMITs to the writer thread,
+    for `_DISK_CALM`; a fast one keeps them on the loop."""
+    db = AsyncDB(tmp_path / "x.db", "rows", _Row)
+    await db.count()
+    key = db._path_str
+    seen = _where_commits_ran(monkeypatch)
+    await db.save(_Row(name="fast"), skip_errors=False)
+    assert seen == [("_inline_write", "MainThread")]
+
+    timed = []
+    real_timed = db_cli._timed
+
+    def spy_timed(key, fn, *args):
+        timed.append((getattr(fn, "__name__", ""), threading.current_thread().name))
+        return real_timed(key, fn, *args)
+
+    monkeypatch.setattr(db_cli, "_timed", spy_timed)
+    db_cli._note_fsync_time(key, db_cli._SLOW_DISK * 2)
+    seen.clear()
+    await db.save(_Row(name="slow"), skip_errors=False)
+    async with db.transaction() as conn:
+        await db.save(_Row(name="in a block"), conn=conn)
+    assert seen == [("_run_group", "esuls-writer")]
+    assert [t for _, t in timed] == ["esuls-writer", "esuls-writer"]
+    assert timed[1][0] == "_commit"                     # the block's COMMIT
+    assert {r.name for r in await db.find()} == {"fast", "slow", "in a block"}
+
+    monkeypatch.setattr(db_cli, "_DISK_CALM", 0.0)
+    db_cli._off_loop_until[key] = 0.0
+    seen.clear()
+    await db.save(_Row(name="calm again"), skip_errors=False)
+    assert seen == [("_inline_write", "MainThread")]
+    await db.close()
+    assert key not in db_cli._off_loop_until
+
+
+async def test_a_slow_commit_or_fsync_shows_the_disk_slow(tmp_path, monkeypatch):
+    db = AsyncDB(tmp_path / "x.db", "rows", _Row)
+    await db.count()
+    key = db._path_str
+    real = db_cli._inline_write
+
+    def slow(*args):
+        time.sleep(db_cli._YIELD_EVERY * 2)
+        return real(*args)
+
+    monkeypatch.setattr(db_cli, "_inline_write", slow)
+    await db.save(_Row(name="a"), skip_errors=False)
+    assert db_cli._commits_off_loop(key)
+    monkeypatch.setattr(db_cli, "_inline_write", real)
+    db_cli._off_loop_until.pop(key)
+
+    def slow_fsync(path, sync_dir):
+        assert db_cli._commits_off_loop(path)      # a disk not known yet
+        time.sleep(db_cli._SLOW_DISK * 1.5)
+
+    monkeypatch.setattr(db_cli, "_fsync_wal", slow_fsync)
+    db_cli._sync_wal(db_cli._WalSync(), key, b"salts", 1)
+    assert db_cli._commits_off_loop(key) and key not in db_cli._disk_fast
+
+    db_cli._off_loop_until.pop(key)
+    monkeypatch.setattr(db_cli, "_fsync_wal", lambda path, sync_dir: None)
+    db_cli._sync_wal(db_cli._WalSync(), key, b"salts", 1)
+    assert key in db_cli._disk_fast and not db_cli._commits_off_loop(key)
+    db_cli._flushing[key] = time.monotonic()           # a fast disk, fsyncing
+    assert not db_cli._commits_off_loop(key)
+    db_cli._flushing[key] = time.monotonic() - db_cli._SLOW_DISK * 2
+    assert db_cli._commits_off_loop(key)               # this fsync is slow
+    db_cli._flushing.pop(key)
     await db.close()
