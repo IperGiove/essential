@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.29.0 — 2026-12-22
+
+### What the second audit left open
+
+Each fix has a test (`test_db_audit_0270_open.py`, `test_run_parallel.py`);
+each fails on 0.28.4, but two that guard what stays as it was. C10, a process
+stopped while it holds the next place in the queue, stays open: both ways
+tried left one writer nearly without turns (698 transactions in 3 s against
+33,000); it needs a wait for the turn of its own.
+
+- **A NewType or `type X = ...` alias over anything but a number** (V4) was
+  stored as JSON: `Money = NewType("Money", Decimal)` held `"9.50"`, compared
+  and summed as text (`amount > 10` found 9.50, the sum was 0), a datetime kept
+  its offset. **Changed:** stored as the type it stands for — Decimal, datetime
+  (UTC), date, time, UUID, str, bool, bytes, Enum. The first start of 0.29
+  rewrites such a column in a table an older esuls made, under the write lock
+  (when its oldest and newest values are still JSON); the background check that
+  rewrites dates finds rows an older process writes afterwards, except in a
+  `str` alias, whose JSON cannot be told from text. Until then each type also
+  reads the JSON. Upgrade every process of a file together.
+- **An Enum of ints that is not an IntEnum** (V7) compared as text: `prio >= MID`
+  missed HIGH (10 < 5 as text). Compared as numbers (CAST); so are the numbers
+  in a TEXT column an esuls up to 0.23 made for a NewType over int, which the
+  schema check only warned about.
+- **A `time` with an offset** compared as text: 09:00+02:00 after 08:00+00:00.
+  **Changed:** stored and read back in UTC, as datetimes are; rows stored with
+  another offset are rewritten in the background.
+- `Tuple[Decimal, Decimal]`, `Tuple[datetime, date]` came back as strings; a
+  nested dataclass with an `init=False` field came back as a dict.
+- `aggregate(having=...)` on an alias that holds `__` (`sum_price__usd__gte`)
+  raised; `update_fields(id, n=db.col("n") + 1)` failed binding the expression;
+  `update_many(values, values=3)` took the column `values` for the argument.
+
+`run_parallel` took coroutines only, and the README showed functions: every
+call answered `TypeError: 'function' object can't be awaited`, in the results.
+It takes both now; a function is called when its task gets a place, so only
+`limit` coroutines exist at a time. `limit=0` waited forever: refused.
+
+Speed against `sqlite3` as in 0.28.4: a transaction of 2 UPDATE + 1 INSERT,
+five runs each, alternately, median 75.4 µs against 76.0; `save`, `get_by_id`,
+`find`, `count`, `exists` within the runs' noise. Suite: 849 passed, here (SQLite
+3.53.1, tmpfs and a real disk) and in the container with SQLite 3.55.0.
+
 ## 0.28.4 — 2026-12-22
 
 ### Why the CI of 0.28.0-0.28.3 failed
