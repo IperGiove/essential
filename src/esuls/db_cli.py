@@ -40,6 +40,7 @@ import concurrent.futures
 import contextlib
 import contextvars
 import dataclasses
+import decimal
 import enum
 import functools
 import importlib.util
@@ -64,15 +65,15 @@ from pathlib import Path
 from time import monotonic
 from typing import (
     Any, AsyncIterator, Awaitable, Callable, Dict, Generic, List, Optional,
-    Tuple, Type, TypeVar, Union, get_type_hints,
+    Literal, Tuple, Type, TypeVar, Union, get_args, get_origin, get_type_hints,
 )
 
 from loguru import logger
 from sqlalchemy import (
     Boolean,
     bindparam, Column, Date, DateTime, Float, ForeignKey, Index, Integer,
-    LargeBinary, MetaData, Table, Text, UniqueConstraint, and_, delete, event,
-    func, literal, select, text, update,
+    LargeBinary, MetaData, Numeric, Table, Text, UniqueConstraint, and_, delete,
+    event, func, literal, select, text, type_coerce, update,
 )
 from sqlalchemy import create_engine
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -80,7 +81,7 @@ from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.pool import StaticPool
 from sqlalchemy.sql import operators as sa_operators
 from sqlalchemy.sql.elements import ClauseElement, ColumnElement
-from sqlalchemy.types import TypeDecorator
+from sqlalchemy.types import NullType, TypeDecorator
 import sqlalchemy.exc as sa_exc
 
 
@@ -126,6 +127,23 @@ def _unwrap_optional(tp):
     args = [a for a in getattr(tp, "__args__", ()) if a is not type(None)]
     if len(args) == 1:
         return args[0]
+    return tp
+
+
+def _resolve_alias(tp):
+    """The type a `NewType` or a `type X = ...` alias stands for.
+
+    Neither is a class, so both fell through to the JSON fallback: `Cents =
+    NewType("Cents", int)` was stored as text and compared as text, 10 < 9
+    (the 0.23.1 audit, C6).
+    """
+    for _ in range(16):
+        if hasattr(tp, "__supertype__"):            # NewType
+            tp = tp.__supertype__
+        elif type(tp).__name__ == "TypeAliasType":  # PEP 695
+            tp = tp.__value__
+        else:
+            break
     return tp
 
 
@@ -656,6 +674,9 @@ _KEY_COERCIONS: Dict[type, Callable[[Any], Any]] = {
     float: float,
     Decimal: Decimal,
     uuid.UUID: uuid.UUID,
+    bool: lambda k: k == "true",            # json.dumps writes True as "true"
+    date: date.fromisoformat,
+    datetime: datetime.fromisoformat,
 }
 
 
@@ -668,7 +689,24 @@ def _coercion_for_key_type(key_type) -> Optional[Callable[[Any], Any]]:
     """
     if key_type is None or key_type is str:
         return None
+    if isinstance(key_type, type) and issubclass(key_type, enum.Enum):
+        return functools.partial(_enum_member, key_type)
     return _KEY_COERCIONS.get(key_type)
+
+
+def _enum_member(enum_cls, value):
+    """The member for a stored value, also when it was stored as text: an
+    Enum whose values are ints, in a TEXT column or as a JSON key, comes back
+    as '2', and `Level('2')` is no member."""
+    try:
+        return enum_cls(value)
+    except ValueError:
+        for member in enum_cls:
+            if str(member.value) == str(value):
+                return member
+        if isinstance(value, str) and value.lstrip("-").isdigit():
+            return enum_cls(int(value))         # a Flag's combination
+        raise
 
 
 def _stringify_dict_key(k):
@@ -683,6 +721,8 @@ def _stringify_dict_key(k):
     """
     if isinstance(k, (str, int, float, bool)) or k is None:
         return k
+    if isinstance(k, (date, datetime, time)):
+        return k.isoformat()
     if isinstance(k, Decimal):
         return str(k)
     if isinstance(k, uuid.UUID):
@@ -716,8 +756,26 @@ class _JSONDecorator(TypeDecorator):
     impl = Text
     cache_ok = True
 
-    def __init__(self, *, key_coercion: Optional[Callable[[Any], Any]] = None):
+    class comparator_factory(TypeDecorator.Comparator):
+        def operate(self, op, *other, **kwargs):
+            # LIKE matches the text, not a JSON-encoded pattern: '%python%'
+            # was encoded as '"%python%"' and matched no list of tags; and a
+            # JSON string loses its quotes, so 'se%' matches "sell".
+            if op in (sa_operators.like_op, sa_operators.not_like_op,
+                      sa_operators.ilike_op, sa_operators.not_ilike_op):
+                plain = func.json_extract(self.expr, "$", type_=Text())
+                pattern = other[0]
+                if not _is_clause(pattern):
+                    pattern = literal(pattern, type_=Text())
+                return op(plain, pattern, *other[1:], **kwargs)
+            return super().operate(op, *other, **kwargs)
+
+    def __init__(
+        self, *, key_coercion: Optional[Callable[[Any], Any]] = None,
+        reader: Optional[Callable[[Any], Any]] = None,
+    ):
         self._key_coercion = key_coercion
+        self._reader = reader
         super().__init__()
 
     def process_bind_param(self, value, dialect):
@@ -734,19 +792,76 @@ class _JSONDecorator(TypeDecorator):
         if value is None:
             return None
         decoded = json.loads(value)
+        if self._reader is not None:
+            try:
+                return self._reader(decoded)
+            except Exception:
+                pass                # data of another shape: give it back as it is
         if self._key_coercion is not None and isinstance(decoded, dict):
             return {self._key_coercion(k): v for k, v in decoded.items()}
         return decoded
 
 
+def _json_reader(tp) -> Optional[Callable[[Any], Any]]:
+    """How to turn the decoded JSON of a field annotated `tp` back into what the
+    annotation says, or None when the JSON is it already.
+
+    JSON has strings for Decimal, dates and UUIDs, objects for dataclasses:
+    `List[Decimal]` came back as strings, an `Optional[Point]` as a dict (the
+    0.23.1 audit, C6). Containers stay lists, as documented for sets and tuples.
+    """
+    tp = _resolve_alias(_unwrap_optional(_resolve_alias(tp)))
+    if tp is Decimal:
+        return lambda v: _to_decimal(v) if isinstance(v, (str, int, float)) else v
+    for kind in (datetime, date, time):
+        if tp is kind:
+            return lambda v, k=kind: k.fromisoformat(v) if isinstance(v, str) else v
+    if tp is uuid.UUID:
+        return lambda v: uuid.UUID(v) if isinstance(v, str) else v
+    if isinstance(tp, type) and issubclass(tp, enum.Enum):
+        return lambda v: _enum_member(tp, v)
+    if isinstance(tp, type) and is_dataclass(tp):
+        hints = get_type_hints(tp)
+        readers = {f.name: _json_reader(hints.get(f.name)) for f in fields(tp) if f.init}
+
+        def _dataclass(v):
+            if not isinstance(v, dict) or not set(v) <= set(readers):
+                return v
+            return tp(**{k: x if x is None or readers[k] is None else readers[k](x)
+                         for k, x in v.items()})
+        return _dataclass
+    origin, args = get_origin(tp), get_args(tp)
+    if origin in (list, set, frozenset) or (origin is tuple and len(args) == 2 and args[1] is ...):
+        elem = _json_reader(args[0]) if args else None
+        if elem is None:
+            return None
+        return lambda v: [x if x is None else elem(x) for x in v] if isinstance(v, list) else v
+    if origin is dict and len(args) == 2:
+        key, val = _coercion_for_key_type(_resolve_alias(args[0])), _json_reader(args[1])
+        if key is None and val is None:
+            return None
+        return lambda v: {
+            (k if key is None else key(k)): (x if x is None or val is None else val(x))
+            for k, x in v.items()
+        } if isinstance(v, dict) else v
+    return None
+
+
 class _UTCDateTimeDecorator(TypeDecorator):
-    """TZ-aware datetime stored as ISO 8601 with offset (Text column).
+    """TZ-aware datetime stored as ISO 8601 in UTC (Text column).
 
     SQLA's stock `DateTime(timezone=True)` on SQLite parses datetimes
     through a regex that drops the offset on read — naive datetime
     returned for what was stored as tz-aware. We bypass it by handling
-    `isoformat()` / `fromisoformat()` ourselves; both round-trip the
-    offset correctly.
+    `isoformat()` / `fromisoformat()` ourselves.
+
+    Always written in UTC, filters included: SQLite compares the text, and
+    "10:30+01:00" sorts after "10:00+00:00" though it is half an hour
+    before it. A datetime in another zone was stored with its own offset and
+    compared as text, so "the last 30 minutes, Rome time" counted nothing
+    and `delete_many(created_at__lt=...)` deleted what it should have kept
+    (the 0.23.1 audit, A3). Rows stored that way before are rewritten in UTC
+    (`AsyncDB._fix_stored_datetimes`).
 
     Naive datetimes on the bind path are assumed UTC (legacy data from
     before the UTC switch). The result path always returns tz-aware UTC.
@@ -758,16 +873,37 @@ class _UTCDateTimeDecorator(TypeDecorator):
         if value is None:
             return None
         if value.tzinfo is None:
-            value = value.replace(tzinfo=timezone.utc)
-        return value.isoformat()
+            return value.replace(tzinfo=timezone.utc).isoformat()
+        return value.astimezone(timezone.utc).isoformat()
 
     def process_result_value(self, value, dialect):
         if value is None:
             return None
-        if isinstance(value, datetime):
-            return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        if not isinstance(value, datetime):
+            value = datetime.fromisoformat(value)
+        if value.tzinfo is timezone.utc:       # what is written: nothing to do
+            return value
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+
+
+# What `_UTCDateTimeDecorator` writes, as a GLOB: the date, 'T', the time, and
+# +00:00 at the end, fractions of a second or not.
+_UTC_TEXT_GLOB = (
+    "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*+00:00"
+)
+
+
+def _in_utc_text(value) -> Optional[str]:
+    """A stored date as `_UTCDateTimeDecorator` writes it, or None if it is none."""
+    try:
         dt = datetime.fromisoformat(value)
-        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat()
 
 
 class _TimeDecorator(TypeDecorator):
@@ -796,15 +932,194 @@ class _TimeDecorator(TypeDecorator):
         return time.fromisoformat(value)
 
 
+# ─── Decimal: stored as text, compared and computed as numbers ───────────
+#
+# A Decimal is stored as its text, the only lossless form SQLite has. Text is
+# also how SQLite compared it, though: "9.50" > "50", "-5" < "-20", an ORDER BY
+# that put 1E+3 between 2 and 100.25, `delete_many(amount__lt=5)` that deleted
+# 7 rows of 8. `col("amount") + 5` was a concatenation (100 + 5 = 1005) and
+# SUM/AVG went through floating point (the 0.23.1 audit, A2).
+#
+# The stored text stays as it is, readable and writable by anything. What
+# changes is what esuls asks SQLite: comparisons, ORDER BY, GROUP BY, MIN and
+# MAX on a Decimal column use the collation `esuls_decimal`, which compares the
+# numbers; + - * / and SUM/AVG call functions that compute in Decimal. Both are
+# registered on every connection esuls opens (`_attach_pragmas`). An index on
+# the column is BINARY and cannot serve these comparisons: a filter on a
+# Decimal column scans, and runs in a thread like any scan (`_bounded`).
+
+_DEC_COLLATION = "esuls_decimal"
+# Wide enough for + - * to be exact: they never round.
+_EXACT = decimal.Context(
+    prec=decimal.MAX_PREC, Emax=decimal.MAX_EMAX, Emin=decimal.MIN_EMIN,
+)
+
+
+def _to_decimal(value) -> Decimal:
+    """A stored value as a Decimal: text as written; a float (a NUMERIC column
+    made by older code) by its shortest repr, so 0.1 reads 0.1 and not
+    0.1000000000000000055…"""
+    if isinstance(value, Decimal):
+        return value
+    if isinstance(value, float):
+        return Decimal(repr(value))
+    return Decimal(value)
+
+
+@functools.lru_cache(maxsize=8192)
+def _decimal_order(value):
+    """Sort key: numbers in order, then NaN, then text that is no number."""
+    try:
+        d = _to_decimal(value)
+    except (decimal.InvalidOperation, ValueError, TypeError):
+        return (2, str(value))
+    return (1,) if d.is_nan() else (0, d)
+
+
+def _compare_decimals(a: str, b: str) -> int:
+    ka, kb = _decimal_order(a), _decimal_order(b)
+    return (ka > kb) - (ka < kb)
+
+
+def _decimal_function(op):
+    def _run(a, b):
+        if a is None or b is None:
+            return None
+        try:
+            return str(op(_to_decimal(a), _to_decimal(b)))
+        except (decimal.DivisionByZero, decimal.InvalidOperation):
+            return None             # as SQL's own x / 0
+    return _run
+
+
+def _decimal_divide(a: Decimal, b: Decimal) -> Decimal:
+    if not b:
+        raise decimal.DivisionByZero()
+    return a / b
+
+
+class _DecimalSum:
+    def __init__(self):
+        self.total: Optional[Decimal] = None
+        self.n = 0
+
+    def step(self, value):
+        if value is not None:
+            d = _to_decimal(value)
+            self.total = d if self.total is None else _EXACT.add(self.total, d)
+            self.n += 1
+
+    def finalize(self):
+        return None if self.total is None else str(self.total)
+
+
+class _DecimalAvg(_DecimalSum):
+    def finalize(self):
+        return None if self.total is None else str(self.total / self.n)
+
+
+_DECIMAL_FUNCTIONS = {
+    "esuls_dec_add": _decimal_function(_EXACT.add),
+    "esuls_dec_sub": _decimal_function(_EXACT.subtract),
+    "esuls_dec_mul": _decimal_function(_EXACT.multiply),
+    "esuls_dec_div": _decimal_function(_decimal_divide),
+}
+
+
+def _register_decimal_sql(dbapi_conn) -> None:
+    dbapi_conn.create_collation(_DEC_COLLATION, _compare_decimals)
+    for name, fn in _DECIMAL_FUNCTIONS.items():
+        dbapi_conn.create_function(name, 2, fn, deterministic=True)
+    dbapi_conn.create_function(
+        "esuls_dec_neg", 1,
+        lambda a: None if a is None else str(-_to_decimal(a)), deterministic=True,
+    )
+    dbapi_conn.create_aggregate("esuls_dec_sum", 1, _DecimalSum)
+    dbapi_conn.create_aggregate("esuls_dec_avg", 1, _DecimalAvg)
+
+
+_DEC_COMPARE = frozenset({
+    sa_operators.eq, sa_operators.ne, sa_operators.lt, sa_operators.le,
+    sa_operators.gt, sa_operators.ge,
+})
+_DEC_ARITHMETIC = {
+    sa_operators.add: "esuls_dec_add", sa_operators.sub: "esuls_dec_sub",
+    sa_operators.mul: "esuls_dec_mul", sa_operators.truediv: "esuls_dec_div",
+}
+
+
+def _is_clause(value) -> bool:
+    return isinstance(value, ClauseElement) or hasattr(value, "__clause_element__")
+
+
+_UNSET: Any = object()
+
+# Keywords of the methods that take column names as keywords too. A column
+# with one of these names was not filtered on: `delete_many(status="failed",
+# max_retries=3)` took max_retries as the method's own and deleted every
+# failed row (the 0.23.1 audit, C1). Writes route `max_retries`, and a `conn`
+# that is no connection, to the column; reads keep their parameter, and
+# `name__eq=` filters on the column.
+_READ_KEYWORDS = frozenset({
+    "order_by", "limit", "offset", "batch_size", "group_by", "count",
+    "count_distinct", "sum", "avg", "min", "max", "having",
+})
+
+
+def _is_connection(value) -> bool:
+    return isinstance(value, (Connection, _AwaitableConn))
+
+
+def _decimal_ordered(expr) -> ColumnElement:
+    """`expr` as SQLite must compare it: by number (see `_DEC_COLLATION`)."""
+    return type_coerce(expr, Text()).collate(_DEC_COLLATION)
+
+
 class _DecimalDecorator(TypeDecorator):
-    """Lossless Decimal roundtrip via TEXT storage.
+    """Lossless Decimal roundtrip via TEXT storage, compared as a number.
 
     SQLite's NUMERIC affinity coerces high-precision decimals through
     `float`, losing digits past ~15-17. Storing the Decimal as its string
-    representation in a TEXT column preserves arbitrary precision.
+    representation in a TEXT column preserves arbitrary precision; the
+    comparator below makes SQL compare and compute it as a number.
     """
     impl = Text
     cache_ok = True
+
+    class comparator_factory(TypeDecorator.Comparator):
+        def _value(self, value):
+            return value if _is_clause(value) else literal(value, type_=self.expr.type)
+
+        def operate(self, op, *other, **kwargs):
+            if op in _DEC_COMPARE and other[0] is not None:
+                return op(_decimal_ordered(self.expr), self._value(other[0]))
+            if op is sa_operators.between_op:
+                return _decimal_ordered(self.expr).between(
+                    self._value(other[0]), self._value(other[1]),
+                    symmetric=kwargs.get("symmetric", False),
+                )
+            if op in (sa_operators.in_op, sa_operators.not_in_op):
+                values = other[0]
+                if isinstance(values, (list, tuple, set, frozenset)):
+                    values = [self._value(v) for v in values]
+                left = _decimal_ordered(self.expr)
+                return left.in_(values) if op is sa_operators.in_op else left.not_in(values)
+            if op in (sa_operators.asc_op, sa_operators.desc_op):
+                return op(_decimal_ordered(self.expr))
+            if op in _DEC_ARITHMETIC:
+                return getattr(func, _DEC_ARITHMETIC[op])(
+                    self.expr, self._value(other[0]), type_=self.expr.type,
+                )
+            if op is sa_operators.neg:
+                return func.esuls_dec_neg(self.expr, type_=self.expr.type)
+            return super().operate(op, *other, **kwargs)
+
+        def reverse_operate(self, op, other, **kwargs):
+            if op in _DEC_ARITHMETIC:
+                return getattr(func, _DEC_ARITHMETIC[op])(
+                    self._value(other), self.expr, type_=self.expr.type,
+                )
+            return super().reverse_operate(op, other, **kwargs)
 
     def process_bind_param(self, value, dialect):
         if value is None:
@@ -814,7 +1129,7 @@ class _DecimalDecorator(TypeDecorator):
     def process_result_value(self, value, dialect):
         if value is None:
             return None
-        return Decimal(value)
+        return _to_decimal(value)
 
 
 class _UUIDDecorator(TypeDecorator):
@@ -851,19 +1166,86 @@ class _EnumDecorator(TypeDecorator):
     def load_dialect_impl(self, dialect):
         return dialect.type_descriptor(self._impl_cls())
 
+    def coerce(self, value):
+        """The member for a value about to be written; ValueError for one
+        the enum does not have. Written as they were, values outside the enum
+        made every later read of the row fail (the 0.23.1 audit, B3). Only
+        writes check: a filter value may be a LIKE pattern."""
+        return value if isinstance(value, self.enum_cls) else self.enum_cls(value)
+
     def process_bind_param(self, value, dialect):
         if value is None:
             return None
         return value.value if isinstance(value, enum.Enum) else value
 
     def process_result_value(self, value, dialect):
-        if value is None:
-            return None
-        return self.enum_cls(value)
+        # An Enum (not an IntEnum) whose values are ints lives in a TEXT
+        # column, which stores 2 as '2' (see `_enum_member`).
+        return None if value is None else _enum_member(self.enum_cls, value)
+
+
+class _FromJSONText(TypeDecorator):
+    """A plain INTEGER / REAL / NUMERIC column for an annotation that esuls up to
+    0.23 stored as JSON text: a `NewType`, a `type X = ...` alias, `int | float`,
+    an int `Literal`. A table made then still has a TEXT column holding '5': it
+    is read back as the number, and compared as text until rebuilt (the drift
+    check says so)."""
+    impl = Integer
+    cache_ok = True
+
+    def __init__(self, impl_type):
+        self._impl_type = impl_type
+        super().__init__()
+
+    def load_dialect_impl(self, dialect):
+        return dialect.type_descriptor(self._impl_type)
+
+    def bind_processor(self, dialect):
+        return None                 # the number as it is: no conversion
+
+    def result_processor(self, dialect, coltype):
+        def _process(value):
+            if isinstance(value, str):
+                try:
+                    return json.loads(value)
+                except ValueError:
+                    return value
+            return value
+        return _process
+
+
+_NUMBERS = frozenset({int, float})
+
+
+def _literal_type(tp):
+    """The type of a `Literal`'s values when they share one: str or int."""
+    values = get_args(tp)
+    kinds = {type(v) for v in values}
+    if kinds == {str}:
+        return str
+    if kinds == {int}:
+        return int
+    return None
 
 
 def _python_to_sa_type(ftype):
     """Map a Python type (already unwrapped from Optional) to a SQLA type."""
+    if ftype is not None and _resolve_alias(ftype) is not ftype:
+        inner = _resolve_alias(ftype)
+        mapped = _python_to_sa_type(_unwrap_optional(inner))
+        # Numbers used to be JSON: read old rows' text back as numbers. The
+        # rest stays JSON, as it always was, read back by the annotation.
+        if type(mapped) in (Integer, Float):
+            return _FromJSONText(type(mapped)())
+        return _JSONDecorator(reader=_json_reader(inner))
+    if get_origin(ftype) is Literal:
+        if _literal_type(ftype) is int:
+            return _FromJSONText(Integer())
+        return _JSONDecorator()         # as it always was: equality and LIKE work
+    if _get_union_origin(ftype) is not None:
+        members = {a for a in get_args(ftype) if a is not type(None)}
+        if members and members <= _NUMBERS:
+            return _FromJSONText(Numeric())
     if ftype is bytes:
         return LargeBinary()
     if ftype is datetime:
@@ -903,17 +1285,19 @@ def _python_to_sa_type(ftype):
         # str (JSON's only key flavour).
         args = getattr(ftype, "__args__", ())
         key_type = args[0] if len(args) >= 1 else None
-        return _JSONDecorator(key_coercion=_coercion_for_key_type(key_type))
+        return _JSONDecorator(
+            key_coercion=_coercion_for_key_type(key_type), reader=_json_reader(ftype),
+        )
     if origin in (list, set, frozenset, tuple):
-        return _JSONDecorator()
+        return _JSONDecorator(reader=_json_reader(ftype))
     if ftype in (list, dict, set, frozenset, tuple):
         return _JSONDecorator()
     if isinstance(ftype, type) and is_dataclass(ftype):
-        return _JSONDecorator()
+        return _JSONDecorator(reader=_json_reader(ftype))
     # Last-resort: serialise via JSON. Surfaced at DEBUG so the caller can
     # see they're hitting the fallback (e.g. for `Any`-typed columns).
     logger.debug(f"Falling back to JSONDecorator for type {ftype!r}")
-    return _JSONDecorator()
+    return _JSONDecorator(reader=_json_reader(ftype))
 
 
 def _table_from_schema(metadata: MetaData, table_name: str, schema_class: type) -> Table:
@@ -1120,6 +1504,7 @@ def _attach_pragmas(
 
     @event.listens_for(engine, "connect")
     def _on_connect(dbapi_conn, _record):
+        _register_decimal_sql(dbapi_conn)
         cur = dbapi_conn.cursor()
         try:
             journal = None
@@ -3181,8 +3566,23 @@ class AsyncDB(Generic[SchemaType]):
         # bookkeeping is not a rounding error.
         self._engines: Optional[tuple[Engine, Engine]] = None
         self._schema_ready = False
+        self._had_table = False
+        # The background rewrite of dates stored in another zone, if started.
+        self._datetimes_fixed: "Optional[asyncio.Task]" = None
         # Point-write statements compiled once per shape (see `_FastStmt`).
         self._fast_cache: Dict[tuple, _FastStmt] = {}
+        shadowed = sorted(self._valid_columns & _READ_KEYWORDS)
+        if shadowed:
+            logger.warning(
+                f"{schema_class.__name__}: column(s) {shadowed} have the name of a "
+                f"parameter of find()/aggregate()/stream(), which takes the keyword: "
+                f"filter them as {shadowed[0]}__eq=..."
+            )
+        # Enum columns, and how a value written to them is checked.
+        self._enum_columns: Dict[str, Callable[[Any], Any]] = {
+            c.name: c.type.coerce for c in self._table.columns
+            if isinstance(c.type, _EnumDecorator)
+        }
         # Columns a query can be BOUNDED by: the primary key and anything
         # declared `index` or `unique`. `_bounded()` reads this to decide
         # whether a read runs inline or goes to a thread.
@@ -3191,6 +3591,11 @@ class AsyncDB(Generic[SchemaType]):
             self._indexed_columns.update(c.name for c in _idx.columns)
         self._indexed_columns.update(
             c.name for c in self._table.columns if c.unique or c.primary_key
+        )
+        # Not a Decimal one: it is compared by number, and its index by text
+        # cannot serve that (see `_DEC_COLLATION`).
+        self._indexed_columns.difference_update(
+            c.name for c in self._table.columns if isinstance(c.type, _DecimalDecorator)
         )
 
     # ──────────────── engines + write lock ────────────────
@@ -3396,6 +3801,72 @@ class AsyncDB(Generic[SchemaType]):
                 await self._init_schema_in_own_transaction()
             _initialized_dbs.add(self._db_key)
             self._schema_ready = True
+            if self._had_table and self._datetime_columns():
+                self._datetimes_fixed = asyncio.get_running_loop().create_task(
+                    self._fix_stored_datetimes()
+                )
+
+    def _datetime_columns(self) -> list[str]:
+        return [c.name for c in self._table.columns
+                if isinstance(c.type, _UTCDateTimeDecorator)]
+
+    async def _fix_stored_datetimes(self) -> int:
+        """Rewrite in UTC the dates an older esuls stored with another offset.
+
+        In the background, once per process and table: looking costs ~150 ms
+        per million rows and column, too much to hold the write lock for at
+        every start. The look is a read, in a thread; only rows to rewrite, if
+        any, take the lock. Returns how many rows were rewritten.
+        """
+        try:
+            cols = self._datetime_columns()
+            table = self.table_name
+            where = " OR ".join(
+                f"(typeof(\"{c}\") = 'text' AND \"{c}\" NOT GLOB :g)" for c in cols
+            )
+            _, reader = await self._ensure_engines()
+
+            def _look() -> bool:
+                with reader.connect() as conn:
+                    return conn.execute(
+                        text(f'SELECT 1 FROM "{table}" WHERE {where} LIMIT 1'),
+                        {"g": _UTC_TEXT_GLOB},
+                    ).first() is not None
+
+            if not await asyncio.to_thread(_look):
+                return 0
+            names = ", ".join(f'"{c}"' for c in cols)
+
+            def _rewrite(conn) -> int:
+                rows = conn.execute(
+                    text(f'SELECT rowid, {names} FROM "{table}" WHERE {where}'),
+                    {"g": _UTC_TEXT_GLOB},
+                ).fetchall()
+                done = 0
+                for rowid, *values in rows:
+                    fixed = {
+                        c: u for c, v in zip(cols, values)
+                        if isinstance(v, str) and (u := _in_utc_text(v)) not in (None, v)
+                    }
+                    if fixed:
+                        sets = ", ".join(f'"{c}" = :{c}' for c in fixed)
+                        conn.execute(
+                            text(f'UPDATE "{table}" SET {sets} WHERE rowid = :_rowid'),
+                            {**fixed, "_rowid": rowid},
+                        )
+                        done += 1
+                return done
+
+            done = await self._locked_write(_rewrite, in_thread=True)
+            if done:
+                logger.info(
+                    f"{table}: {done} rows had dates stored with an offset other "
+                    f"than UTC, compared wrongly as text; rewritten in UTC"
+                )
+            return done
+        except Exception as e:
+            logger.warning(f"{self.table_name}: stored dates not checked: {e}")
+            return 0
 
     async def _init_schema_in_own_transaction(self) -> None:
         deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
@@ -3427,6 +3898,7 @@ class AsyncDB(Generic[SchemaType]):
             {"n": self.table_name},
         )
         table_exists = result.fetchone() is not None
+        self._had_table = table_exists
 
         # Whether the DATABASE is new, which is a different question from
         # whether this TABLE is new — and the distinction decides whether the
@@ -3636,6 +4108,33 @@ class AsyncDB(Generic[SchemaType]):
             if live_row is None:
                 continue  # should not happen post-retrofit
             live_type = (live_row[2] or "")
+            if (
+                isinstance(col.type, _FromJSONText)
+                and _normalise_sql_type(live_type) == "TEXT"
+            ):
+                # Made by esuls up to 0.23, which stored this annotation as
+                # JSON. Read back as numbers, but compared as text: not the
+                # application's drift, so not a reason to stop it.
+                logger.warning(
+                    f"column {self.table_name}.{name}: TEXT, made when esuls "
+                    f"stored this annotation as JSON. Its values read back as "
+                    f"numbers but compare as text (10 < 9): rebuild the column "
+                    f"as {declared_ddl} with a migration to compare numbers."
+                )
+                continue
+            if (
+                isinstance(col.type, _DecimalDecorator) and live_type
+                and _normalise_sql_type(live_type) != "TEXT"
+                and not _types_equivalent(live_type, declared_ddl)
+            ):
+                issues.append(
+                    f"column {self.table_name}.{name}: Decimal in a {live_type} "
+                    f"column. SQLite stores a number there, not the text: past "
+                    f"~15 significant digits Decimals come back changed "
+                    f"(12345678901234567.89 reads 12345678901234568). Rebuild "
+                    f"the column as TEXT with a migration to keep every digit."
+                )
+                continue
             if live_type and declared_ddl and not _types_equivalent(live_type, declared_ddl):
                 issues.append(
                     f"column {self.table_name}.{name}: type drift "
@@ -4022,6 +4521,22 @@ class AsyncDB(Generic[SchemaType]):
         """
         return self._table.c[self._validate_column(name)]
 
+    def _columns_first(self, into: dict, max_retries, conn):
+        """Move into `into` the keywords that name a column of the schema
+        rather than the method's own parameter; returns the connection."""
+        if max_retries is not _UNSET and "max_retries" in self._valid_columns:
+            into["max_retries"] = max_retries
+        if conn is not None and "conn" in self._valid_columns and not _is_connection(conn):
+            into["conn"] = conn
+            return None
+        return conn
+
+    def _check_enums(self, values: dict) -> None:
+        for name, coerce in self._enum_columns.items():
+            v = values.get(name)
+            if v is not None and not _is_clause(v):
+                values[name] = coerce(v)
+
     def _validate_column(self, name: str) -> str:
         if name not in self._valid_columns:
             raise ValueError(
@@ -4084,7 +4599,7 @@ class AsyncDB(Generic[SchemaType]):
             )
         return targets
 
-    def _item_to_row(self, item: SchemaType) -> dict:
+    def _item_to_row(self, item: SchemaType, *, null_id: bool = False) -> dict:
         """Build the SQLA values dict for an upsert.
 
         - `id` semantics depend on the PK column type:
@@ -4102,10 +4617,18 @@ class AsyncDB(Generic[SchemaType]):
         if data.get("id") is None and "id" in data:
             id_col = self._table.c.get("id")
             if id_col is not None and isinstance(id_col.type, Integer):
-                # Let SQLite assign rowid.
-                data.pop("id")
+                # Let SQLite assign rowid: a NULL does it as well as no value.
+                # A batch keeps the NULL: executemany binds every row with
+                # the columns of the first, and a new row first made the ids
+                # of the next ones vanish — existing rows saved again as new
+                # copies (the 0.23.1 audit, B2).
+                if not null_id:
+                    data.pop("id")
             else:
                 data["id"] = str(uuid.uuid4())
+        for name, coerce in self._enum_columns.items():
+            if data.get(name) is not None:
+                data[name] = coerce(data[name])
         now = utcnow()
         if "created_at" in self._valid_columns and data.get("created_at") is None:
             data["created_at"] = now
@@ -4187,13 +4710,17 @@ class AsyncDB(Generic[SchemaType]):
         """Build the `INSERT ... ON CONFLICT(...) DO UPDATE SET ...` statement.
 
         `created_at` is excluded from the UPDATE branch so the original
-        row's creation timestamp survives upserts.
+        row's creation timestamp survives upserts, and so is the primary key:
+        on another conflict target (`on_conflict="email"`) the new item's id
+        replaced the row's, leaving behind whatever referred to it, and an
+        integer id moved on at every upsert (the 0.23.1 audit, B1). On the
+        primary key itself the two are equal anyway.
         """
         stmt = sqlite_insert(self._table)
         update_cols = {
             c.name: stmt.excluded[c.name]
             for c in self._table.columns
-            if c.name != "created_at"
+            if c.name != "created_at" and not c.primary_key
         }
         return stmt.on_conflict_do_update(
             index_elements=list(conflict_target),
@@ -4523,7 +5050,7 @@ class AsyncDB(Generic[SchemaType]):
     async def save(
         self,
         item: SchemaType,
-        skip_errors: bool = True,
+        skip_errors: Optional[bool] = None,
         *,
         on_conflict: Optional[Union[str, Tuple[str, ...], List[str]]] = None,
         max_retries: int = 3,
@@ -4550,11 +5077,18 @@ class AsyncDB(Generic[SchemaType]):
         bounded by time, not by attempts, and a stale connection is
         reopened by the queue itself.
 
-        `skip_errors=True` (default) only swallows **DB-level** errors
-        (SQLAlchemy / sqlite3). Programming errors — `TypeError` (wrong
-        item type), `ValueError` (bad `on_conflict`), `AttributeError`,
-        etc. — always propagate so bugs in the caller don't hide as
-        "save failed". Set `skip_errors=False` to surface DB errors too.
+        `skip_errors=True` (the default without `conn=`) only swallows
+        **DB-level** errors (SQLAlchemy / sqlite3). Programming errors —
+        `TypeError` (wrong item type), `ValueError` (bad `on_conflict`, a
+        value its Enum does not have), `AttributeError`, etc. — always
+        propagate so bugs in the caller don't hide as "save failed". Set
+        `skip_errors=False` to surface DB errors too.
+
+        With `conn=` the default is `skip_errors=False`: the error leaves the
+        block and the transaction rolls back. Swallowing it, as before, let
+        the rest of the block commit without this write, which is exactly what
+        a transaction is there to prevent (the 0.23.1 audit, B4). Pass
+        `skip_errors=True` to keep going without it.
 
         `conn` lets the caller inject their own open connection
         (typically from `async with another_db.transaction(): ...`) so
@@ -4570,6 +5104,8 @@ class AsyncDB(Generic[SchemaType]):
         atomicity to actually hold — esuls does not promise atomicity
         across separate SQLite files (impossible).
         """
+        if skip_errors is None:
+            skip_errors = conn is None
         # Type check first — wrong type is a programming error path. When
         # skip_errors=True we degrade to a warning + False; otherwise raise.
         if not isinstance(item, self.schema_class):
@@ -4685,7 +5221,7 @@ class AsyncDB(Generic[SchemaType]):
 
         if conn is not None:
             await self._ensure_schema_initialized(conn)
-            rows = [self._item_to_row(it) for it in items]
+            rows = [self._item_to_row(it, null_id=True) for it in items]
             stmt = self._build_upsert(conflict_target)
             _raw_conn(conn).execute(stmt, rows)
             return len(rows)
@@ -4693,7 +5229,7 @@ class AsyncDB(Generic[SchemaType]):
         await self._ensure_engines()
 
         def _do(own_conn) -> int:
-            rows = [self._item_to_row(it) for it in items]
+            rows = [self._item_to_row(it, null_id=True) for it in items]
             stmt = self._build_upsert(conflict_target)
             own_conn.execute(stmt, rows)
             return len(rows)
@@ -5010,35 +5546,22 @@ class AsyncDB(Generic[SchemaType]):
             alias = f"count_distinct_{c}"
             # NOTE: SQLite has no `COUNT(DISTINCT a, b)` form — each entry
             # in `count_distinct` produces its own COUNT(DISTINCT col).
-            expr = func.count(func.distinct(self._table.c[c])).label(alias)
-            projection.append(expr)
-            alias_to_expr[alias] = func.count(func.distinct(self._table.c[c]))
-        for c in sum_cols:
-            alias = f"sum_{c}"
-            expr = func.sum(self._table.c[c]).label(alias)
-            projection.append(expr)
-            alias_to_expr[alias] = func.sum(self._table.c[c])
-        for c in avg_cols:
-            alias = f"avg_{c}"
-            expr = func.avg(self._table.c[c]).label(alias)
-            projection.append(expr)
-            alias_to_expr[alias] = func.avg(self._table.c[c])
-        for c in min_cols:
-            alias = f"min_{c}"
-            expr = func.min(self._table.c[c]).label(alias)
-            projection.append(expr)
-            alias_to_expr[alias] = func.min(self._table.c[c])
-        for c in max_cols:
-            alias = f"max_{c}"
-            expr = func.max(self._table.c[c]).label(alias)
-            projection.append(expr)
-            alias_to_expr[alias] = func.max(self._table.c[c])
+            expr = func.count(func.distinct(self._grouped(c)))
+            projection.append(expr.label(alias))
+            alias_to_expr[alias] = expr
+        for kind, cols in (("sum", sum_cols), ("avg", avg_cols),
+                           ("min", min_cols), ("max", max_cols)):
+            for c in cols:
+                alias = f"{kind}_{c}"
+                expr = self._aggregate_of(kind, c)
+                projection.append(expr.label(alias))
+                alias_to_expr[alias] = expr
 
         stmt = select(*projection).select_from(self._table)
         for clause in self._build_filter_clause(filters):
             stmt = stmt.where(clause)
         for c in group_cols:
-            stmt = stmt.group_by(self._table.c[c])
+            stmt = stmt.group_by(self._grouped(c))
 
         # HAVING: same `__op` mini-DSL, but the LHS is an aggregate alias
         # rather than a column. Resolve via `alias_to_expr`, then dispatch
@@ -5081,6 +5604,31 @@ class AsyncDB(Generic[SchemaType]):
 
         rows = await self._read(lambda c: c.execute(stmt).mappings().all(), bounded=False)
         return [dict(row) for row in rows]
+
+    def _grouped(self, name: str) -> ColumnElement:
+        """The column as GROUP BY and DISTINCT must see it: 9.5 and 9.50 are
+        one Decimal."""
+        col = self._table.c[name]
+        return _decimal_ordered(col) if isinstance(col.type, _DecimalDecorator) else col
+
+    def _aggregate_of(self, kind: str, name: str) -> ColumnElement:
+        """SUM / AVG / MIN / MAX of a column, typed by what they return.
+
+        A sum is a number whatever the column holds: typed as the column, the
+        sum of three True came back as True and the sum of an IntEnum column
+        failed to read (the 0.23.1 audit, C6). A Decimal is summed and averaged
+        in Decimal, and its MIN and MAX compare numbers (see `_DEC_COLLATION`).
+        """
+        col = self._table.c[name]
+        if isinstance(col.type, _DecimalDecorator):
+            if kind == "sum":
+                return func.esuls_dec_sum(col, type_=col.type)
+            if kind == "avg":
+                return func.esuls_dec_avg(col, type_=col.type)
+            return getattr(func, kind)(_decimal_ordered(col), type_=col.type)
+        if kind in ("sum", "avg"):
+            return getattr(func, kind)(col, type_=NullType())
+        return getattr(func, kind)(col)
 
     async def stream(
         self,
@@ -5144,11 +5692,16 @@ class AsyncDB(Generic[SchemaType]):
     async def delete_many(
         self,
         *,
-        max_retries: int = 3,
+        max_retries: int = _UNSET,
         conn: Optional["ConnLike"] = None,
         **filters,
     ) -> int:
-        """Delete every row matching `**filters`. `conn=` runs inline."""
+        """Delete every row matching `**filters`. `conn=` runs inline.
+
+        A column named `max_retries` or `conn` is a filter like any other:
+        see `_READ_KEYWORDS`."""
+        conn = self._columns_first(filters, max_retries, conn)
+        max_retries = 3 if max_retries is _UNSET else max_retries
         if not filters:
             raise ValueError(
                 "delete_many() requires at least one filter to prevent "
@@ -5174,8 +5727,9 @@ class AsyncDB(Generic[SchemaType]):
     async def update_fields(
         self,
         record_id: Union[str, int],
+        /,
         *,
-        max_retries: int = 3,
+        max_retries: int = _UNSET,
         conn: Optional["ConnLike"] = None,
         **values,
     ) -> bool:
@@ -5183,12 +5737,15 @@ class AsyncDB(Generic[SchemaType]):
 
         `conn=` runs inline (see `save()` for semantics). Without it this is
         a point write: it runs at once or joins the group commit, exactly
-        like `save()`.
+        like `save()`. A column named `max_retries` or `conn` is updated like
+        any other: see `_READ_KEYWORDS`.
         """
+        conn = self._columns_first(values, max_retries, conn)
         if not values:
             return False
         for k in values:
             self._validate_column(k)
+        self._check_enums(values)
         # Only auto-set updated_at if the schema actually declares it
         # (an IdModel-only schema has no timestamp columns).
         if "updated_at" in self._valid_columns:
@@ -5208,7 +5765,7 @@ class AsyncDB(Generic[SchemaType]):
         self,
         values: Dict[str, Any],
         *,
-        max_retries: int = 3,
+        max_retries: int = _UNSET,
         conn: Optional["ConnLike"] = None,
         **filters,
     ) -> int:
@@ -5226,6 +5783,8 @@ class AsyncDB(Generic[SchemaType]):
 
         `conn=` runs inline (see `save()` for semantics).
         """
+        conn = self._columns_first(filters, max_retries, conn)
+        max_retries = 3 if max_retries is _UNSET else max_retries
         if not values:
             return 0
         if not filters:
@@ -5236,6 +5795,8 @@ class AsyncDB(Generic[SchemaType]):
             )
         for k in values:
             self._validate_column(k)
+        values = dict(values)
+        self._check_enums(values)
         if (
             "updated_at" in self._valid_columns
             and "updated_at" not in values

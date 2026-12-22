@@ -1,5 +1,56 @@
 # Changelog
 
+## 0.24.0 — 2026-12-22
+
+### Values stored, compared and computed as what they are
+
+The second group of the audit of 0.23.1: values that were stored, compared or
+computed wrongly. Each fix has a test (`test_db_audit_values.py`, letters as in the
+audit). Some change what a call returns or raises; they are marked **changed**.
+
+- **Decimal compared as text** (A2). "9.50" > "50", `amount__lt=5` deleted 7 rows
+  of 8, `col("amount") + 5` concatenated (100 + 5 = 1005), sums went through
+  floating point. Decimals stay stored as text, so no digit is lost; comparisons,
+  `order_by`, `group_by`, min/max and `having` now compare the numbers (9.5
+  equals 9.50), + − × ÷ and sum/avg are exact. **Changed:** a filter on a Decimal
+  column no longer uses its index, which sorts text: it reads the table, in a
+  thread.
+- **Dates in another zone** (A3) were stored with their offset and compared as
+  text: "the last 30 minutes, Rome time" counted nothing. Dates are written and
+  filtered in UTC and read back in UTC; rows stored with another offset are
+  rewritten in UTC once, in the background (~150 ms per million rows to look).
+- **`save(on_conflict="email")` replaced the row's id** (B1) with the new item's,
+  leaving behind whatever referred to it; an integer id moved on at every upsert.
+  The row keeps its id.
+- **`save_batch` with integer ids** (B2): a new row first made the existing rows
+  after it be saved again as new copies. Every row keeps its own id.
+- **Enums** (B3): an Enum whose values are ints, or a Flag, could not be read
+  back. **Changed:** a value the enum does not have is refused when written
+  (`ValueError`), instead of making every later read of the row fail.
+- **`save(conn=)` inside `transaction()`** (B4) swallowed a database error by
+  default and let the rest of the block commit. **Changed:** with `conn=` the
+  default is `skip_errors=False`; the block fails and rolls back. Pass
+  `skip_errors=True` to go on without the write.
+- **Decimal in a NUMERIC column** made by older code (B16): 0.10 came back as
+  0.1000000000000000055…; it reads 0.10 now, and the schema check says that past
+  ~15 digits the column has to be rebuilt as TEXT.
+- **Columns named like a keyword** (C1): `delete_many(status="failed",
+  max_retries=3)` took `max_retries` as its own and deleted every failed row. The
+  write methods now take `max_retries`, and a `conn` that is no connection, as the
+  column; for `limit`, `order_by`, `count`… a warning says to filter with
+  `name__eq=`.
+- **Annotations that fell to JSON** (C6): a `NewType`, a `type X = ...` alias,
+  `int | float` were stored as JSON text and compared as text (10 < 9). They are
+  numbers now; a table made by an older version keeps its TEXT column, read back
+  as numbers, and a warning says how to rebuild it. Sums of bools and of int enums
+  are numbers, not True or an enum member. JSON columns come back as their
+  annotation says (`List[Decimal]`, nested dataclasses, `Dict[date, int]`,
+  `Dict[bool, int]`, `Dict[Enum, int]`), and `like` on them matches the text.
+
+Speed: none of this shows in writes or point reads; measured against `sqlite3`
+doing the same work, `save` and a transaction cost the same as in SQLite (×0.95–
+×1.04), `get_by_id` ×2.1 and a bounded `find` ×4.0, as in 0.23.2.
+
 ## 0.23.2 — 2026-12-22
 
 ### Fixes from the audit of 0.23.1

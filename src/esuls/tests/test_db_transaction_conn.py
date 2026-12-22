@@ -137,7 +137,7 @@ async def test_errors_are_sqlalchemys(db):
             assert isinstance(e.orig, sqlite3.IntegrityError)
             assert e.statement and "taken" in e.params
         # One failed statement undoes itself, not the transaction.
-        assert not await db.save(_Row(name="taken"), conn=conn)
+        assert not await db.save(_Row(name="taken"), conn=conn, skip_errors=True)
         assert await db.save(_Row(name="new"), conn=conn)
     assert await _names(db) == ["free", "new", "taken"]
 
@@ -227,7 +227,7 @@ async def test_a_block_sqlalchemy_could_not_join_is_never_confirmed(db, monkeypa
             with pytest.raises(sa_exc.OperationalError):
                 await conn.execute(text("SELECT 1"))
             monkeypatch.undo()
-            assert not await db.save(_Row(name="after"), conn=conn)
+            assert not await db.save(_Row(name="after"), conn=conn, skip_errors=True)
     assert await db.count() == 0
     await db.save(_Row(name="next"), skip_errors=False)
     assert await _names(db) == ["next"]
@@ -309,7 +309,7 @@ async def test_a_connection_that_outlives_its_block_writes_nothing(db):
     # Above all not in the next transaction, on the same sqlite3 connection.
     with pytest.raises(ZeroDivisionError):
         async with db.transaction() as conn:
-            assert not await db.save(_Row(name="late"), conn=old)
+            assert not await db.save(_Row(name="late"), conn=old, skip_errors=True)
             await db.save(_Row(name="b"), conn=conn, skip_errors=False)
             1 / 0
     # Nor after a block that failed.

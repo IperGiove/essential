@@ -75,6 +75,12 @@ async def main():
     # Single upsert (idempotent by primary key).
     await db.save(User(name="Alice", email="alice@example.com", age=30))
 
+    # Both or neither: inside a transaction, write with conn=; an error
+    # leaves the block and rolls everything back.
+    async with db.transaction() as conn:
+        await db.save(User(name="Dana", email="dana@example.com"), conn=conn)
+        await db.update_fields("some-uuid", age=31, conn=conn)
+
     # Atomic batch — one round-trip, fail-fast on any bad item.
     await db.save_batch([
         User(name="Bob",     email="bob@example.com",     age=25),
@@ -138,6 +144,28 @@ Pick the base class that matches the table's needs:
 
 `BaseModel` is a backward-compat alias for `TimestampedModel`. Timestamps
 use the public `utcnow()` clock (always timezone-aware UTC).
+
+#### How values are stored and compared
+
+- `Decimal` is stored as its text, so no digit is lost, and compared as a
+  number: filters, `order_by`, `group_by`, min/max, `having` and
+  `col("amount") + 1` work on the value (9.5 equals 9.50), and sum/avg are
+  exact. An index on a Decimal column cannot serve those comparisons: a filter
+  on it reads the table, in a thread.
+- `datetime` is stored in UTC, whatever zone the value or the filter is in, and
+  read back in UTC. Rows an older version stored with another offset are
+  rewritten in UTC once, in the background.
+- An `Enum` stores its values; a value the enum does not have is refused when
+  written (`ValueError`).
+- `NewType` and `type X = ...` aliases are stored as the type they stand for;
+  `int | float` as a number. Lists, dicts and dataclasses are JSON, and come
+  back as their annotation says: `List[Decimal]` as Decimals, a nested
+  dataclass as itself, `Dict[date, int]` with dates for keys. `like` on a JSON
+  column matches its text.
+- `save(..., on_conflict="email")` updates the existing row and keeps its id.
+- A column named like a keyword of the method (`max_retries`, `conn`, `limit`)
+  is filtered with `name__eq=...`; the write methods take `max_retries=` and a
+  `conn=` that is no connection as the column.
 
 #### File-based migrations
 
