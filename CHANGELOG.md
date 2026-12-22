@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.28.3 — 2026-12-22
+
+The library of 0.28.2, whose CI failed in one test and which was not
+published on PyPI either. On GitHub's runners the WAL's fsyncs take 2-6 ms and
+the loop stood still at most 30 ms in a run that passed; in others, 0.22 and
+0.33 s once, which neither 300 ms fsyncs nor writes limited to 20 MB/s
+reproduce here. The test of the loop's steps runs its 12,000 saves twice and
+takes the shorter of the two longest stops: a loop that gets no steps stops
+0.38 s in both, as 0.28.0 does with a slow disk (0.31 s), and fails it still.
+On failure it says where the loop's thread was, and when the WAL was fsynced.
+
 ## 0.28.2 — 2026-12-22
 
 ### On a slow disk, the COMMIT off the loop
