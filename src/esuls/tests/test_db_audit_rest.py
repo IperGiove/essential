@@ -228,14 +228,28 @@ def _disk_timeline(monkeypatch):
 
     monkeypatch.setattr(db_cli, "_fsync_wal", fsync)
     monkeypatch.setattr(db_cli, "_inline_write", inline)
+    # Whether the loop was offered its steps: how long since the last one at
+    # each call that may give one.
+    since, real_ensure = [], AsyncDB._ensure_engines
+
+    def ensure(self):
+        since.append(db_cli.monotonic() - db_cli._yielded.t)
+        return real_ensure(self)
+
+    monkeypatch.setattr(AsyncDB, "_ensure_engines", ensure)
     def text(gap):
         events.append((gap.ended - gap - t0, "the loop stands still", float(gap)))
-        return "\n".join(f"{at * 1000:9.1f} ms  {what}: {took * 1000:.1f} ms"
-                         for at, what, took in sorted(events))
+        steps = sum(x > db_cli._YIELD_EVERY for x in since)
+        return (f"{len(since)} calls that may give the loop a step, {steps} gave one; "
+                f"since the last step: max {max(since, default=0) * 1000:.1f} ms, "
+                f"min {min(since, default=0) * 1000:.1f} ms; clock "
+                f"{time.get_clock_info('monotonic')}\n" + "\n".join(
+                    f"{at * 1000:9.1f} ms  {what}: {took * 1000:.1f} ms"
+                    for at, what, took in sorted(events)))
     return text
 
 
-async def test_c5_a_loop_of_writes_gives_the_loop_steps(tmp_path, monkeypatch):
+async def test_c5_a_loop_of_writes_gives_the_loop_steps(tmp_path, monkeypatch, capsys):
     timeline = _disk_timeline(monkeypatch)
     db = AsyncDB(tmp_path / "x.db", "rows", _Row)
     await db.count()
@@ -256,8 +270,12 @@ async def test_c5_a_loop_of_writes_gives_the_loop_steps(tmp_path, monkeypatch):
     first = await _worst_gap(many("a"))
     second = await _worst_gap(many("b"))
     gap = min(first, second, key=float)
+    story = timeline(gap)
+    if os.environ.get("GITHUB_ACTIONS"):
+        with capsys.disabled():                 # (for a while)
+            print(f"\n[c5] {first:.3f} / {second:.3f} s\n{story.splitlines()[0]}")
     assert gap < 0.15, (f"the loop stood still {first:.3f} and {second:.3f} s; its "
-                        f"thread meanwhile:\n{gap.where}\ntimeline:\n{timeline(gap)}")
+                        f"thread meanwhile:\n{gap.where}\ntimeline:\n{story}")
     await db.close()
 
 
