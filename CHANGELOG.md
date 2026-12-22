@@ -1,5 +1,51 @@
 # Changelog
 
+## 0.25.0 — 2026-12-22
+
+### Schema and migrations
+
+The third group of the audit of 0.23.1. Each fix has a test
+(`test_db_audit_schema.py`, letters as in the audit).
+
+- **A migration that rebuilt a parent table deleted its children** (A8). SQLite's
+  recipe (create, copy, DROP, rename) turns foreign keys off first, and SQLite
+  ignores that inside a transaction: the DROP deleted every row referring to the
+  table with ON DELETE CASCADE. Migrations now run with foreign keys off, set
+  before their transaction, and `PRAGMA foreign_key_check` runs before the
+  COMMIT: a migration that leaves a broken reference is rolled back.
+- **`await conn.commit()` in a migration** (A9) committed half of it without
+  `user_version`, so it ran again at every request. **Changed:** a migration that
+  commits, rolls back or begins a transaction fails, and nothing of it is applied.
+- **A new field with a default** (B13): the rows already there read None, and a
+  filter on the default missed them. The column is added with the field's
+  default when it is a constant.
+- **Foreign keys, NOT NULL declared on an existing table** (B14) were never
+  enforced, and nothing said so, not even with `strict_schema=True`. The schema
+  check reports them now (**changed:** an error with `strict_schema=True`).
+- **Two declarations of one table** (B15): the table was created from the last
+  one constructed, and the UNIQUE index of the other never existed. The table is
+  created from the declaration of the instance that creates it, and the indexes
+  of every declaration are added at its first use.
+- **Migrations run first** (B17, C8): the automatic changes ran before them, so a
+  migration adding or renaming a column the dataclass already had failed, and an
+  index dropped by a migration that rebuilt its table stayed missing until the
+  next start.
+- **Migrations skipped without a word** (B18): `conn.execute(...)` without `await`
+  never ran but was stamped as applied; a hyphen or a space in the file name
+  made it invisible. A statement runs whether awaited or not; every `NNN_*.py`
+  is a migration, and a `.py` starting with a digit and named otherwise is an
+  error.
+- **Migrations inside a caller's transaction** (B19) could be committed in half
+  and run again; with `conn=` of another file, the table and its migrations were
+  written into that file. Migrations never run inside a caller's transaction, and
+  **changed:** `conn=` of another file raises `ValueError`.
+- **Index names** (C9) are per database in SQLite: `user.group_code` and
+  `user_group.code` both made `idx_user_group_code_unique`, and the second was
+  silently not created. A name another table has gets the table name's length in
+  it; an index the table already has under another name is not made twice.
+
+Nothing here runs on the write or read path: speed as in 0.24.0.
+
 ## 0.24.0 — 2026-12-22
 
 ### Values stored, compared and computed as what they are

@@ -3170,7 +3170,7 @@ async def _drain_writes(queue: _WriteQueue, db_path: Path, lock: _WriteLock) -> 
 #     description = "Add email column to users"
 #
 #     async def upgrade(conn):
-#         conn.execute(text("ALTER TABLE users ADD COLUMN email TEXT"))
+#         await conn.execute(text("ALTER TABLE users ADD COLUMN email TEXT"))
 #
 # Validation rules:
 #   - filenames match `NNN_*.py` where NNN is the version (zero-padded ok)
@@ -3185,7 +3185,12 @@ async def _drain_writes(queue: _WriteQueue, db_path: Path, lock: _WriteLock) -> 
 # on rollback). For ad-hoc rollback, restore from backup or write a
 # forward migration that undoes the change.
 
-_MIGRATION_FILENAME = re.compile(r"^(\d+)_[A-Za-z0-9_]+\.py$")
+_MIGRATION_FILENAME = re.compile(r"^(\d+)_.+\.py$")
+# A file that looks like a migration and is not one: refused, not skipped. A
+# hyphen or a space in the name used to make it invisible, and a migration
+# that does not run while the ones after it do is worse than none (the 0.23.1
+# audit, B18).
+_LOOKS_LIKE_MIGRATION = re.compile(r"^\d")
 
 
 @dataclass(frozen=True)
@@ -3247,6 +3252,15 @@ def _discover_migrations(migrations_dir: Path) -> List[_Migration]:
         p for p in migrations_dir.glob("*.py")
         if _MIGRATION_FILENAME.match(p.name)
     )
+    strays = sorted(
+        p.name for p in migrations_dir.glob("*.py")
+        if _LOOKS_LIKE_MIGRATION.match(p.name) and not _MIGRATION_FILENAME.match(p.name)
+    )
+    if strays:
+        raise ValueError(
+            f"{migrations_dir}: {strays} look like migrations but are not named "
+            f"NNN_name.py, so they would never run"
+        )
     migrations: List[_Migration] = []
     for fp in candidates:
         module = _load_migration_module(fp)
@@ -3307,6 +3321,73 @@ def discover_migrations(migrations_dir: Path) -> List[Dict[str, Any]]:
     ]
 
 
+class _Ran:
+    """A statement already executed, which may still be awaited.
+
+    `conn.execute(...)` in a migration runs at once, awaited or not: without
+    the `await` the coroutine never ran, the migration was stamped as applied
+    and never did anything (the 0.23.1 audit, B18).
+    """
+    __slots__ = ("result",)
+
+    def __init__(self, result):
+        self.result = result
+
+    def __await__(self):
+        if False:
+            yield
+        return self.result
+
+    def __iter__(self):
+        return iter(self.result)
+
+    def __getattr__(self, name):
+        return getattr(self.result, name)
+
+
+_ENDS_TRANSACTION = re.compile(r"^\s*(COMMIT|END|ROLLBACK|BEGIN)\b", re.IGNORECASE)
+
+
+class _MigrationConn(_AwaitableConn):
+    """The connection `upgrade(conn)` gets: inside esuls's transaction, which
+    it may not end. `await conn.commit()` committed half of the migration and
+    left `user_version` behind, so the migration ran again at every request
+    of the process (the 0.23.1 audit, A9)."""
+
+    __slots__ = ()
+
+    @staticmethod
+    def _refuse(what: str):
+        raise RuntimeError(
+            f"a migration runs inside esuls's transaction and may not {what}: "
+            f"esuls commits it, with PRAGMA user_version, when upgrade() returns"
+        )
+
+    def _check(self, statement) -> None:
+        if _ENDS_TRANSACTION.match(str(statement)):
+            self._refuse(f"run {str(statement).split()[0].upper()}")
+
+    def execute(self, statement, *args, **kwargs):
+        self._check(statement)
+        return _Ran(self._conn.execute(statement, *args, **kwargs))
+
+    def exec_driver_sql(self, statement, *args, **kwargs):
+        self._check(statement)
+        return _Ran(self._conn.exec_driver_sql(statement, *args, **kwargs))
+
+    def commit(self):
+        self._refuse("commit")
+
+    def rollback(self):
+        self._refuse("roll back")
+
+    def begin(self):
+        self._refuse("begin a transaction")
+
+    def close(self):
+        self._refuse("close the connection")
+
+
 async def _apply_pending_migrations(
     conn: "ConnLike", migrations_dir: Path
 ) -> List[int]:
@@ -3334,7 +3415,7 @@ async def _apply_pending_migrations(
         # `async def upgrade(conn): await conn.execute(...)`. They must keep
         # working untouched, so they get the awaitable adapter, never the
         # bare connection.
-        await m.upgrade(_AwaitableConn(_raw_conn(conn)))
+        await m.upgrade(_MigrationConn(_raw_conn(conn)))
         # PRAGMA user_version doesn't accept bound parameters; embed an
         # already-validated int directly.
         conn.execute(text(f"PRAGMA user_version = {int(m.version)}"))
@@ -3455,6 +3536,29 @@ class TimestampedIntModel(IntIdModel):
 # that inherits from it keeps working because `TimestampedModel` has the
 # same fields + methods. New code can prefer the explicit names.
 BaseModel = TimestampedModel
+
+
+def _clash_free_name(index: Index, table: str) -> str:
+    """An index name no other table's can be: SQLite's index names are per
+    database, and `idx_user_group_code` is both user.group_code and
+    user_group.code (the 0.23.1 audit, C9). The table name's length makes the
+    split unambiguous."""
+    cols = "_".join(c.name for c in index.columns)
+    return f"idx{len(table)}_{table}_{cols}" + ("_unique" if index.unique else "")
+
+
+def _unclash_index_names(conn: Connection, metadata: MetaData) -> None:
+    """Rename, before they are created, the declared indexes whose name another
+    table already has, in the file or among the declarations."""
+    taken = dict(conn.execute(text(
+        "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index'"
+    )).fetchall())
+    for table in sorted(metadata.tables.values(), key=lambda t: t.name):
+        for index in table.indexes:
+            owner = taken.setdefault(index.name, table.name)
+            if owner != table.name:
+                index.name = _clash_free_name(index, table.name)
+                taken[index.name] = table.name
 
 
 class AsyncDB(Generic[SchemaType]):
@@ -3765,6 +3869,8 @@ class AsyncDB(Generic[SchemaType]):
         ALTER ADD COLUMN only on missing columns, migrations gated by
         PRAGMA user_version), so re-running is safe and cheap.
         """
+        if conn is not None:
+            self._check_same_file(conn)
         if self._db_key in _initialized_dbs:
             self._schema_ready = True
             return
@@ -3798,6 +3904,7 @@ class AsyncDB(Generic[SchemaType]):
             # The write lock too: the writer connection may be in use by a
             # thread that holds it (a batch, a durable COMMIT).
             async with self._write_lock_in(state):
+                await self._run_migrations()
                 await self._init_schema_in_own_transaction()
             _initialized_dbs.add(self._db_key)
             self._schema_ready = True
@@ -3868,6 +3975,70 @@ class AsyncDB(Generic[SchemaType]):
             logger.warning(f"{self.table_name}: stored dates not checked: {e}")
             return 0
 
+    async def _run_migrations(self) -> None:
+        """Apply the pending migrations, before anything else and on their own.
+
+        Before: the automatic changes ran first, so a migration adding or
+        renaming a column the dataclass already had failed on it (B17), and
+        an index dropped by a migration that rebuilt its table stayed missing
+        until the next start (C8). On their own: never inside a caller's
+        transaction, where a failed migration could be committed in half and
+        run again (B19).
+
+        With foreign keys OFF, set before BEGIN, since SQLite ignores the
+        PRAGMA inside a transaction: rebuilding a table the way SQLite's own
+        documentation does it (create, copy, DROP, rename) deleted the rows of
+        every table referring to it with ON DELETE CASCADE (the 0.23.1 audit,
+        A8). `PRAGMA foreign_key_check` runs before the COMMIT, so a migration
+        that leaves a broken reference fails and is rolled back.
+        """
+        if not self.migrations_dir.is_dir():
+            return
+        migrations = _discover_migrations(self.migrations_dir)
+        if not migrations:
+            return
+        writer, _ = _get_engines(self.db_path)
+        dbapi = _writer_dbapi(writer)
+        if dbapi.execute("PRAGMA user_version").fetchone()[0] >= migrations[-1].version:
+            return
+        if dbapi.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name NOT LIKE 'sqlite_%' LIMIT 1"
+        ).fetchone() is None:
+            return              # a new database: schema init makes it at the last version
+        off = dbapi
+        off.execute("PRAGMA foreign_keys=OFF")
+        try:
+            deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
+            writer, dbapi = await _open_write(self.db_path, deadline)
+            _pre_begun.add(id(dbapi))
+            try:
+                with _guarded(dbapi), writer.begin() as conn:
+                    if conn.execute(text("PRAGMA foreign_keys")).scalar():
+                        raise RuntimeError("foreign keys still on: migrations not run")
+                    applied = await _apply_pending_migrations(conn, self.migrations_dir)
+                    broken = conn.execute(text("PRAGMA foreign_key_check")).fetchall()
+                    if broken:
+                        raise RuntimeError(
+                            f"migrations {applied} leave {len(broken)} broken foreign "
+                            f"key reference(s), e.g. table {broken[0][0]!r} row "
+                            f"{broken[0][1]} -> {broken[0][2]!r}: rolled back"
+                        )
+                    _still_open(dbapi, writer.dialect)
+            finally:
+                _pre_begun.discard(id(dbapi))
+                if _in_transaction(dbapi):
+                    _rollback_quietly(dbapi)
+        finally:
+            with contextlib.suppress(sqlite3.Error):
+                off.execute("PRAGMA foreign_keys=ON")
+        if applied:
+            # The other tables of the file look at themselves again.
+            with _db_state_guard:
+                prefix = f"{self.db_path}:"
+                for k in [k for k in _initialized_dbs if k.startswith(prefix)]:
+                    _initialized_dbs.discard(k)
+
     async def _init_schema_in_own_transaction(self) -> None:
         deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
         writer, dbapi = await _open_write(self.db_path, deadline)
@@ -3922,6 +4093,8 @@ class AsyncDB(Generic[SchemaType]):
             #
             # `checkfirst` (the default) makes the sibling creations no-ops once
             # they exist, so this stays idempotent.
+            self._own_the_declaration()
+            _unclash_index_names(conn, self._metadata)
             try:
                 self._metadata.create_all(conn)
             except sa_exc.NoReferencedTableError as e:
@@ -3960,12 +4133,8 @@ class AsyncDB(Generic[SchemaType]):
             # Adding a table to a live schema is one of the most ordinary things
             # a project does, which is what made this quiet.
             #
-            # The right answer is the same one the existing-table path gives:
-            # apply what is pending. This table is already at the latest version
-            # (create_all built it from the current dataclass), so a migration
-            # that touches it is a no-op or an ALTER it can absorb; the ones that
-            # matter are the ones aimed at its neighbours.
-            await _apply_pending_migrations(conn, self.migrations_dir)
+            # The pending ones have run already, before this init and in a
+            # transaction of their own (`_run_migrations`).
             return
 
         # Existing table — retrofit missing columns. SQLite's ADD COLUMN
@@ -3983,7 +4152,7 @@ class AsyncDB(Generic[SchemaType]):
             conn.execute(
                 text(
                     f'ALTER TABLE "{self.table_name}" '
-                    f'ADD COLUMN "{col.name}" {type_ddl}'
+                    f'ADD COLUMN "{col.name}" {type_ddl}{self._default_sql(col, conn.dialect)}'
                 )
             )
             retrofit_names.add(col.name)
@@ -3996,11 +4165,75 @@ class AsyncDB(Generic[SchemaType]):
         # Drift detection: surface mismatches the retrofit cannot fix.
         await self._check_schema_drift(conn, retrofit_names)
 
-        # Apply file-based migrations from `<db_path.parent>/migrations`.
-        # Runs in the same writer transaction → atomic across schema init
-        # + drift check + every migration. Any failure rolls back the
-        # whole thing and leaves `PRAGMA user_version` at its prior value.
-        await _apply_pending_migrations(conn, self.migrations_dir)
+    def _check_same_file(self, conn: "ConnLike") -> None:
+        """`conn=` must be a connection to this AsyncDB's file. One of another
+        file wrote this table, and its schema and migrations, into that file
+        (the 0.23.1 audit, B19): SQLite cannot make two files one transaction."""
+        if isinstance(conn, _TransactionConn):
+            path = conn.path
+        else:
+            database = getattr(getattr(_raw_conn(conn), "engine", None), "url", None)
+            database = getattr(database, "database", None)
+            if not database or database == ":memory:":
+                return
+            path = str(Path(database).resolve())
+        if path != str(self.db_path):
+            raise ValueError(
+                f"conn= is a connection to {path}, and this AsyncDB is on "
+                f"{self.db_path}: SQLite cannot write two files in one transaction"
+            )
+
+    def _own_the_declaration(self) -> None:
+        """Make this instance's Table the one the file's MetaData holds.
+
+        Two AsyncDBs declaring one table differently (a model and a slimmer
+        read model) replace each other in the shared MetaData, and the table
+        was created from whichever came last: the UNIQUE index and the foreign
+        key of the other never existed (the 0.23.1 audit, B15). The instance
+        creating the table creates its own; `_ensure_indexes` adds the
+        indexes of every other declaration at its first use.
+        """
+        with _db_state_guard:
+            current = self._metadata.tables.get(self.table_name)
+            if current is not self._table:
+                if current is not None:
+                    self._metadata.remove(current)
+                self._metadata._add_table(self._table.name, self._table.schema, self._table)
+                _table_owners[(str(self.db_path), self.table_name)] = self.schema_class
+
+    def _default_sql(self, col: Column, dialect) -> str:
+        """` DEFAULT <value>` for a column added to an existing table, or "".
+
+        The rows already there get the dataclass's default, as SQLite does for
+        a column added with one: without it they read None where the dataclass
+        promised a value, and a filter on that value missed them (the 0.23.1
+        audit, B13). Only a constant default: a plain value, or an empty
+        container from a factory; a `default_factory` like `utcnow` gives no
+        single value for every row.
+        """
+        f = next((f for f in fields(self.schema_class) if f.name == col.name), None)
+        if f is None:
+            return ""
+        if f.default is not dataclasses.MISSING:
+            value = f.default
+        elif f.default_factory in (list, dict, set, frozenset, tuple):
+            value = f.default_factory()
+        else:
+            return ""
+        if value is None:
+            return ""
+        processor = col.type.dialect_impl(dialect).bind_processor(dialect)
+        stored = processor(value) if processor else value
+        if isinstance(stored, bool):
+            return f" DEFAULT {int(stored)}"
+        if isinstance(stored, int) or (isinstance(stored, float) and stored == stored
+                                         and abs(stored) != float("inf")):
+            return f" DEFAULT {stored!r}"
+        if isinstance(stored, str):
+            return " DEFAULT '" + stored.replace("'", "''") + "'"
+        if isinstance(stored, bytes):
+            return f" DEFAULT X'{stored.hex()}'"
+        return ""
 
     async def _ensure_indexes(self, conn: Connection) -> list[str]:
         """Create every declared index the live table is missing.
@@ -4021,16 +4254,25 @@ class AsyncDB(Generic[SchemaType]):
 
         Returns the columns left unenforced (empty when everything is in place).
         """
-        rows = conn.execute(text(
-            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = :t"
-        ), {"t": self.table_name})
-        present = {r[0] for r in rows.fetchall()}
+        # What the table has, by columns and uniqueness: the same index under
+        # another name (one made before C9's names, by a migration, by hand)
+        # is no reason for a second one.
+        present: set = set()
+        for row in conn.execute(text(f'PRAGMA index_list("{self.table_name}")')).fetchall():
+            cols = tuple(r[2] for r in conn.execute(
+                text(f'PRAGMA index_info("{row[1]}")')).fetchall())
+            present.add((cols, bool(row[2])))
+        taken = dict(conn.execute(text(
+            "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index'"
+        )).fetchall())
 
         skipped: list[str] = []
         for index in self._table.indexes:
-            if index.name in present:
-                continue
             cols = [c.name for c in index.columns]
+            if (tuple(cols), bool(index.unique)) in present:
+                continue
+            if taken.get(index.name, self.table_name) != self.table_name:
+                index.name = _clash_free_name(index, self.table_name)
             quoted = ", ".join(f'"{c}"' for c in cols)
 
             if index.unique:
@@ -4149,6 +4391,49 @@ class AsyncDB(Generic[SchemaType]):
                     f"ALTER TABLE ADD COLUMN but declared required=True. "
                     f"SQLite cannot enforce NOT NULL on retrofitted columns; "
                     f"pre-existing rows will have NULL in this column."
+                )
+
+        # Constraints SQLite adds to an existing table only by rebuilding it:
+        # declared since, they were never enforced, and nothing said so, not
+        # even with strict_schema=True (the 0.23.1 audit, B14).
+        rebuild = (
+            "SQLite changes it only by rebuilding the table, in a migration "
+            "(create the new table, copy, drop, rename: esuls turns foreign "
+            "keys off while migrations run)"
+        )
+        live_fks = {
+            (r[3], r[2], r[4], (r[6] or "NO ACTION").upper())
+            for r in conn.execute(
+                text(f'PRAGMA foreign_key_list("{self.table_name}")')).fetchall()
+        }
+        declared_fks = set()
+        for col in self._table.columns:
+            for fk in col.foreign_keys:
+                target_table, _, target_col = fk.target_fullname.rpartition(".")
+                declared_fks.add(
+                    (col.name, target_table, target_col, (fk.ondelete or "NO ACTION").upper())
+                )
+        for col_name, target_table, target_col, on_delete in sorted(declared_fks - live_fks):
+            issues.append(
+                f"column {self.table_name}.{col_name}: foreign key to "
+                f"{target_table}.{target_col} (ON DELETE {on_delete}) declared but "
+                f"not in the table, so not enforced. {rebuild}."
+            )
+        for col_name, target_table, target_col, on_delete in sorted(live_fks - declared_fks):
+            issues.append(
+                f"column {self.table_name}.{col_name}: the table has a foreign key "
+                f"to {target_table}.{target_col} (ON DELETE {on_delete}) the "
+                f"dataclass does not declare. {rebuild}."
+            )
+        for name, col in declared_by_name.items():
+            live_row = live_by_name.get(name)
+            if live_row is None or col.primary_key or name in retrofit_names:
+                continue
+            if bool(live_row[3]) != (not col.nullable):
+                want = "NOT NULL" if not col.nullable else "nullable"
+                issues.append(
+                    f"column {self.table_name}.{name}: declared {want}, the table "
+                    f"has it {'NOT NULL' if live_row[3] else 'nullable'}. {rebuild}."
                 )
 
         for name in live_by_name:

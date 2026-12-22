@@ -183,10 +183,24 @@ async def upgrade(conn):
     await conn.execute(text("CREATE INDEX idx_users_email ON users(email)"))
 ```
 
-AsyncDB picks them up on first use, applies pending ones inside the same
-transaction as schema init (atomic), and stamps `PRAGMA user_version`.
-Fresh databases leap-frog to the latest version (the dataclass already
-represents the post-migration state). Migrations are forward-only.
+AsyncDB picks them up on the file's first use, before anything else, and
+applies the pending ones in one transaction of their own, stamping
+`PRAGMA user_version` with it. Foreign keys are off while they run (SQLite's
+recipe for rebuilding a table: create the new one, copy, drop, rename) and
+`PRAGMA foreign_key_check` runs before the COMMIT: a migration that leaves a
+broken reference is rolled back. A migration may not commit, roll back or begin
+a transaction itself; `conn.execute(...)` runs whether it is awaited or not.
+Every `NNN_*.py` file is a migration, and a `.py` file starting with a digit that
+is not named so is an error. Migrations never run inside a caller's
+`transaction()`. Fresh databases leap-frog to the latest version (the
+dataclass already represents the post-migration state). Migrations are
+forward-only.
+
+After the migrations, the table is checked against the dataclass: missing
+columns are added (with the field's default, when it is a constant, for the
+rows already there), missing indexes created, and what only a rebuild can
+change is reported — a type, a foreign key, NOT NULL, a column the dataclass no
+longer has. `strict_schema=True` makes those reports errors.
 
 ```python
 # Inspect without opening a db:
