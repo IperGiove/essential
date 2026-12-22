@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.23.2 — 2026-12-22
 
 ### Fixes from the audit of 0.23.1
 
