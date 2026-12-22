@@ -1,5 +1,111 @@
 # Changelog
 
+## 0.28.0 — 2026-12-22
+
+### A second audit
+
+Five reviewers on 0.27.0 (durability, concurrency, lifecycle, schema, values),
+and the 50 scripts of the audit of 0.23.1 run again. About ten of the defects
+came from the fixes of 0.23.2–0.27.0. Each fix has a test
+(`test_db_audit_0270.py`, 45 tests, each failing on 0.27.0).
+
+Durability:
+
+- **A failed fsync seen first by someone else** (D1). Linux reports a writeback
+  error once to each open descriptor of the file, and to a later open only if
+  nobody saw it: when another process, or SQLite's checkpoint, saw it first, a
+  FULL `save()` was confirmed and lost to a power cut. Simulated per descriptor:
+  57 of 59 and 51 of 53 confirmed writes lost, now none. A descriptor of the
+  `-wal` is kept open from the first durable commit and fsynced; an I/O error in
+  the checkpoint counts as a failed fsync.
+- **EMFILE opening the WAL** (L2) marked the file as broken for good. Only a
+  failed fsync does now.
+- **`COMMIT`/`END`/`ROLLBACK` in SQL inside `transaction()`** (D2) committed and
+  reported "rolled back", inviting a second try. **Changed:** refused, pointing
+  to `conn.commit()`/`conn.rollback()`.
+- **The fsync waited behind reads** (L3) in the shared thread pool: 15 s behind
+  24 long `find()`, now 2.5 ms in a thread of its own.
+- **A full disk inside a group** (D4) gave every write of the group "no such
+  savepoint". The write that does not fit gets the real error, the others are
+  queued again and saved.
+
+Concurrency:
+
+- **First use of tables on two files at once** (C1) deadlocked: one init lock
+  per loop. One per file now.
+- **The turn handed to a stopped loop** (C2) stayed there and the other loops'
+  writes failed after 30 s, for ever. Not taken within 0.1 s, it passes on.
+- **A write without `conn=` from a task started inside `transaction()`** (C3,
+  `gather(db.save(...))`) hung for ever with the file closed to everyone; a
+  migration using an AsyncDB from a child task (C5) the same. Both raise at once.
+- **Reads after a first use with `conn=`** (C4) raised `TypeError`.
+- **A cancelled `stream()`** (C6) gave its connection back while the thread
+  still read on it: another task got an old snapshot (17 of 20, now 0).
+- **Inside a transaction** (C7): a table or field new in this process could not
+  be read ("no such table"); child tasks used the connection being committed.
+- **The loop-step clock** (C8) was one per process: two loops in two threads
+  stalled each other 140 ms. One per thread. A group waited for its last
+  deadline (C9), up to twice the limit: it waits for the first.
+- **`fork()` while another thread held the module's state lock**: the child
+  hung for ever.
+
+Lifecycle and event loop:
+
+- **`close()` did not close** (L1): the background date check reopened the file;
+  a backup restored after `close()` was overwritten by the old WAL. It runs once
+  per file, is cancelled by `close()`, never reopens.
+- **The loop held** (L4): `save_each(conn=)` 5.7 s, `save_batch(conn=)` 959 ms,
+  `find()` on a non-unique index 212 ms, `aggregate()` 155 ms, 10,000
+  `save(conn=)` 185 ms; now 29–47 ms. Inline only what touches few rows:
+  equality on a unique key or `__in` with up to 1,000 values, other indexed
+  equality with LIMIT+OFFSET up to 1,000 and no ordering, `count`/`exists` on an
+  indexed equality; the rest, and big batches inside a transaction, in a thread.
+- **Closed loops** (L6) kept their connections (600 descriptors after 200
+  loops); **about 40 KB per file** (L7) stayed after `close()` (one database per
+  tenant): 4.8 KB now, the registries do not grow.
+
+Schema and migrations:
+
+- **A migration could commit** (S1) (`executescript`, the DB-API `commit()`, a
+  comment before `COMMIT`) and was applied again at every start: a balance went
+  500 → 50,000 → 5,000,000. SQLite's authorizer now refuses the end of the
+  transaction while migrations run; `ROLLBACK TO` stays allowed.
+- **A table declared read-only** (S2) created its sibling tables without their
+  CHECK and UNIQUE: only the table and its foreign-key parents are created.
+- **Dates never rewritten** (S4) when the first use was inside a transaction.
+- **An orphan foreign key from before** (S5) failed every migration: only the
+  ones the migration makes do.
+- **A migration in a running process** (S8) left the other instances without
+  the new UNIQUE index.
+- **A new unique field with a default** (S10a) could not be indexed, silently,
+  even with `strict_schema`; **an index name taken** by another shape (S10b)
+  meant the UNIQUE never came. `__unique_together__` is added to existing tables.
+
+Values:
+
+- **Rows built by position** (V1, from 0.27.0): an `InitVar` or a hand-written
+  `__init__` moved values between fields.
+- **`__in`/`__not_in` with more than 1,000 values** (V2, from 0.26.0) ignored the
+  column's type: `delete_many(id__not_in=keep)` deleted every row. Values are
+  converted as the column stores them.
+- **`is_null=1` then `is_null=0`** (V3) reused the first plan.
+- **An integer autoincrement key under `NewType`** (V6) got a UUID.
+- **Decimal arithmetic and comparisons** (V5) were exact only with the Decimal
+  on the left: on both sides now.
+- **LIKE on a JSON column** (V8) never found non-ASCII text; one row not JSON
+  failed every LIKE and read.
+- **The exact context** (V9) had no limit: `1e-20000000` made a 20 MB sum. 1,000
+  digits.
+- `to_dict`/`from_dict` round-trip dates, times, nested dataclasses.
+
+Documentation: `save()` returns False on an error (the README said it raises);
+the README example runs, twice in a row too.
+
+Speed against `sqlite3` (NORMAL, best of five, two runs): `save` ×1.08–1.13,
+transaction ×1.14–1.19, `get_by_id` ×1.47–1.57, `find` ×1.80–1.84, `count`
+×1.81–1.86, `exists` ×1.89–1.94 (0.27.0: 1.10, 1.15, 1.48, 1.86, 1.88, 1.91).
+FULL: `save` ×1.11, transaction ×1.14.
+
 ## 0.27.0 — 2026-12-22
 
 ### Reads close to SQLite's own speed
