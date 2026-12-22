@@ -1,5 +1,73 @@
 # Changelog
 
+## Unreleased
+
+### Fixes from the audit of 0.23.1
+
+An audit of `db_cli.py` with five reviewers found defects that the tests did not
+cover, because they came from using the library in ways the tests did not: several
+AsyncDB on one file, several event loops, a disk that fills up, a read that fails.
+These are the urgent ones: they lost or altered data, or blocked the process, in
+plausible use. Each now has a test (`test_db_audit.py`, letters as in the audit).
+Data already stored and correct use do not change.
+
+- **`close()` while another AsyncDB of the same file writes** (A1). The
+  connections are shared by every AsyncDB on a file, and `close()` disposed them
+  under the others: a transaction committed in half (from 0.23.0; up to 0.22.0 it
+  failed), a `save_batch` committed in part or crashed the process. Now `close()`
+  leaves them to the AsyncDBs still using the file, and the last one waits for
+  the writes in flight before closing them. A transaction also refuses to go on
+  on another connection, whatever closed its own.
+- **A failed read froze the later ones on old data** (A4). An int past 64 bits
+  or a lone surrogate in a filter left the shared read connection inside its read
+  transaction: `get_by_id` and `find` kept returning the data of that moment.
+- **First use of a table inside another table's `transaction()`** (A5), as in
+  reading a second table right after a restart: it always failed, and could block
+  the whole process for good when another task used the table at the same time.
+  The schema is now prepared in the block's transaction.
+- **Full disk** (A6). SQLite ends the whole transaction on some errors, a full
+  disk first of all; what ran after that committed statement by statement. Inside
+  `transaction()` a caller who handled the error and went on could commit half of
+  the block; `save_each` reported as saved rows that were no longer there. Now
+  nothing runs once the transaction is gone, the block fails, and `save_each`
+  fails with the disk's error.
+- **Two event loops in two threads** (A7) wrote on the one writer connection at
+  the same time: confirmed writes lost, batches in part. The loops now take turns
+  on each file, in order of arrival, without polling.
+- **A COMMIT that SQLite refused** (B5), for a deferred foreign key, left the
+  transaction open, and every later write on the file failed.
+- **`synchronous="FULL"` without its fsync** (B6). An exception whose text said
+  "closed", raised by the caller's own code in a `transaction()`, replaced the
+  file's connections, and a durable commit running meanwhile returned before its
+  fsync. Only database errors count now, and the fsync is decided on the
+  connection that committed.
+- **`asyncio.eager_task_factory`** (B8): durable commits returned before their
+  fsync, and queued `save()`s failed after writing.
+- **A write without `conn=` inside its own `transaction()`** (B9) waited for the
+  block forever, with the file locked for every process. It raises
+  `RuntimeError` at once.
+- **Many `asyncio.run()` with an AsyncDB never closed** (B10): each kept a read
+  connection; the ninth froze the loop for 30 s and then failed. What a loop
+  holds is given back when it ends.
+- **8–9 `stream()` or read-only transactions at once** (B11) froze the event loop
+  for 30 s, waiting for the pool on it. The pool now opens more connections.
+
+Cost: a lock of the threading module and a few checks per transaction, about
+1 µs: 1–2 % fewer transactions per second. Python 3.14.7, SQLite 3.53.1, the two
+versions run alternately three times, one trade (2 balances + 1 row) per
+transaction, 3 seconds per run:
+
+| | 0.23.1 | now |
+|---|---|---|
+| NORMAL, 8 processes × 16 tasks | 9,331–9,368 /s (one run 8,558) | 9,053–9,301 /s |
+| FULL, 8 processes × 16 tasks | 5,285–5,354 /s | 5,218–5,293 /s |
+| FULL, 1 process × 64 tasks | 7,582–7,738 /s | 7,473–7,543 /s |
+| NORMAL, 1 process × 64 tasks | 10,709–10,809 /s | 10,575–10,648 /s |
+
+A single `save()` with nothing else running costs the same, ~29 µs. `kill -9` in
+the middle of transfers between accounts: 35,592 confirmed under FULL and 66,074
+under NORMAL, none lost.
+
 ## 0.23.1 — 2026-12-21
 
 ### Durable commits are handed to a thread that is already waiting

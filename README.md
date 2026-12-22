@@ -173,7 +173,13 @@ print(await db.list_migrations())
 #### Concurrency model
 
 - Writes serialise through a per-loop, per-db-path `asyncio.Lock` + a
-  single physical writer connection.
+  single physical writer connection. Event loops of one process running in
+  different threads take turns on it too, in order of arrival.
+- Inside `transaction()` every write to the same file goes through `conn=conn`.
+  A write without it, from the block's own task, would wait for the block
+  forever: it raises `RuntimeError` at once. A table used for the first time
+  inside the block (a read of another table, say) prepares its schema in the
+  block's transaction.
 - Waiting for ANOTHER process's write lock (more uvicorn workers, a cron
   job) happens on the event loop, not inside SQLite: the worker keeps
   serving everything else meanwhile. The wait gives up after 30 s in total
@@ -223,14 +229,19 @@ print(await db.list_migrations())
   run a SELECT compiled once per shape on the raw sqlite3 connection, with
   SQLAlchemy's own type conversions: same rows, ~3-4x faster. `__in`,
   `None` values, column comparisons go through SQLAlchemy as before.
-- Reads use a 4-conn pool — true concurrent reads under WAL.
+- Reads keep 4 connections open — true concurrent reads under WAL — and open
+  more when more `stream()`s or read-only transactions run at once, instead of
+  waiting for one.
 - Cross-loop reuse is supported: the same `AsyncDB` instance survives
   multiple `asyncio.run()` calls because locks/engines are keyed on the
   running loop.
 - `await db.close()` (or `async with AsyncDB(...)`) is required for
   clean fd release. Skipping it emits a `ResourceWarning` when the
   engines are GC'd; aiosqlite's worker thread is daemon-marked so the
-  process never hangs on missing close.
+  process never hangs on missing close. The connections belong to the FILE:
+  closing one AsyncDB while others on the same file are in use leaves them
+  open, and the last one to close waits for the writes in flight, then closes
+  them.
 
 ### HTTP Request Client
 

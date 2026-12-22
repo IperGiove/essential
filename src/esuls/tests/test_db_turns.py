@@ -419,13 +419,11 @@ async def test_reopening_the_file_queues_on_the_new_wal(db):
     assert _same_file()
 
     # Closed from another event loop: this one only finds a new connection.
+    # (Closing ANOTHER instance would not do: the connections stay open while
+    # any AsyncDB on the file is in use.)
     keep = os.open(f"{db.db_path}-wal", os.O_RDONLY)        # or the inode is reused
     try:
-        same_file = AsyncDB(
-            db.db_path, "rows", _Row,
-            synchronous=db_cli._synchronous_by_path[str(db.db_path)],
-        )
-        await asyncio.to_thread(lambda: asyncio.run(same_file.close()))
+        await asyncio.to_thread(lambda: asyncio.run(db.close()))
         await db.save(_Row(name="once more"), skip_errors=False)
         assert os.fstat(keep).st_ino != os.stat(f"{db.db_path}-wal").st_ino
         assert _same_file()

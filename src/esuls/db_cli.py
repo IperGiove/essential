@@ -184,6 +184,23 @@ def _is_stale_connection(exc: BaseException) -> bool:
     return "closed" in msg or "no active connection" in msg
 
 
+def _db_closed(exc: BaseException) -> bool:
+    """A DATABASE error saying a connection was closed under us.
+
+    `_is_stale_connection` alone matches any exception whose text says
+    "closed": a `ValueError("market closed")` raised by the caller's own code
+    inside `transaction()` used to throw away the file's engines under every
+    other task, and a durable commit running meanwhile skipped its fsync (the
+    0.23.1 audit, B6). A transaction SQLite rolled back by itself is not a
+    closed connection either.
+    """
+    return (
+        isinstance(exc, (sa_exc.SQLAlchemyError, sqlite3.Error))
+        and _LOST not in str(exc)
+        and _is_stale_connection(exc)
+    )
+
+
 def utcnow() -> datetime:
     """Timezone-aware UTC `now`.
 
@@ -360,6 +377,16 @@ _db_state_by_loop: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict]" 
     weakref.WeakKeyDictionary()
 )
 
+# The AsyncDB instances using each file: `close()` disposes the file's
+# connections only when the last of them closes. One instance per table is the
+# layout the library encourages, and the engines are one per file: a request
+# doing `async with AsyncDB(...)` used to dispose the writer under every other
+# instance's transaction or batch. Up to 0.22.0 that failed the transaction,
+# from 0.23.0 it committed half of it; a batch in its thread could also commit
+# in part, or crash the process (the 0.23.1 audit, A1). An instance that is
+# garbage collected without `close()` leaves the set by itself.
+_users_by_path: "dict[str, weakref.WeakSet]" = {}
+
 
 def _db_loop_state() -> dict:
     """Return per-loop lock state.
@@ -372,28 +399,53 @@ def _db_loop_state() -> dict:
       - "read_conns"       dict[str, Connection]     shared read connection
       - "fsyncs"           dict[str, _FsyncRounds]   fsyncs of durable commits
       - "checkpoints"      dict[str, _Checkpoints]   background WAL checkpoints
+
+    The state goes when the loop ends (`_forget_loop`).
     """
     loop = asyncio.get_running_loop()
     with _db_state_guard:
         state = _db_state_by_loop.get(loop)
-        if state is None:
-            state = {
-                "locks": {}, "lock_owners": {}, "queues": {},
-                "schema_init_lock": asyncio.Lock(), "read_conns": {}, "fsyncs": {},
-                "checkpoints": {},
-            }
-            _db_state_by_loop[loop] = state
-        return state
+        if state is not None:
+            return state
+        state = {
+            "locks": {}, "lock_owners": {}, "queues": {},
+            "schema_init_lock": asyncio.Lock(), "read_conns": {}, "fsyncs": {},
+            "checkpoints": {},
+        }
+        _db_state_by_loop[loop] = state
+    # Outside the guard: starting the generator calls the loop's hook.
+    state["end"] = end = _when_the_loop_ends(
+        functools.partial(_forget_loop, weakref.ref(loop))
+    )
+    with contextlib.suppress(StopIteration):
+        end.asend(None).send(None)          # up to its `yield`
+    return state
 
 
-def _drop_engines(db_path: Path) -> None:
-    """Forget the cached engines for `db_path` (stale connection recovery)."""
-    key = str(db_path)
+def _forget_loop(ref: "weakref.ref") -> None:
+    """When a loop ends: give back what its state holds.
+
+    Its shared read connection above all. The state refers to the loop through
+    its locks and futures, so the weak key never let go of it: every
+    `asyncio.run()` that read through an instance never closed kept a reader
+    connection for good, and the ninth froze 30 s on an empty pool, then
+    failed (the 0.23.1 audit, B10).
+    """
+    loop = ref()
+    if loop is None:
+        return
     with _db_state_guard:
-        _engines_by_path.pop(key, None)
-        _wal_files.discard(key)
-        for k in [k for k in _initialized_dbs if k.startswith(key)]:
-            _initialized_dbs.discard(k)
+        state = _db_state_by_loop.pop(loop, None)
+    if state is None:
+        return
+    for conn in state["read_conns"].values():
+        with contextlib.suppress(Exception):
+            conn.close()
+    for lock in state["locks"].values():
+        lock.baton.give(lock)           # a loop left with it would block the others
+        lock.turn.end()
+        lock.turn.close()
+        lock.thread.stop()
 
 
 class _AwaitableConn:
@@ -447,9 +499,11 @@ class _TransactionConn(_AwaitableConn):
     writes use it as well, so it knows of everything that happens on it.
     """
 
-    __slots__ = ("_writer", "_dbapi", "_sa", "_trans", "_lost")
+    __slots__ = (
+        "_writer", "_dbapi", "_sa", "_trans", "_lost", "path", "loop", "done", "on_commit",
+    )
 
-    def __init__(self, writer: Engine, dbapi: sqlite3.Connection):
+    def __init__(self, writer: Engine, dbapi: sqlite3.Connection, path: str):
         self._writer = writer
         # None once SQLAlchemy has taken over, or the transaction is over: a
         # late `save(conn=)` must not land in somebody else's.
@@ -461,6 +515,11 @@ class _TransactionConn(_AwaitableConn):
         # own, and `save()` may have swallowed the error: nothing runs any more,
         # and the block ends in an error.
         self._lost = False
+        self.path = path
+        self.loop = asyncio.get_running_loop()
+        self.done = False
+        # Run once the transaction has committed.
+        self.on_commit: list = []
 
     @property
     def _conn(self) -> Connection:
@@ -474,6 +533,13 @@ class _TransactionConn(_AwaitableConn):
             try:
                 conn = self._writer.connect()
                 try:
+                    # The writer may have been disposed under the transaction:
+                    # a new connection would run the rest of the block in
+                    # autocommit, each statement committed by itself.
+                    if conn.connection.dbapi_connection is not dbapi:
+                        raise sa_exc.ResourceClosedError(
+                            "the connection of this transaction was closed"
+                        )
                     self._trans = conn.begin()      # takes over the open transaction
                 except BaseException:
                     conn.close()
@@ -484,7 +550,54 @@ class _TransactionConn(_AwaitableConn):
             finally:
                 _pre_begun.discard(id(dbapi))
             self._sa = conn
+            # SQLAlchemy's statements are checked from here on, the point
+            # writes' own by `_run_on` (see `_in_our_transaction`).
+            _in_our_transaction.add(id(dbapi))
         return self._sa
+
+
+# The write transaction the running code is in: set by `transaction()` for its
+# block, and seen by the tasks the block starts, which inherit the context. A
+# table used for the first time in there prepares its schema IN that
+# transaction (`_ensure_schema_initialized`): with a transaction of its own it
+# would wait for the write lock the block holds.
+_open_transaction: "contextvars.ContextVar[Optional[_TransactionConn]]" = (
+    contextvars.ContextVar("esuls_open_transaction", default=None)
+)
+
+
+def _transaction_here(path: str) -> "Optional[_TransactionConn]":
+    """The open write transaction on `path` the running code is part of, if any."""
+    tx = _open_transaction.get()
+    if (
+        tx is not None and not tx.done and tx.path == path
+        and tx.loop is asyncio.get_running_loop()
+    ):
+        return tx
+    return None
+
+
+# Writer connections inside one of esuls's own transactions, by id(). SQLite
+# ends a transaction by itself on some errors, a full disk first of all, and a
+# statement run after that would commit on its own: the `before_cursor_execute`
+# listener refuses it (`_attach_pragmas`).
+_in_our_transaction: "set[int]" = set()
+
+
+@contextlib.contextmanager
+def _guarded(dbapi):
+    _in_our_transaction.add(id(dbapi))
+    try:
+        yield
+    finally:
+        _in_our_transaction.discard(id(dbapi))
+
+
+def _still_open(dbapi, dialect) -> None:
+    """Raise unless `dbapi` is still in the transaction it began: before a
+    COMMIT, which would otherwise succeed on nothing."""
+    if not _in_transaction(dbapi):
+        raise _wrap_db_error(sqlite3.OperationalError(_LOST), "COMMIT", None, dialect)
 
 
 ConnLike = Union[Connection, _AwaitableConn]
@@ -947,6 +1060,7 @@ def _attach_pragmas(
     synchronous: str = "NORMAL",
     shared_fsync: bool = False,
     autocheckpoint: Optional[int] = None,
+    writer: bool = False,
 ) -> None:
     """Install `connect` + `begin` event listeners on the engine.
 
@@ -1053,6 +1167,21 @@ def _attach_pragmas(
         finally:
             dbapi.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
 
+    if not writer:
+        return
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def _refuse_outside_the_transaction(conn, cursor, statement, *_):
+        # Only in one of esuls's transactions (`_guarded`), and not a BEGIN:
+        # a caller who commits inside `transaction()` and goes on starts one.
+        dbapi = conn.connection.dbapi_connection
+        if (
+            id(dbapi) in _in_our_transaction
+            and not dbapi.in_transaction
+            and statement.lstrip()[:5].upper() != "BEGIN"
+        ):
+            raise sqlite3.OperationalError(_LOST)
+
 
 class _EngineDisposalMarker:
     """Mutable token shared between `close()` and the GC finalizer.
@@ -1120,11 +1249,15 @@ def _get_engines(db_path: Path) -> tuple[Engine, Engine]:
         poolclass=StaticPool,           # one underlying conn; write lock serialises
         connect_args={"timeout": 30.0, "check_same_thread": False},
     )
+    # No limit on the reader connections: a checkout happens on the event loop,
+    # and an empty pool made it wait there. A ninth `stream()` or read-only
+    # transaction at once froze every task of the process for 30 s, then
+    # failed (the 0.23.1 audit, B11). Past `pool_size` a connection is closed
+    # when it is given back.
     reader = create_engine(
         url,
         pool_size=4,
-        max_overflow=4,
-        pool_timeout=30.0,
+        max_overflow=-1,
         pool_recycle=3600,
         connect_args={"timeout": 30.0, "check_same_thread": False},
     )
@@ -1133,7 +1266,7 @@ def _get_engines(db_path: Path) -> tuple[Engine, Engine]:
     # WAL readers keep running beside it.
     _attach_pragmas(writer, begin="BEGIN IMMEDIATE", busy_timeout_ms=0,
                     synchronous=synchronous, shared_fsync=synchronous == "FULL",
-                    autocheckpoint=_CHECKPOINT_BACKSTOP)
+                    autocheckpoint=_CHECKPOINT_BACKSTOP, writer=True)
     _attach_pragmas(reader, synchronous=synchronous)
     _writer_synchronous[writer] = synchronous
 
@@ -1311,9 +1444,14 @@ def _durability_ticket(db_path: Path) -> "asyncio.Future":
     loop = asyncio.get_running_loop()
     if rounds.next is None:
         rounds.next = loop.create_future()
+    ticket = rounds.next
     if rounds.task is None:
-        rounds.task = loop.create_task(_run_fsyncs(rounds, key))
-    return rounds.next
+        # Under `asyncio.eager_task_factory` the task runs at once, up to its
+        # first await, and takes `rounds.next` with it: returning that, None,
+        # made a durable commit return before its fsync, and a queued `save()`
+        # fail after writing (the 0.23.1 audit, B8).
+        rounds.task = _started(loop, _run_fsyncs(rounds, key))
+    return ticket
 
 
 async def _run_fsyncs(rounds: _FsyncRounds, path: str) -> None:
@@ -1346,14 +1484,24 @@ async def _run_fsyncs(rounds: _FsyncRounds, path: str) -> None:
         rounds.task = None
 
 
-def _ticket_after_commit(db_path: Path) -> "Optional[asyncio.Future]":
-    """Right after a commit, still holding the write lock: what to wait for
-    before telling the caller, or None when the COMMIT itself was durable.
+def _ticket_after_commit(db_path: Path, writer: Engine) -> "Optional[asyncio.Future]":
+    """Right after a commit on `writer`, still holding the write lock: what to
+    wait for before telling the caller, or None when the COMMIT itself was
+    durable.
 
-    Decided here, not once the lock is gone: by then another AsyncDB may have
-    closed the file, and the question would get the wrong answer.
+    Asked of the writer that committed, not of the file's current engines:
+    those may have been closed or replaced meanwhile, and the answer was then
+    "no fsync needed" for a commit that had skipped it (the 0.23.1 audit, B6).
     """
-    return _durability_ticket(db_path) if _needs_shared_fsync(db_path) else None
+    return _durability_ticket(db_path) if writer in _shared_fsync_writers else None
+
+
+def _started(loop, coro) -> "Optional[asyncio.Task]":
+    """`loop.create_task(coro)`, or None if it already ran to its end: an eager
+    task factory runs it at once, and its `finally` has cleared the field the
+    caller is about to fill."""
+    task = loop.create_task(coro)
+    return None if task.done() else task
 
 
 async def _until_durable(ticket: "Optional[asyncio.Future]") -> None:
@@ -1618,17 +1766,108 @@ if _TURNS:
     os.register_at_fork(after_in_child=_leave_turns_to_the_parent)
 
 
+# ─── event loops take turns too ──────────────────────────────────────────
+#
+# The writer connection is one per file in the whole process, `_WriteLock` one
+# per file and EVENT LOOP: it is an asyncio.Lock. Two loops in two threads (a
+# thread running `asyncio.run()` beside the main loop) each took their own and
+# wrote on the one connection together: the statements of one ran inside the
+# other's transaction, a ROLLBACK undid writes already confirmed, a batch was
+# committed in part (the 0.23.1 audit, A7). So whoever holds a `_WriteLock`
+# holds the file's `_Baton` too, one per file in the process. The loops queue
+# for it in order of arrival, each asleep on a future of its own until the one
+# before hands it over: no polling. With a single loop it is always free, and
+# taking it costs a lock of the threading module.
+
+
+def _wake(fut: "asyncio.Future") -> None:
+    if not fut.done():
+        fut.set_result(None)
+
+
+class _Baton:
+    """Which `_WriteLock`, and so which event loop, may write to a file."""
+    __slots__ = ("_mutex", "_holder", "_waiting")
+
+    def __init__(self):
+        self._mutex = threading.Lock()
+        self._holder: Optional[object] = None
+        self._waiting: "collections.deque" = collections.deque()
+
+    def try_take(self, holder) -> bool:
+        with self._mutex:
+            if self._holder is None:
+                self._holder = holder
+                return True
+            return False
+
+    async def take(self, holder, timeout: float) -> None:
+        """Wait for it, at most `timeout`; then "database is locked", as when
+        another process keeps the file."""
+        loop = asyncio.get_running_loop()
+        with self._mutex:
+            if self._holder is None:
+                self._holder = holder
+                return
+            entry = (holder, loop, loop.create_future())
+            self._waiting.append(entry)
+        try:
+            async with asyncio.timeout(timeout):
+                await entry[2]
+        except BaseException as e:
+            with self._mutex:
+                handed = self._holder is holder
+                if not handed:
+                    with contextlib.suppress(ValueError):
+                        self._waiting.remove(entry)
+            if handed:                  # it came as we gave up: pass it on
+                self.give(holder)
+            if isinstance(e, TimeoutError):
+                raise sa_exc.OperationalError(
+                    "waiting for another event loop of this process to write",
+                    None, sqlite3.OperationalError("database is locked"),
+                ) from None
+            raise
+
+    def give(self, holder) -> None:
+        with self._mutex:
+            if self._holder is not holder:
+                return
+            self._holder = None
+            while self._waiting:
+                nxt, loop, fut = self._waiting.popleft()
+                try:
+                    loop.call_soon_threadsafe(_wake, fut)
+                except RuntimeError:    # that loop is closed
+                    continue
+                self._holder = nxt
+                return
+
+
+_batons: "dict[str, _Baton]" = {}
+
+
+def _baton_of(path: str) -> _Baton:
+    with _db_state_guard:
+        baton = _batons.get(path)
+        if baton is None:
+            baton = _batons[path] = _Baton()
+        return baton
+
+
 class _WriteLock(asyncio.Lock):
     """The write lock of one file in one event loop, and its turn among processes.
 
     The turn is taken by `_begin_immediate`, under this lock, and outlives it
     while more writes are ready here: handing the file to another process after
-    each one would cost more than the writes.
+    each one would cost more than the writes. Holding it means holding the
+    file's `_Baton` as well, so no other event loop of the process writes.
     """
 
     def __init__(self, path: str):
         super().__init__()
         self.turn = _Turn(path)
+        self.baton = _baton_of(path)
         self.waiting = 0
         self._lingering = False
         self._idle_steps = 0
@@ -1638,12 +1877,24 @@ class _WriteLock(asyncio.Lock):
     async def acquire(self) -> bool:
         self.waiting += 1
         try:
-            return await super().acquire()
+            await super().acquire()
         finally:
             self.waiting -= 1
             self.settle()               # cancelled: it may have been the last one
+        if not self.baton.try_take(self):
+            # Another loop writes. Its process may need the turn this loop
+            # still holds from its last write.
+            self.turn.end()
+            try:
+                await self.baton.take(self, _WRITE_LOCK_TIMEOUT)
+            except BaseException:
+                super().release()
+                self.settle()
+                raise
+        return True
 
     def release(self) -> None:
+        self.baton.give(self)
         super().release()
         self.settle()
 
@@ -1681,6 +1932,18 @@ def _write_lock(state: dict, key: str) -> _WriteLock:
     if lock is None:
         lock = state["locks"][key] = _WriteLock(key)
     return lock
+
+
+def _refuse_to_wait_for_itself(state: dict, key: str, what: str) -> None:
+    """A write that takes the lock, from inside this task's own `transaction()`
+    on the file, would wait for the block it is part of: forever, with the file
+    locked for every other process too (the 0.23.1 audit, B9)."""
+    if state["lock_owners"].get(key) is asyncio.current_task():
+        raise RuntimeError(
+            f"{what} without conn= inside this task's own write transaction() "
+            f"on {key} would wait for that transaction to end, i.e. forever: "
+            f"pass conn=conn to write inside it"
+        )
 
 
 async def _retry_while_busy(attempt: Callable[[], Any], deadline: float) -> Any:
@@ -1734,7 +1997,7 @@ async def _begin_immediate(
 
 
 # Files this process has seen in WAL mode: `_ensure_wal` checks each one once
-# per engine lifetime (`close()` and `_drop_engines` forget it).
+# per engine lifetime (`close()` forgets it).
 _wal_files: "set[str]" = set()
 
 
@@ -2318,12 +2581,17 @@ def _try_inline_write(db_path: Path, lock: _WriteLock, stmt: _FastStmt, params: 
     if _is_durable(writer):
         return _NOT_NOW
     dbapi = _writer_dbapi(writer)
-    if not lock.turn.take(writer):
+    if not lock.baton.try_take(lock):  # another event loop is writing
         return _NOT_NOW
     try:
-        return _inline_write(db_path, writer, dbapi, stmt, params)
+        if not lock.turn.take(writer):
+            return _NOT_NOW
+        try:
+            return _inline_write(db_path, writer, dbapi, stmt, params)
+        finally:
+            lock.turn.end()
     finally:
-        lock.turn.end()
+        lock.baton.give(lock)
 
 
 def _inline_write(db_path: Path, writer: Engine, dbapi, stmt: _FastStmt, params: tuple):
@@ -2986,11 +3254,14 @@ class AsyncDB(Generic[SchemaType]):
         conn = self._loop_read_conn(reader)
         try:
             result = fn(conn)
-        except Exception as e:
-            # Any DB-level failure retires the shared connection rather than
-            # leaving a broken one cached for every later read.
-            if isinstance(e, (sa_exc.SQLAlchemyError, sqlite3.Error)):
-                self._drop_loop_read_conn()
+        except BaseException:
+            # Any failure retires the shared connection rather than leaving a
+            # broken one cached for every later read — or one still in the
+            # read transaction the failed query began: every later read, on
+            # either path, saw that snapshot and nothing written since. An int
+            # past 64 bits or a lone surrogate in a filter was enough, and
+            # neither is a database error (the 0.23.1 audit, A4).
+            self._drop_loop_read_conn()
             raise
         # END THE READ TRANSACTION — not optional, and not obvious. SQLAlchemy
         # opens one on first execute and holds it until told otherwise, so a
@@ -3021,6 +3292,16 @@ class AsyncDB(Generic[SchemaType]):
             conn = reader.connect().execution_options(isolation_level="AUTOCOMMIT")
             conns[key] = conn
         return conn
+
+    def _forget_engines(self) -> None:
+        """A connection was found closed: look the file's engines up again.
+
+        The instance's own cache only. The engines are shared by the file's
+        other instances, possibly in the middle of a write.
+        """
+        self._drop_loop_read_conn()
+        self._engines = None
+        self._schema_ready = False
 
     def _drop_loop_read_conn(self) -> None:
         """Close and forget the shared read connection (error recovery, close())."""
@@ -3054,6 +3335,8 @@ class AsyncDB(Generic[SchemaType]):
         if self._engines is None:
             await _ensure_wal(self.db_path)     # before the first connection opens it
             self._engines = _get_engines(self.db_path)
+            with _db_state_guard:
+                _users_by_path.setdefault(str(self.db_path), weakref.WeakSet()).add(self)
         if not self._schema_ready:
             await self._ensure_schema_initialized()
         return self._engines
@@ -3080,17 +3363,27 @@ class AsyncDB(Generic[SchemaType]):
         if self._db_key in _initialized_dbs:
             self._schema_ready = True
             return
+        if conn is None:
+            # First use from inside a write `transaction()` on this file, or a
+            # task it started, typically a read of another table. A transaction
+            # of its own would wait for the write lock the block holds: it
+            # always failed in the block's own task, and deadlocked the process
+            # for good if another task had the init lock meanwhile (the 0.23.1
+            # audit, A5). The block's transaction is the one to use.
+            conn = _transaction_here(str(self.db_path))
         if conn is not None:
             # Inline path: schema-init runs on the caller's conn so it's
-            # atomic with the rest of their transaction. We deliberately
-            # don't mark as initialized — if the caller rolls back, the
-            # CREATE TABLE rolls back too and the next call must redo it.
+            # atomic with the rest of their transaction. Marked as done only
+            # once that commits — if the caller rolls back, the CREATE TABLE
+            # rolls back too and the next call must redo it.
             #
             # No `schema_init_lock` here: the caller's transaction already
             # holds the write lock, and taking the init lock under it would
             # invert the order the normal path takes them in (init, then
             # write) — two tasks, each holding the lock the other waits for.
             await self._init_or_migrate_schema(_raw_conn(conn))
+            if isinstance(conn, _TransactionConn):
+                conn.on_commit.append(functools.partial(_initialized_dbs.add, self._db_key))
             return
         state = _db_loop_state()
         async with state["schema_init_lock"]:
@@ -3098,16 +3391,9 @@ class AsyncDB(Generic[SchemaType]):
                 self._schema_ready = True
                 return
             # The write lock too: the writer connection may be in use by a
-            # thread that holds it (a batch, a durable COMMIT). The exception
-            # is a first use from INSIDE this task's own `transaction()`,
-            # which would wait on itself forever; it proceeds unlocked, as it
-            # always did.
-            key = str(self.db_path)
-            if state["lock_owners"].get(key) is asyncio.current_task():
+            # thread that holds it (a batch, a durable COMMIT).
+            async with self._write_lock_in(state):
                 await self._init_schema_in_own_transaction()
-            else:
-                async with self._write_lock_in(state):
-                    await self._init_schema_in_own_transaction()
             _initialized_dbs.add(self._db_key)
             self._schema_ready = True
 
@@ -3116,11 +3402,12 @@ class AsyncDB(Generic[SchemaType]):
         writer, dbapi = await _open_write(self.db_path, deadline)
         _pre_begun.add(id(dbapi))
         try:
-            with writer.begin() as own_conn:      # takes over the open transaction
+            with _guarded(dbapi), writer.begin() as own_conn:   # takes over the transaction
                 await self._init_or_migrate_schema(own_conn)
+                _still_open(dbapi, writer.dialect)
         finally:
-            if id(dbapi) in _pre_begun:           # SQLAlchemy never took it over
-                _pre_begun.discard(id(dbapi))
+            _pre_begun.discard(id(dbapi))
+            if _in_transaction(dbapi):            # never taken over, or a COMMIT refused
                 _rollback_quietly(dbapi)
 
     async def _init_or_migrate_schema(self, conn: Connection) -> None:
@@ -3390,7 +3677,23 @@ class AsyncDB(Generic[SchemaType]):
         await self.close()
 
     async def close(self) -> None:
-        """Run PRAGMA optimize + checkpoint, then dispose both engines.
+        """Let the file go; the last AsyncDB on it also closes its connections.
+
+        The connections are one per FILE, shared by every AsyncDB on it, so
+        closing one instance while another is in use leaves them alone: a
+        request doing `async with AsyncDB(...)` must not dispose the writer
+        under another instance's transaction or batch (the 0.23.1 audit, A1).
+        Instances never closed count as in use until they are garbage
+        collected.
+
+        The last one runs PRAGMA optimize + checkpoint, then disposes both
+        engines. First it lets the writes in flight end: point writes still
+        queued on this loop are committed, a checkpoint under way is waited
+        for, and the write lock is taken, so no transaction, batch or other
+        event loop is writing; then the fsyncs durable commits are waiting for
+        are run. The rest runs in a thread: it fsyncs, and it can wait for
+        another process inside SQLite. Closing inside this AsyncDB's own
+        write `transaction()` would wait for the block to end, so it fails.
 
         Idempotent — a second call is a no-op. The `initialized` flag is
         cleared too so the next operation re-runs schema init against fresh
@@ -3400,40 +3703,46 @@ class AsyncDB(Generic[SchemaType]):
         calling `dispose()` so the GC finalizer, when it later fires,
         recognises this as a clean teardown and does NOT emit the
         "engine GC'd without close" `ResourceWarning`.
-
-        Point writes still queued on this loop for the file are committed
-        first, and the fsyncs durable commits are waiting for are run:
-        disposing the writer under a group in flight would fail writes whose
-        callers are still waiting for them. A checkpoint under way is waited for
-        too. The rest runs in a thread: it fsyncs, and it can wait for another
-        process inside SQLite.
         """
         key = str(self.db_path)
-        sync = _wal_syncs.pop(key, None)
-        with contextlib.suppress(RuntimeError):          # no running loop
-            queue = _db_loop_state()["queues"].get(key)
-            if queue is not None and queue.task is not None:
-                await asyncio.wait((queue.task,))
-            rounds = _db_loop_state()["fsyncs"].pop(key, None)
-            if rounds is not None and rounds.task is not None:
-                await asyncio.wait((rounds.task,))
-            cp = _db_loop_state()["checkpoints"].pop(key, None)
-            if cp is not None and cp.task is not None:
-                await asyncio.wait((cp.task,))
-            lock = _write_lock(_db_loop_state(), key)
-            if not lock.locked():
-                lock.turn.end()
-                lock.thread.stop()
-            lock.turn.close()
-        self._drop_loop_read_conn()
-        with _db_state_guard:
-            pair = _engines_by_path.pop(key, None)
-            _wal_files.discard(key)
-            _initialized_dbs.discard(self._db_key)
         self._engines = None
         self._schema_ready = False
-        if pair is None:
-            return
+        with _db_state_guard:
+            _initialized_dbs.discard(self._db_key)
+            users = _users_by_path.get(key)
+            if users is not None:
+                users.discard(self)
+                if users:
+                    return              # another AsyncDB still uses the file
+        state = _db_loop_state()
+        if state["lock_owners"].get(key) is asyncio.current_task():
+            raise RuntimeError(
+                f"close() of {key} inside this task's own write transaction() "
+                f"would wait for the transaction to end: close after the block"
+            )
+        queue = state["queues"].get(key)
+        if queue is not None and queue.task is not None:
+            await asyncio.wait((queue.task,))
+        cp = state["checkpoints"].pop(key, None)
+        if cp is not None and cp.task is not None:
+            await asyncio.wait((cp.task,))
+        lock = self._write_lock_in(state)
+        async with lock:
+            rounds = state["fsyncs"].pop(key, None)
+            if rounds is not None and rounds.task is not None:
+                await asyncio.wait((rounds.task,))
+            sync = _wal_syncs.pop(key, None)
+            lock.turn.end()
+            lock.thread.stop()          # idle: its jobs run under this lock
+            self._drop_loop_read_conn()
+            with _db_state_guard:
+                pair = _engines_by_path.pop(key, None)
+                _wal_files.discard(key)
+            if pair is not None:
+                await self._dispose(pair, sync)
+            lock.turn.close()
+
+    async def _dispose(self, pair: "tuple[Engine, Engine]", sync: "Optional[_WalSync]") -> None:
         writer, reader = pair
         # Mark disposed BEFORE the actual dispose so a finalizer racing
         # against close() (rare but possible if GC kicks in mid-method)
@@ -3553,15 +3862,22 @@ class AsyncDB(Generic[SchemaType]):
         """
         deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
         writer, dbapi = await _open_write(self.db_path, deadline)
-        conn = _TransactionConn(writer, dbapi)
+        conn = _TransactionConn(writer, dbapi, str(self.db_path))
 
         def _commit() -> None:
             try:
-                if conn._lost:                  # a COMMIT would succeed on nothing
+                # SQLite may have rolled the transaction back by itself (a
+                # full disk): a COMMIT would succeed on nothing, after what
+                # the block ran since was committed statement by statement.
+                if conn._lost:
                     raise sqlite3.OperationalError(_LOST)
                 if conn._sa is None:
+                    if not dbapi.in_transaction:
+                        raise sqlite3.OperationalError(_LOST)
                     dbapi.commit()
                 elif conn._trans.is_active:     # else the caller ended it
+                    if not dbapi.in_transaction:
+                        raise sqlite3.OperationalError(_LOST)
                     conn._trans.commit()
             except sqlite3.Error as e:
                 raise _wrap_db_error(e, "COMMIT", None, writer.dialect) from e
@@ -3576,14 +3892,21 @@ class AsyncDB(Generic[SchemaType]):
                     _commit()
             except BaseException:
                 conn._dbapi = None
-                if conn._sa is None:
-                    _rollback_quietly(dbapi)
-                elif conn._trans.is_active:
+                if conn._sa is not None and conn._trans.is_active:
                     conn._trans.rollback()
+                # Without SQLAlchemy; and after a COMMIT that SQLite refused (a
+                # deferred foreign key), which leaves the transaction open while
+                # SQLAlchemy considers it over: every later write on the file
+                # failed (the 0.23.1 audit, B5).
+                _rollback_quietly(dbapi)
                 raise
             _after_commit(self.db_path, dbapi)
+            for call in conn.on_commit:
+                call()
         finally:
+            conn.done = True
             if conn._sa is not None:
+                _in_our_transaction.discard(id(dbapi))
                 conn._sa.close()
 
     @contextlib.asynccontextmanager
@@ -3647,23 +3970,30 @@ class AsyncDB(Generic[SchemaType]):
             else:
                 state = _db_loop_state()
                 key = str(self.db_path)
-                async with self._write_lock_in(state):
+                lock = self._write_lock_in(state)
+                if lock.locked():
+                    _refuse_to_wait_for_itself(state, key, "transaction()")
+                async with lock:
                     state["lock_owners"][key] = asyncio.current_task()
                     try:
                         async with self._write_transaction() as conn:
-                            yield conn
-                        ticket = _ticket_after_commit(self.db_path)
+                            token = _open_transaction.set(conn)
+                            try:
+                                yield conn
+                            finally:
+                                try:
+                                    _open_transaction.reset(token)
+                                except ValueError:      # left in another context
+                                    pass
+                        ticket = _ticket_after_commit(self.db_path, conn._writer)
                     finally:
                         state["lock_owners"].pop(key, None)
                 # Committed and the lock released: the next transaction runs
                 # while this one's fsync does.
                 await _until_durable(ticket)
         except Exception as e:
-            if _is_stale_connection(e):
-                self._drop_loop_read_conn()
-                _drop_engines(self.db_path)
-                self._engines = None
-                self._schema_ready = False
+            if _db_closed(e):
+                self._forget_engines()
             raise
 
     # ──────────────── validation helpers ────────────────
@@ -3911,11 +4241,8 @@ class AsyncDB(Generic[SchemaType]):
                         )
                         await asyncio.sleep(wait_time)
                         continue
-                    if _is_stale_connection(e):
-                        self._drop_loop_read_conn()
-                        _drop_engines(self.db_path)
-                        self._engines = None
-                        self._schema_ready = False
+                    if _db_closed(e):
+                        self._forget_engines()
                         logger.debug(
                             f"Stale connection, reconnecting "
                             f"(retry {attempt + 1}/{max_retries})"
@@ -3936,16 +4263,22 @@ class AsyncDB(Generic[SchemaType]):
         The 30 s wait for another process is a deadline for the whole call,
         retries included, not a budget per attempt.
         """
-        lock = await self._get_write_lock()
+        state = _db_loop_state()
+        lock = self._write_lock_in(state)
+        if lock.locked():
+            _refuse_to_wait_for_itself(state, str(self.db_path), "a write")
         deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
+        used: list = []
 
         async def _attempt():
             writer, dbapi = await _open_write(self.db_path, deadline)
             _pre_begun.add(id(dbapi))
 
             def _run():
-                with writer.begin() as conn:      # takes over the open transaction
-                    return fn(conn)
+                with _guarded(dbapi), writer.begin() as conn:   # takes over the transaction
+                    result = fn(conn)
+                    _still_open(dbapi, writer.dialect)
+                    return result
 
             try:
                 if in_thread or _is_durable(writer):
@@ -3953,15 +4286,16 @@ class AsyncDB(Generic[SchemaType]):
                 else:
                     result = _run()
                 _after_commit(self.db_path, dbapi)
+                used.append(writer)
                 return result
             finally:
-                if id(dbapi) in _pre_begun:       # SQLAlchemy never took it over
-                    _pre_begun.discard(id(dbapi))
+                _pre_begun.discard(id(dbapi))
+                if _in_transaction(dbapi):        # never taken over, or a COMMIT refused
                     _rollback_quietly(dbapi)
 
         async with lock:
             result = await self._execute_with_retry(_attempt, max_retries=max_retries)
-            ticket = _ticket_after_commit(self.db_path)
+            ticket = _ticket_after_commit(self.db_path, used[-1])
         await _until_durable(ticket)
         return result
 
@@ -3985,11 +4319,13 @@ class AsyncDB(Generic[SchemaType]):
             result = _try_inline_write(self.db_path, lock, stmt, params)
             if result is not _NOT_NOW:
                 return result
+        elif lock.locked():
+            _refuse_to_wait_for_itself(state, key, "a write")
         loop = asyncio.get_running_loop()
         fut = loop.create_future()
         queue.pending.append((stmt, params, fut))
         if queue.task is None or queue.task.done():
-            queue.task = loop.create_task(_drain_writes(queue, self.db_path, lock))
+            queue.task = _started(loop, _drain_writes(queue, self.db_path, lock))
         return await fut
 
     def _run_on(self, conn: "ConnLike", stmt_for, values: Dict[str, Any]) -> int:
@@ -4405,6 +4741,12 @@ class AsyncDB(Generic[SchemaType]):
                     c.execute(stmt)
                     saved += 1
                 except Exception as e:
+                    # Not a bad item: SQLite ended the whole transaction (a
+                    # full disk), and with it the items "saved" so far. Going
+                    # on committed each next one by itself, and the count
+                    # included rows no longer there (the 0.23.1 audit, A6).
+                    if not _in_transaction(c.connection.dbapi_connection):
+                        raise
                     logger.warning(f"save_each skipped item: {e}")
                     continue
             return saved
