@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.30.0 — 2026-12-23
+
+### A process that does not run no longer slows down the others (C10)
+
+Processes writing to one file queue on two kernel locks: the turn, and the next
+place in line. One stopped with either (SIGSTOP, Ctrl-Z, a paused container)
+kept it, and the others got by without turns, waiting 0.1 s each time two of
+them met: two writers, 3 s, worst transaction 400-600 ms.
+
+- The others now notice within ~20 ms (the next place) or ~0.1 s (the turn),
+  and queue on a new pair of locks: worst transaction 13-23 ms in the first
+  case, as with nobody stopped; one wait of 0.1-0.3 s per process in the second.
+  The stopped process follows them when it runs again.
+- Unchanged: a process stopped INSIDE a transaction holds SQLite's own lock,
+  and everybody waits for it, up to 30 s.
+- An older esuls queues on the first pair only. Together with this one it works
+  as before, until a process is stopped: from then on the two versions meet at
+  SQLite's lock without a queue. Upgrade every process of a file together.
+- What a power cut can undo is the same, and so is the speed.
+
 ## 0.29.0 — 2026-12-22
 
 ### What the second audit left open
