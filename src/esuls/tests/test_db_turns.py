@@ -15,6 +15,7 @@ import asyncio
 import contextlib
 import fcntl
 import os
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -191,16 +192,27 @@ async def test_a_process_that_never_stops_writing_lets_the_next_one_in(db, other
     await write(db, 5000)                   # and after it, we go on
 
 
-async def test_after_its_turn_a_process_goes_to_the_back_of_the_queue(db, other):
-    """Not "frees the file and hopes": someone is next, so it has to line up."""
+async def test_after_its_turn_a_process_goes_to_the_back_of_the_queue(db, other, monkeypatch):
+    """Not "frees the file and hopes": someone is next, so it has to line up.
+
+    (This one never takes the turn: after a while the queue moves on without
+    it, see below; the first look at the queue is put off past the test.)"""
+    monkeypatch.setattr(db_cli, "_TURN_LOOK", 5.0)
+    monkeypatch.setattr(db_cli, "_TURN_PATIENCE", 5.0)
     other._lock(db_cli._OFD_SETLK, db_cli._TAKE_NEXT)
-    end = time.perf_counter() + 2
-    i = 0
-    while _turn(db).line is None:
-        assert time.perf_counter() < end, "it went on as if nobody were waiting"
-        await db.save(_Row(name=f"x{i}"), skip_errors=False)
-        i += 1
-    other._lock(db_cli._OFD_SETLK, db_cli._FREE_NEXT)
+
+    async def _writes():
+        for i in range(10_000):
+            await db.save(_Row(name=f"x{i}"), skip_errors=False)
+
+    writes = asyncio.create_task(_writes())
+    try:
+        await _until(lambda: _turn(db).line is not None or writes.done(), 2)
+        assert not writes.done(), "it went on as if nobody were waiting"
+    finally:
+        other._lock(db_cli._OFD_SETLK, db_cli._FREE_NEXT)
+        writes.cancel()
+        await asyncio.gather(writes, return_exceptions=True)
 
 
 async def test_tasks_that_always_have_a_write_ready_let_the_next_one_in(db, other):
@@ -330,12 +342,14 @@ async def test_a_turn_that_never_comes_does_not_stop_the_writes(db, other):
     """A process stopped (SIGSTOP, a debugger) between two writes of its turn.
 
     The first write waits for the turn as long as it is patient; once the file
-    turns out free, the next ones do not wait for it again (the 0.23.1 audit,
-    C2: an idle holder used to cost every write elsewhere 0.1 s)."""
+    turns out free, it queues in the next generation, and the next writes do
+    not wait for that turn again (the 0.23.1 audit, C2: an idle holder used to
+    cost every write elsewhere 0.1 s)."""
     assert other.take_turn()
     t0 = time.perf_counter()
     assert await db.save(_Row(name="x"), skip_errors=False)
     assert 0.08 < time.perf_counter() - t0 < 2
+    assert _turn(db).gen.number == 1, "it still queues behind the one that does not run"
     t1 = time.perf_counter()
     for i in range(20):
         async with db.transaction() as conn:
@@ -344,8 +358,268 @@ async def test_a_turn_that_never_comes_does_not_stop_the_writes(db, other):
     # that leaves room for FULL's 20 fsyncs on a slow disk (0.4 s at 20 ms).
     assert time.perf_counter() - t1 < 1.0
     other.free_turn()
-    await _until(lambda: _turn(db).line is None)
-    assert other.take_turn(), "the turn that came late was kept"
+    # The place it gave up wakes, and lets go of the turn that came too late.
+    await _until(other.take_turn)
+    other.free_turn()
+
+
+# ─── a process that does not run ─────────────────────────────────────────
+#
+# Stopped (SIGSTOP, Ctrl-Z, a paused container) it keeps whatever it holds in
+# the queue. The others move on without it (the 0.27.0 audit, C10).
+
+def _generation(n):
+    return db_cli._generation(n)
+
+
+class _Noise:
+    """Somebody who does not take turns, holding the file 1 ms in every 3."""
+
+    def __init__(self, db):
+        self.conn = sqlite3.connect(db.db_path, isolation_level=None, check_same_thread=False)
+        self.conn.execute("PRAGMA synchronous=OFF")    # 1 ms, not 1 ms and an fsync
+        self.conn.execute("CREATE TABLE IF NOT EXISTS noise (n INTEGER)")
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self):
+        while not self.stop.is_set():
+            with contextlib.suppress(sqlite3.OperationalError):
+                self.conn.execute("BEGIN IMMEDIATE")
+                self.conn.execute("INSERT INTO noise VALUES (1)")
+                time.sleep(0.001)
+                self.conn.execute("COMMIT")
+            time.sleep(0.002)
+
+    def __enter__(self):
+        self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.stop.set()
+        self.thread.join()
+        self.conn.close()
+
+
+async def test_a_next_in_line_that_does_not_run_is_left_behind(db, other):
+    """It holds NEXT and never takes the free turn. Before, every write
+    elsewhere that met another at BEGIN waited 0.1 s for that turn."""
+    other._lock(db_cli._OFD_SETLK, db_cli._TAKE_NEXT)
+    await asyncio.sleep(2 * db_cli._TURN_SECONDS)     # the fixture's turn is over
+    t0 = time.perf_counter()
+    assert await db.save(_Row(name="x"), skip_errors=False)
+    assert time.perf_counter() - t0 < 0.08, "it waited for the turn as long as it is patient"
+    assert _turn(db).gen.number == 1
+    worst = 0.0
+    with _Noise(db):
+        for i in range(60):
+            t1 = time.perf_counter()
+            async with db.transaction() as conn:
+                await db.save(_Row(name=f"y{i}"), conn=conn, skip_errors=False)
+            worst = max(worst, time.perf_counter() - t1)
+    assert worst < 0.08, f"a transaction waited {worst:.3f} s"
+    other._lock(db_cli._OFD_SETLK, db_cli._FREE_NEXT)
+
+
+def _blocked_on(offset: int) -> bool:
+    """Whether a request for that byte of a lock sleeps in the kernel."""
+    with open("/proc/locks") as f:
+        return any("->" in line and f" {offset} " in f"{line.rstrip()} " for line in f)
+
+
+async def test_a_process_stopped_in_the_queue_holds_up_nobody_behind_it(db, other):
+    """Another process lined up for NEXT, then was stopped. Linux wakes the
+    requests behind one through it, but takes the request of a stopped process
+    out of the queue: only what it holds stays held. `_Turn` counts on that."""
+    holder = sqlite3.connect(db.db_path, isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")           # so that it waits for its turn
+    assert other.take_turn()
+    other._lock(db_cli._OFD_SETLK, db_cli._TAKE_NEXT)
+    next_at = _generation(0).next_at
+    code = (
+        "import fcntl, os, struct, time\n"
+        f"fd = os.open({str(db.db_path) + '-wal'!r}, os.O_RDWR)\n"
+        f"fcntl.fcntl(fd, 38, struct.pack('hhqqi4x', fcntl.F_WRLCK, 0, {next_at}, 1, 0))\n"
+        "time.sleep(60)\n"
+    )
+    stopped = subprocess.Popen([sys.executable, "-c", code])
+    write = None
+    try:
+        await _until(lambda: _blocked_on(next_at))
+        os.kill(stopped.pid, signal.SIGSTOP)
+        write = asyncio.create_task(db.save(_Row(name="x"), skip_errors=False))
+        await _until(lambda: _turn(db).line is not None)
+        await asyncio.sleep(0.05)               # its request sleeps after the stopped one
+        other._lock(db_cli._OFD_SETLK, db_cli._FREE_NEXT)
+        await _until(other.someone_is_next, 1.0)
+        holder.execute("COMMIT")
+        t0 = time.perf_counter()
+        other.free_turn()
+        assert await asyncio.wait_for(write, 5)
+        assert time.perf_counter() - t0 < 0.08, "the turn did not come to it"
+    finally:
+        holder.close()
+        stopped.kill()
+        os.kill(stopped.pid, signal.SIGCONT)
+        stopped.wait()
+        if write is not None:
+            write.cancel()
+            await asyncio.gather(write, return_exceptions=True)
+
+
+async def test_a_moment_between_two_turns_is_not_a_stuck_queue(db, other):
+    """NEXT held and TURN free is also what a turn changing hands looks like."""
+    assert other.take_turn()
+    other._lock(db_cli._OFD_SETLK, db_cli._TAKE_NEXT)
+    await asyncio.sleep(2 * db_cli._TURN_SECONDS)     # the fixture's turn is over
+    turn = _turn(db)
+    write = asyncio.create_task(db.save(_Row(name="x"), skip_errors=False))
+    await _until(lambda: turn.line is not None)
+    # From here on the loop does not run: these are the only looks.
+    relooks = len(db_cli._TURN_RELOOKS)
+    other.free_turn()
+    assert [turn.look() for _ in range(relooks)] == [db_cli._WAIT] * relooks
+    assert other.take_turn()                    # it was changing hands
+    assert turn.look() is db_cli._WAIT
+    other.free_turn()
+    assert [turn.look() for _ in range(relooks)] == [db_cli._WAIT] * relooks
+    assert turn.gen.number == 0
+    assert turn.look() is db_cli._AGAIN and turn.gen.number == 1
+    other._lock(db_cli._OFD_SETLK, db_cli._FREE_NEXT)
+    assert await asyncio.wait_for(write, 5)
+
+
+async def test_a_long_queue_is_not_a_stuck_turn(db, other):
+    """The patience with the turn's holder starts when we are next, not when we
+    lined up: it gives way to who is next, within `_TURN_SECONDS`."""
+    holder = sqlite3.connect(db.db_path, isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")           # so that it waits for its turn
+    assert other.take_turn()
+    await asyncio.sleep(2 * db_cli._TURN_SECONDS)     # the fixture's turn is over
+    turn = _turn(db)
+    write = asyncio.create_task(db.save(_Row(name="x"), skip_errors=False))
+    await _until(lambda: turn.place is not None and turn.place.has_next)
+    place = turn.place
+    place.born -= 60
+    place.next_try -= 60
+    place.next_since = time.monotonic()
+    assert turn.look() is db_cli._WAIT, "in line for long, next for no time"
+    place.next_since -= 60
+    place.next_try -= 60
+    assert turn.look() is db_cli._TRY_PAST
+    holder.execute("COMMIT")
+    holder.close()
+    other.free_turn()
+    assert await asyncio.wait_for(write, 5)
+
+
+async def test_the_others_moved_on_and_it_follows(db, other, monkeypatch):
+    """At the start of a turn, and when the file turns out locked during one."""
+    gen1 = _generation(1)
+    other._lock(db_cli._OFD_SETLK, gen1.take_turn)
+    await asyncio.sleep(2 * db_cli._TURN_SECONDS)     # the fixture's turn is over
+    write = asyncio.create_task(db.save(_Row(name="x"), skip_errors=False))
+    await _until(lambda: _turn(db).gen.number == 1)
+    other._lock(db_cli._OFD_SETLK, gen1.free_turn)
+    assert await asyncio.wait_for(write, 5)
+
+    # In its turn of generation 1, it finds the file locked by one in 2.
+    monkeypatch.setattr(db_cli, "_TURN_SECONDS", 60.0)
+    gen2 = _generation(2)
+    lock, (writer, _) = _lock(db), db_cli._get_engines(db.db_path)
+    async with lock:
+        assert lock.turn.take(writer) and lock.turn.gen.number == 1
+    holder = sqlite3.connect(db.db_path, isolation_level=None, check_same_thread=False)
+    holder.execute("BEGIN IMMEDIATE")
+    other._lock(db_cli._OFD_SETLK, gen2.take_turn)
+
+    def _let_go():
+        holder.execute("COMMIT")
+        holder.close()
+        other._lock(db_cli._OFD_SETLK, gen2.free_turn)
+
+    timer = threading.Timer(0.15, _let_go)
+    timer.start()
+    try:
+        assert await db.save(_Row(name="y"), skip_errors=False)
+        assert _turn(db).gen.number == 2
+    finally:
+        timer.join()
+
+
+def test_a_descriptor_collected_while_another_opens(tmp_path):
+    """The garbage collector closes a `_Turn`'s in whatever thread it runs."""
+    (tmp_path / "x.db-wal").touch()
+    fd = db_cli._open_turn_fd(str(tmp_path / "x.db"))
+
+    def _collected():
+        with db_cli._turn_fds_guard:
+            db_cli._close_turn_fd(fd)
+
+    thread = threading.Thread(target=_collected, daemon=True)
+    thread.start()
+    thread.join(3)
+    assert not thread.is_alive(), "it waits for itself"
+    assert fd not in db_cli._turn_fds
+
+
+def test_a_child_forked_in_a_turn_that_came_through_the_queue(tmp_path):
+    """Such a turn is held by a descriptor of its own (`_Place`)."""
+    path = tmp_path / "forkq.db"
+    code = f"""
+import asyncio, os, sys
+from dataclasses import dataclass
+from esuls.db_cli import AsyncDB, IdModel
+
+@dataclass
+class Row(IdModel):
+    name: str = ""
+
+async def main():
+    db = AsyncDB({str(path)!r}, "rows", Row)
+    await db.count()
+    print("ready", flush=True)
+    await asyncio.to_thread(sys.stdin.readline)
+    asyncio.get_running_loop().call_later(0.3, lambda: print("queued", flush=True))
+    async with db.transaction():
+        if os.fork() == 0:
+            import time; time.sleep(5); os._exit(0)
+        print("up", flush=True)
+        os._exit(0)
+
+asyncio.run(main())
+"""
+    async def _create():
+        async with AsyncDB(path, "rows", _Row) as db:
+            await db.count()
+
+    asyncio.run(_create())
+    keep = sqlite3.connect(path)
+    keep.execute("SELECT COUNT(*) FROM rows").fetchone()
+    fd = os.open(f"{path}-wal", os.O_RDWR)
+    holder = sqlite3.connect(path, isolation_level=None)
+    try:
+        parent = subprocess.Popen(
+            [sys.executable, "-W", "ignore", "-c", code],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        )
+        assert parent.stdout.readline() == b"ready\n"
+        fcntl.fcntl(fd, db_cli._OFD_SETLK, db_cli._TAKE_TURN)
+        holder.execute("BEGIN IMMEDIATE")       # or it writes without its turn
+        parent.stdin.write(b"go\n")
+        parent.stdin.close()
+        assert parent.stdout.readline() == b"queued\n"
+        fcntl.fcntl(fd, db_cli._OFD_SETLK, db_cli._FREE_TURN)
+        time.sleep(0.05)
+        holder.execute("COMMIT")
+        assert parent.stdout.readline() == b"up\n"
+        parent.wait()
+        fcntl.fcntl(fd, db_cli._OFD_SETLK, db_cli._TAKE_TURN)     # raises if still taken
+        parent.stdout.close()
+    finally:
+        os.close(fd)
+        holder.close()
+        keep.close()
 
 
 async def test_giving_up_hands_the_place_on(db, other, monkeypatch):

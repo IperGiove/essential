@@ -245,9 +245,10 @@ print(await db.list_migrations())
   serving everything else meanwhile. The wait gives up 30 s after the call
   with "database is locked", however many writes of this process were
   queued before it.
-- A process whose turn comes while it is not writing (its loop stopped or
-  busy) cannot hand it over; the others wait for it once, then write
-  without waiting for it again.
+- A process that has the turn, or the next place in line, and does not run
+  (its loop busy, or the process stopped: Ctrl-Z, a paused container) cannot
+  hand it over; the others wait for it once, then queue without it. Stopped
+  INSIDE a transaction it holds SQLite's own lock, and everybody waits.
 - On 64-bit Linux the processes writing to a file queue for it in order of
   arrival, asleep in the kernel until their turn (two locks on the `-wal`
   file). A process with more writes ready goes on for 10 ms, then lets the next

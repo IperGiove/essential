@@ -508,6 +508,7 @@ def _forget_loop(ref: "weakref.ref") -> None:
             conn.close()
     for lock in state["locks"].values():
         lock.baton.give(lock)           # a loop left with it would block the others
+        lock.turn.drop()
         lock.turn.end()
         lock.turn.close()
         lock.thread.stop()
@@ -2604,21 +2605,39 @@ def _wrap_db_error(exc: BaseException, statement: Optional[str], params, dialect
 # So the processes queue in the kernel, on two locks of their own. They are
 # taken on the -wal, where SQLite locks nothing, at offsets no WAL reaches:
 #
-#   * _TURN is held by the process that is writing;
-#   * _NEXT by the one that comes after it, asleep until _TURN is free. The
-#     others sleep on _NEXT, and Linux wakes them in order of arrival.
+#   * TURN is held by the process that is writing;
+#   * NEXT by the one that comes after it, asleep until TURN is free. The
+#     others sleep on NEXT, and Linux wakes them in order of arrival.
 #
 # A process keeps its turn for as long as it has writes ready, up to
 # `_TURN_SECONDS`, and for two more steps of its event loop after the last one,
-# in case another follows. Then it looks whether somebody holds _NEXT: if so it
-# goes to the back of the queue, if not it goes on. Waiting costs no CPU, and taking a
-# turn nobody wants costs ~1 µs.
+# in case another follows. Then it looks whether somebody holds NEXT: if so it
+# goes to the back of the queue, if not it goes on. Waiting costs no CPU, and
+# taking a turn nobody wants costs ~1 µs.
+#
+# A process that does not run (SIGSTOP or Ctrl-Z, a paused container, a
+# debugger) keeps the locks it holds. (Not its place among those asleep for
+# one: Linux takes that out while the process is stopped, and puts it back when
+# it runs again.) Holding NEXT, it kept the others waiting for a turn that was
+# free; holding TURN, it kept the turn. The others got by trying `BEGIN
+# IMMEDIATE` every 0.1 s, and each time two of them met there one waited 0.1 s
+# more: up to 0.4-0.6 s per transaction (the 0.27.0 audit, C10).
+#
+# So a process waiting for its turn looks at the queue, `_TURN_LOOK` after it
+# lined up and every `_TURN_PATIENCE` after that. NEXT held with TURN free, and
+# still so at two more looks (`_TURN_RELOOKS`), or TURN held with the file free
+# after `_TURN_PATIENCE` as the next in line: whoever holds it does not run. It
+# gives its place up
+# (`_Place`, a descriptor of its own, whose locks go with it) and moves to a new
+# pair of locks, the next GENERATION of the queue, two bytes further on. A
+# process that finds a newer generation in use follows it there, at its next
+# turn or when the file turns out locked during one; so does, once it runs
+# again, the one that did not.
 #
 # This is only good manners, not what keeps the data safe: that is still
 # `BEGIN IMMEDIATE`. A process that does not queue (an older esuls, the sqlite3
-# shell) is met there, by `_retry_while_busy`, and a turn that does not come is
-# not waited for forever (`_TURN_PATIENCE`). The kernel frees both locks when
-# their process dies.
+# shell) is met there, by `_retry_while_busy`. The kernel frees all these locks
+# when their process dies.
 #
 # They are OFD locks, owned by the open file and not by the process: the plain
 # POSIX ones would be dropped whenever this process closes any descriptor of
@@ -2637,74 +2656,234 @@ _OFD_GETLK, _OFD_SETLK, _OFD_SETLKW = 36, 37, 38
 # How long a process goes on writing while others wait. Each change of process
 # costs ~0.5 ms or more: the new one starts from an empty page cache.
 _TURN_SECONDS = 0.010
+# The first look at the queue after lining up; and, when it finds NEXT held and
+# TURN free, how long after it the looks that confirm it come. Between two turns
+# that is so for a moment, and turns last 10 ms: looks 10 ms apart kept falling
+# on that moment (16 busy processes: a move for nothing in 2 runs of 3).
+_TURN_LOOK = 0.010
+_TURN_RELOOKS = (0.003, 0.007)
 # Without a turn for this long, try `BEGIN IMMEDIATE` all the same, and again
 # each time it passes: the process whose turn it is may be stuck between two
 # writes, with the file free.
 _TURN_PATIENCE = 0.1
 # A turn that arrives while the event loop is stuck is passed on after this.
 _TURN_ANSWER = 0.1
-# The patience left once the holder of the turn turned out not to be writing:
-# its loop stopped (`run_until_complete` per call) or busy with other work, it
-# could not hand the turn over, and every transaction elsewhere waited the
-# whole `_TURN_PATIENCE` for it: 10 a second (the 0.23.1 audit, C2).
-_TURN_IDLE_PATIENCE = 0.0
+# TURN of generation 0, where every esuls since 0.22 queues; NEXT is the byte
+# after it, and generation n is 2n bytes further on.
+_TURN_AT = 1 << 60
 
 
-def _flock(kind: str, offset: int) -> bytes:
-    """A `struct flock` on one byte; l_pid must be 0 for an OFD lock."""
-    return struct.pack("hhqqi4x", getattr(fcntl, kind), os.SEEK_SET, offset, 1, 0)
+def _flock(kind: str, offset: int, length: int = 1) -> bytes:
+    """A `struct flock`; l_pid must be 0 for an OFD lock. Length 0: to the end."""
+    return struct.pack("hhqqi4x", getattr(fcntl, kind), os.SEEK_SET, offset, length, 0)
+
+
+def _found_at(answer: bytes) -> Optional[int]:
+    """Where the lock `_OFD_GETLK` found starts; None if it found none."""
+    kind, _, start, _, _ = struct.unpack("hhqqi4x", answer)
+    return None if kind == fcntl.F_UNLCK else start
+
+
+class _Generation:
+    """The locks of one generation of the queue."""
+    __slots__ = ("number", "next_at", "take_turn", "free_turn", "take_next",
+                 "free_next", "ahead", "newer")
+
+    def __init__(self, number: int):
+        turn = _TURN_AT + 2 * number
+        self.number, self.next_at = number, turn + 1
+        self.take_turn, self.free_turn = _flock("F_WRLCK", turn), _flock("F_UNLCK", turn)
+        self.take_next = _flock("F_WRLCK", turn + 1)
+        self.free_next = _flock("F_UNLCK", turn + 1)
+        self.ahead = _flock("F_WRLCK", turn + 1, 0)     # NEXT and every newer one
+        self.newer = _flock("F_WRLCK", turn + 2, 0)
+
+
+@functools.lru_cache(maxsize=64)
+def _generation(number: int) -> _Generation:
+    return _Generation(number)
+
+
+def _generation_at(offset: int) -> int:
+    return (offset - _TURN_AT) // 2
 
 
 if _TURNS:
-    _TAKE_TURN, _FREE_TURN = _flock("F_WRLCK", 1 << 60), _flock("F_UNLCK", 1 << 60)
-    _TAKE_NEXT, _FREE_NEXT = (
-        _flock("F_WRLCK", (1 << 60) + 1), _flock("F_UNLCK", (1 << 60) + 1)
-    )
+    _TAKE_TURN, _FREE_TURN = _generation(0).take_turn, _generation(0).free_turn
+    _TAKE_NEXT, _FREE_NEXT = _generation(0).take_next, _generation(0).free_next
+
+# The newest generation this process has queued in, per file.
+_turn_generations: "dict[str, int]" = {}
+
+# Every descriptor of a -wal the queue has open. A forked child closes its
+# copies: one left open would keep the turn of a parent that died taken.
+# Reentrant: the garbage collector may close one (`_Turn._close`) in a thread
+# that is opening another.
+_turn_fds: "set[int]" = set()
+_turn_fds_guard = threading.RLock()
+
+
+def _open_turn_fd(path: str) -> Optional[int]:
+    with _turn_fds_guard:
+        try:
+            fd = os.open(path + "-wal", os.O_RDWR | os.O_CLOEXEC)
+        except OSError:
+            return None                 # not there yet, or not a WAL file
+        _turn_fds.add(fd)
+        return fd
+
+
+def _close_turn_fd(fd: int) -> None:
+    """Close it: its locks go with it."""
+    with _turn_fds_guard:
+        if fd in _turn_fds:
+            _turn_fds.discard(fd)
+            os.close(fd)
+
+
+def _detach(finalizer) -> None:
+    if finalizer is not None:
+        finalizer.detach()
+
+
+class _Place:
+    """One wait for the turn: a descriptor of its own, and a thread asleep on it.
+
+    Of its own so that it can be given up: the request asleep in the kernel
+    cannot be taken back, but whatever it gets goes with the descriptor, which
+    the thread closes as soon as it wakes.
+    """
+    __slots__ = ("fd", "gen", "future", "mutex", "answered", "has_next", "next_since",
+                 "got", "dropped", "born", "looked", "suspect", "next_try")
+
+    def __init__(self, fd: int, gen: _Generation, future: "asyncio.Future"):
+        self.fd, self.gen, self.future = fd, gen, future
+        self.mutex = threading.Lock()
+        self.answered = threading.Event()
+        self.has_next = self.got = self.dropped = False
+        self.born = self.next_since = monotonic()
+        self.looked = False
+        self.suspect = 0                # looks in a row that found the queue stuck
+        self.next_try = self.born + _TURN_PATIENCE
+
+    def next_look(self, now: float) -> float:
+        if not self.looked:
+            return self.born + _TURN_LOOK - now
+        if self.suspect:
+            return _TURN_RELOOKS[self.suspect - 1]
+        return self.next_try - now
+
+    def drop(self) -> None:
+        """Give it up: NEXT goes now, anything else when the thread wakes."""
+        with self.mutex:
+            self.dropped = True
+            if self.has_next:
+                with contextlib.suppress(OSError):
+                    fcntl.fcntl(self.fd, _OFD_SETLK, self.gen.free_next)
+
+
+def _line_up(place: _Place, loop, arrived: Callable[[_Place], None]) -> None:
+    """In a thread: sleep until the turn is ours, then tell the loop."""
+    fd, gen = place.fd, place.gen
+    got = False
+    try:
+        fcntl.fcntl(fd, _OFD_SETLKW, gen.take_next)
+        with place.mutex:
+            if place.dropped:
+                _close_turn_fd(fd)
+                return
+            place.has_next, place.next_since = True, monotonic()
+        fcntl.fcntl(fd, _OFD_SETLKW, gen.take_turn)
+        got = True
+        fcntl.fcntl(fd, _OFD_SETLK, gen.free_next)
+    except OSError as e:
+        logger.debug(f"no turn on {fd}: {e}")
+    with place.mutex:
+        place.has_next = False
+        if place.dropped:
+            _close_turn_fd(fd)
+            return
+        place.got = got
+    try:
+        loop.call_soon_threadsafe(arrived, place)
+    except RuntimeError:                # the loop is closed
+        with place.mutex:
+            place.dropped = True
+        _close_turn_fd(fd)
+        return
+    if got and not place.answered.wait(_TURN_ANSWER):
+        with place.mutex:
+            if place.answered.is_set():
+                return
+            place.got = False           # the loop is stuck: on to the next one
+            with contextlib.suppress(OSError):
+                fcntl.fcntl(fd, _OFD_SETLK, gen.free_turn)
+            if loop.is_closed():        # and nobody will close it
+                place.dropped = True
+                _close_turn_fd(fd)
+
+
+# What a look at the queue says to do (`_Turn.look`).
+_WAIT = "wait"              # go on waiting
+_AGAIN = "again"            # the place is gone: try `take()` again
+_TRY = "try"                # try `BEGIN IMMEDIATE`; if the file is free, write
+_TRY_PAST = "try past"      # the same; if the file is free, move on as well:
+                            # next in line, the turn's holder does not run
 
 
 class _Turn:
     """One event loop's place in the queue of processes writing to a file.
 
-    Every method runs on the loop, except `_line_up`.
+    Every method runs on the loop; the waiting happens in `_line_up`.
     """
-    __slots__ = ("path", "fd", "held", "since", "line", "patience", "_writer", "_close",
-                 "__weakref__")
+    __slots__ = ("path", "fd", "gen", "held", "holder", "since", "place", "_free",
+                 "_writer", "_close", "_let_go", "__weakref__")
 
     def __init__(self, path: str):
         self.path = path
         self.fd: Optional[int] = None
+        self.gen = _generation(_turn_generations.get(path, 0)) if _TURNS else None
         self.held = False
+        # The descriptor that holds the turn: `fd`, or the one of the `_Place`
+        # it came to, and how to let it go.
+        self.holder: Optional[int] = None
+        self._free: Optional[bytes] = None
+        self._let_go = None
         self.since = 0.0                # when the current turn began
-        # How long to wait for the turn before trying the file all the same:
-        # short once the holder turned out idle (`_begin_immediate`).
-        self.patience = _TURN_PATIENCE
-        self.line: "Optional[asyncio.Future]" = None    # pending while queued
+        self.place: Optional[_Place] = None     # while waiting for the turn
         self._writer: Callable[[], Optional[Engine]] = lambda: None
-        self._close: Callable[[], Any] = lambda: None
+        self._close = None
+
+    @property
+    def line(self) -> "Optional[asyncio.Future]":
+        """Pending while queued."""
+        place = self.place
+        return None if place is None else place.future
 
     def _open(self, writer: Engine) -> None:
         """(Re)open the -wal. It lives as long as the writer's connection does."""
         self.close()
-        try:
-            self.fd = os.open(self.path + "-wal", os.O_RDWR | os.O_CLOEXEC)
-        except OSError:
-            return                      # not there yet, or not a WAL file
+        fd = _open_turn_fd(self.path)
+        if fd is None:
+            return
+        self.fd = fd
         self._writer = weakref.ref(writer)
-        self._close = weakref.finalize(self, os.close, self.fd)
+        self._close = weakref.finalize(self, _close_turn_fd, fd)
         _open_turns.add(self)
 
     def close(self) -> None:
         """Let the file go, unless it is in use; then the next writer does."""
-        if self.held or self.line is not None:
+        if self.held or self.place is not None:
             return
-        self._close()
-        self.fd = None
+        if self._close is not None:
+            self._close()
+        self.fd = self._close = None
 
     def take(self, writer: Engine) -> bool:
         """Take the turn if nobody is ahead; False means `queue()` for it."""
         if self.held or not _TURNS:
             return True
-        if self.line is not None:
+        if self.place is not None:
             return False
         if self.fd is None or self._writer() is not writer:
             self._open(writer)
@@ -2713,16 +2892,21 @@ class _Turn:
         try:
             now = monotonic()
             if now - self.since > _TURN_SECONDS:
-                ahead = fcntl.fcntl(self.fd, _OFD_GETLK, _TAKE_NEXT)
-                if ahead[:2] != _FREE_NEXT[:2]:
-                    return False
+                while True:
+                    ahead = _found_at(fcntl.fcntl(self.fd, _OFD_GETLK, self.gen.ahead))
+                    if ahead is None:
+                        break
+                    if ahead <= self.gen.next_at:
+                        return False    # somebody is next
+                    # The others queue in a newer generation: there.
+                    self.move(_generation_at(ahead))
                 self.since = now
-            fcntl.fcntl(self.fd, _OFD_SETLK, _TAKE_TURN)
+            fcntl.fcntl(self.fd, _OFD_SETLK, self.gen.take_turn)
         except BlockingIOError:
             return False
         except OSError:                 # a file system without these locks
             return True
-        self.held = True
+        self.held, self.holder, self._free = True, self.fd, self.gen.free_turn
         return True
 
     def expired(self) -> bool:
@@ -2731,57 +2915,129 @@ class _Turn:
     def end(self) -> None:
         if self.held:
             self.held = False
-            with contextlib.suppress(OSError):
-                fcntl.fcntl(self.fd, _OFD_SETLK, _FREE_TURN)
+            if self.holder == self.fd:
+                with contextlib.suppress(OSError):
+                    fcntl.fcntl(self.fd, _OFD_SETLK, self._free)
+            else:
+                let_go, self._let_go = self._let_go, None
+                let_go()                # the place's descriptor, and its lock with it
+            self.holder = None
 
-    async def queue(self, lock: "_WriteLock", timeout: float) -> None:
-        """Wait for the turn, at most `timeout`; `held` tells if it came.
+    async def queue(self, lock: "_WriteLock", deadline: float) -> bool:
+        """Wait for the turn until the next look at the queue, at most until
+        `deadline` (loop time); `held` tells if it came. False: this process
+        cannot queue.
 
         A caller that gives up leaves the place in the queue to the next one.
         """
-        if self.line is None:
-            loop = asyncio.get_running_loop()
-            self.line = loop.create_future()
+        loop = asyncio.get_running_loop()
+        place = self.place
+        if place is None:
+            fd = _open_turn_fd(self.path)
+            if fd is None:
+                return False
+            place = self.place = _Place(fd, self.gen, loop.create_future())
             # Daemon: it sleeps in the kernel until another process is done,
             # and this one must be able to exit meanwhile.
             threading.Thread(
-                target=self._line_up, args=(loop, self.line, lock),
+                target=_line_up, args=(place, loop, functools.partial(self._arrived, lock)),
                 name="esuls-turn", daemon=True,
             ).start()
-        await asyncio.wait((self.line,), timeout=timeout)
+        timeout = min(place.next_look(monotonic()), deadline - loop.time())
+        await asyncio.wait((place.future,), timeout=max(0.0, timeout))
+        return True
 
-    def _line_up(self, loop, line: "asyncio.Future", lock: "_WriteLock") -> None:
-        """In a thread: sleep until the turn is ours, then tell the loop."""
-        got = False
-        try:
-            fcntl.fcntl(self.fd, _OFD_SETLKW, _TAKE_NEXT)
+    def _arrived(self, lock: "_WriteLock", place: _Place) -> None:
+        with place.mutex:
+            place.answered.set()
+            got = place.got and not place.dropped
+        if self.place is place:
+            self.place = None
+        if got and not self.held:
+            self.held, self.holder, self.since = True, place.fd, monotonic()
+            self._free = place.gen.free_turn
+            self._let_go = weakref.finalize(self, _close_turn_fd, place.fd)
+        else:
+            _close_turn_fd(place.fd)
+        _wake(place.future)
+        lock.settle()                   # whoever wanted it may have given up
+
+    def look(self, final: bool = False) -> str:
+        """While waiting for the turn: what to do about the queue. `final`: the
+        caller's deadline has passed."""
+        place = self.place
+        if place is None:
+            return _AGAIN               # it came, or it could not: take() tells
+        now = monotonic()
+        with place.mutex:
+            if place.got or place.dropped:
+                return _WAIT            # the answer is on its way
+            has_next = place.has_next
             try:
-                fcntl.fcntl(self.fd, _OFD_SETLKW, _TAKE_TURN)
-                got = True
-            finally:
-                fcntl.fcntl(self.fd, _OFD_SETLK, _FREE_NEXT)
-        except OSError as e:
-            logger.debug(f"no turn on {self.path}: {e}")
-        mutex, answered = threading.Lock(), threading.Event()
+                newer = _found_at(fcntl.fcntl(place.fd, _OFD_GETLK, place.gen.newer))
+                turn_held = _found_at(
+                    fcntl.fcntl(place.fd, _OFD_GETLK, place.gen.take_turn)) is not None
+                next_held = not has_next and _found_at(
+                    fcntl.fcntl(place.fd, _OFD_GETLK, place.gen.take_next)) is not None
+            except OSError:
+                return _TRY
+        place.looked = True
+        if newer is not None:           # the others moved on: follow them
+            self.move(_generation_at(newer))
+            return _AGAIN
+        if next_held and not turn_held and not final:
+            if place.suspect < len(_TURN_RELOOKS):
+                place.suspect += 1
+                return _WAIT            # confirmed or not by the next looks
+            logger.debug(
+                f"queue on {self.path}, generation {self.gen.number}: the next in "
+                f"line does not take the turn"
+            )
+            self.move()
+            return _AGAIN
+        place.suspect = 0
+        if has_next and not final:
+            # Patient with the turn's holder from when it had somebody next, not
+            # from when we lined up: after a long queue, the first gap between
+            # two of its transactions passed for a holder that does not run.
+            place.next_try = max(place.next_try, place.next_since + _TURN_PATIENCE)
+        if turn_held and (final or now >= place.next_try):
+            place.next_try = now + _TURN_PATIENCE
+            return _TRY_PAST if has_next else _TRY
+        if not turn_held:               # about to come: not a look per loop step
+            place.next_try = max(place.next_try, now + _TURN_LOOK)
+        return _TRY if final else _WAIT
 
-        def _arrived() -> None:
-            with mutex:
-                answered.set()
-                self.held, self.since = got, monotonic()
-            self.line = None
-            if not line.done():
-                line.set_result(None)
-            lock.settle()               # whoever wanted it may have given up
+    def drop(self) -> None:
+        """Give up the place in the queue."""
+        place, self.place = self.place, None
+        if place is not None:
+            place.drop()
 
+    def move(self, number: Optional[int] = None) -> None:
+        """Queue from now on in a newer generation: the next one, or `number`."""
+        self.end()
+        self.drop()
+        number = max(self.gen.number + 1, number or 0)
+        self.gen = _generation(number)
+        self.since = 0.0
+        if _turn_generations.get(self.path, 0) < number:
+            _turn_generations[self.path] = number
+            logger.debug(f"queue on {self.path}: generation {number}")
+
+    def newer(self) -> bool:
+        """With the turn, and the file locked: do the others queue in a newer
+        generation? If so, follow them there."""
+        if not self.held or self.fd is None:
+            return False
         try:
-            loop.call_soon_threadsafe(_arrived)
-            answered.wait(_TURN_ANSWER)
-        except RuntimeError:
-            pass                        # the loop is closed
-        with mutex:
-            if got and not answered.is_set():
-                got = False
-                fcntl.fcntl(self.fd, _OFD_SETLK, _FREE_TURN)
+            at = _found_at(fcntl.fcntl(self.fd, _OFD_GETLK, self.gen.newer))
+        except OSError:
+            return False
+        if at is None:
+            return False
+        self.move(_generation_at(at))
+        return True
 
 
 _open_turns: "weakref.WeakSet[_Turn]" = weakref.WeakSet()
@@ -2850,14 +3106,27 @@ def _refuse_if_open_in_the_parent(key: str) -> None:
 
 def _leave_turns_to_the_parent() -> None:
     """In a forked child: an inherited descriptor would keep the parent's turn
-    taken after the parent's death."""
+    taken after the parent's death. The threads asleep in the queue are not
+    in the child, and their places are the parent's."""
+    _turn_fds_guard._at_fork_reinit()
+    for fd in list(_turn_fds):
+        with contextlib.suppress(OSError):
+            os.close(fd)
+    _turn_fds.clear()
     for turn in list(_open_turns):
-        turn._close()
-        turn.fd, turn.held, turn.line = None, False, None
+        _detach(turn._close)
+        _detach(turn._let_go)
+        turn._close = turn._let_go = None
+        turn.fd, turn.held, turn.holder, turn.place = None, False, None, None
 
 
 if _TURNS:
-    os.register_at_fork(after_in_child=_leave_turns_to_the_parent)
+    # Not while a descriptor is being opened or closed: the child would close
+    # one that is not the queue's, or keep one that is.
+    os.register_at_fork(
+        before=_turn_fds_guard.acquire, after_in_parent=_turn_fds_guard.release,
+        after_in_child=_leave_turns_to_the_parent,
+    )
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_forget_the_parents_connections)
 
@@ -3142,21 +3411,32 @@ async def _begin_immediate(
     loop = asyncio.get_running_loop()
     lock = _write_lock(_db_loop_state(), str(db_path))
     turn = lock.turn
-    while not turn.take(writer):
-        await turn.queue(lock, min(turn.patience, max(0.0, deadline - loop.time())))
-        if turn.held:
-            turn.patience = _TURN_PATIENCE
-            break
+    while True:
+        while not turn.take(writer):
+            if not await turn.queue(lock, deadline):
+                break                   # it cannot queue: meet the others at BEGIN
+            if turn.held:
+                break
+            what = turn.look(loop.time() >= deadline)
+            if what is _WAIT or what is _AGAIN:
+                continue
+            try:
+                dbapi.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as e:
+                if not _is_sqlite_busy(e) or loop.time() >= deadline:
+                    raise
+                continue                # whoever holds the turn is writing
+            if what is _TRY_PAST:
+                turn.move()             # next in line, and the turn's holder idle
+            return
         try:
             dbapi.execute("BEGIN IMMEDIATE")
-        except sqlite3.OperationalError as e:
-            if not _is_sqlite_busy(e) or loop.time() >= deadline:
-                raise
-            turn.patience = _TURN_PATIENCE     # it was writing after all
-        else:
-            # The file was free: whoever holds the turn is not writing.
-            turn.patience = _TURN_IDLE_PATIENCE
             return
+        except sqlite3.OperationalError as e:
+            if not _is_sqlite_busy(e):
+                raise
+            if not turn.newer():
+                break                   # somebody who does not take turns
     await _retry_while_busy(lambda: dbapi.execute("BEGIN IMMEDIATE"), deadline)
 
 
@@ -5916,6 +6196,7 @@ class AsyncDB(Generic[SchemaType]):
             sync = _wal_syncs.pop(key, None)
             _fsync_failed.pop(key, None)
             _forget_the_disk(key)
+            lock.turn.drop()
             lock.turn.end()
             lock.thread.stop()          # idle: its jobs run under this lock
             self._drop_loop_read_conn()
