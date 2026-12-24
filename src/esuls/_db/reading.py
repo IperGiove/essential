@@ -44,6 +44,12 @@ def _ordering(order_by):
     return list(order_by)
 
 
+def _as_list(names: Optional[Union[str, List[str]]]) -> List[str]:
+    if names is None:
+        return []
+    return [names] if isinstance(names, str) else list(names)
+
+
 class _Reading:
     """The reads of an `AsyncDB`."""
 
@@ -629,98 +635,36 @@ class _Reading:
                 "count, count_distinct, sum, avg, min, max"
             )
 
-        def _as_list(v):
-            if v is None:
-                return []
-            return [v] if isinstance(v, str) else list(v)
-
         group_cols = _as_list(group_by)
-        cdist_cols = _as_list(count_distinct)
-        sum_cols = _as_list(sum)
-        avg_cols = _as_list(avg)
-        min_cols = _as_list(min)
-        max_cols = _as_list(max)
-
-        # Validate every column name against the schema whitelist.
-        for c in group_cols + cdist_cols + sum_cols + avg_cols + min_cols + max_cols:
+        wanted = {"count_distinct": _as_list(count_distinct), "sum": _as_list(sum),
+                  "avg": _as_list(avg), "min": _as_list(min), "max": _as_list(max)}
+        for c in (*group_cols, *(c for cols in wanted.values() for c in cols)):
             self._validate_column(c)
 
-        # Build projection: group columns first, then aggregates, each
-        # aliased so the result mapping has stable, predictable keys.
-        projection: list = []
-        alias_to_expr: Dict[str, Any] = {}
-        for c in group_cols:
-            col = self._table.c[c]
-            projection.append(col.label(c))
-            alias_to_expr[c] = col
-        if count:
-            expr = func.count().label("count")
-            projection.append(expr)
-            alias_to_expr["count"] = func.count()
-        for c in cdist_cols:
-            alias = f"count_distinct_{c}"
-            # NOTE: SQLite has no `COUNT(DISTINCT a, b)` form — each entry
-            # in `count_distinct` produces its own COUNT(DISTINCT col).
-            expr = func.count(func.distinct(self._grouped(c)))
-            projection.append(expr.label(alias))
-            alias_to_expr[alias] = expr
-        for kind, cols in (("sum", sum_cols), ("avg", avg_cols),
-                           ("min", min_cols), ("max", max_cols)):
+        aggregates: Dict[str, Any] = {"count": func.count()} if count else {}
+        for kind, cols in wanted.items():
             for c in cols:
-                alias = f"{kind}_{c}"
-                expr = self._aggregate_of(kind, c)
-                projection.append(expr.label(alias))
-                alias_to_expr[alias] = expr
+                aggregates[f"{kind}_{c}"] = self._aggregate_of(kind, c)
+        clash = aggregates.keys() & set(group_cols)
+        if clash:
+            raise ValueError(f"aggregate(): {sorted(clash)} would be the name of both a "
+                             f"group_by column and an aggregate in the result")
+        # The keys of the result, and of `having` and `order_by`.
+        by_alias = {**{c: self._table.c[c] for c in group_cols}, **aggregates}
 
-        stmt = select(*projection).select_from(self._table)
+        stmt = select(*(e.label(a) for a, e in by_alias.items())).select_from(self._table)
         for clause in self._build_filter_clause(filters):
             stmt = stmt.where(clause)
         for c in group_cols:
             stmt = stmt.group_by(self._grouped(c))
-
-        # HAVING: same `__op` mini-DSL, but the LHS is an aggregate alias
-        # rather than a column. Resolve via `alias_to_expr`, then dispatch
-        # through `_apply_op` so HAVING gets the full operator set
-        # (in/not_in/like/is_null/between/...), not just numeric comparators.
-        if having:
-            for key, val in having.items():
-                # The alias itself may hold "__": `sum=["price__usd"]` is
-                # "sum_price__usd", and splitting at the first "__" found
-                # "sum_price". The longest alias the key starts with, then the
-                # operator. (`max` and `min` are this method's own arguments
-                # here.)
-                alias = next(iter(sorted(
-                    (a for a in alias_to_expr if key == a or key.startswith(a + "__")),
-                    key=len, reverse=True,
-                )), None)
-                if alias is None:
-                    raise ValueError(
-                        f"having key {key!r} references unknown alias "
-                        f"{key.split('__', 1)[0]!r}; available: {sorted(alias_to_expr)}"
-                    )
-                lhs = alias_to_expr[alias]
-                op = key[len(alias) + 2:] or "eq"
-                if op not in self.OPERATOR_MAP:
-                    raise ValueError(
-                        f"having key {key!r}: unknown operator {op!r}; "
-                        f"valid: {sorted(self.OPERATOR_MAP)}"
-                    )
-                stmt = stmt.having(self._apply_op(lhs, op, val, _key_for_error=key))
-
-        # order_by accepts aliases (e.g. "count", "sum_amount") so users
-        # can sort by their aggregates. Falls back to a raw column lookup
-        # if the entry isn't an alias.
-        if order_by:
-            order_entries = [order_by] if isinstance(order_by, str) else list(order_by)
-            for entry in order_entries:
-                desc = entry.startswith("-")
-                name = entry[1:] if desc else entry
-                if name in alias_to_expr:
-                    expr = alias_to_expr[name]
-                else:
-                    expr = self._table.c[self._validate_column(name)]
-                stmt = stmt.order_by(expr.desc() if desc else expr.asc())
-
+        for key, val in (having or {}).items():
+            stmt = stmt.having(self._having(by_alias, key, val))
+        for entry in _as_list(order_by or ()):
+            name = entry.removeprefix("-")
+            expr = by_alias.get(name)           # else a column, even if not selected
+            if expr is None:
+                expr = self._table.c[self._validate_column(name)]
+            stmt = stmt.order_by(expr.desc() if entry != name else expr.asc())
         if limit is not None:
             stmt = stmt.limit(limit)
 
@@ -729,6 +673,26 @@ class _Reading:
             lambda c: [dict(row) for row in c.execute(stmt).mappings()], bounded=False,
         )
 
+    def _having(self, by_alias: Dict[str, Any], key: str, value) -> ColumnElement:
+        """A key of `having`, as a filter's, on an aggregate in place of a column."""
+        # The alias itself may hold "__": `sum=["price__usd"]` is
+        # "sum_price__usd", and splitting at the first "__" found "sum_price".
+        # The longest alias the key starts with, then the operator.
+        alias = max((a for a in by_alias if key == a or key.startswith(a + "__")),
+                    key=len, default=None)
+        if alias is None:
+            raise ValueError(
+                f"having key {key!r} references unknown alias "
+                f"{key.split('__', 1)[0]!r}; available: {sorted(by_alias)}"
+            )
+        op = key[len(alias) + 2:] or "eq"
+        if op not in self.OPERATOR_MAP:
+            raise ValueError(
+                f"having key {key!r}: unknown operator {op!r}; "
+                f"valid: {sorted(self.OPERATOR_MAP)}"
+            )
+        return self._apply_op(by_alias[alias], op, value, _key_for_error=key)
+
     def _grouped(self, name: str) -> ColumnElement:
         """The column as GROUP BY and DISTINCT must see it: 9.5 and 9.50 are
         one Decimal."""
@@ -736,13 +700,16 @@ class _Reading:
         return _decimal_ordered(col) if isinstance(col.type, _DecimalDecorator) else col
 
     def _aggregate_of(self, kind: str, name: str) -> ColumnElement:
-        """SUM / AVG / MIN / MAX of a column, typed by what they return.
+        """COUNT(DISTINCT) / SUM / AVG / MIN / MAX of a column, typed by what they
+        return.
 
         A sum is a number whatever the column holds: typed as the column, the
         sum of three True came back as True and the sum of an IntEnum column
         failed to read. A Decimal is summed and averaged in Decimal, and its
         MIN and MAX compare numbers (see `_DEC_COLLATION`).
         """
+        if kind == "count_distinct":        # SQLite has none of two columns
+            return func.count(func.distinct(self._grouped(name)))
         col = self._table.c[name]
         if isinstance(col.type, _DecimalDecorator):
             if kind == "sum":

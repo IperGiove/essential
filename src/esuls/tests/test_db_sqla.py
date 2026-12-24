@@ -960,6 +960,25 @@ async def test_aggregate_having_supports_in_operator(temp_db):
         await db.close()
 
 
+async def test_aggregate_names_in_the_result_are_one_thing_each(temp_db):
+    """A group_by column with the name of an aggregate: SQLAlchemy's "Ambiguous
+    column name" said nothing of either. A column twice is that column."""
+    @dataclass
+    class _Counted(IdModel):
+        count: int = 0
+
+    db = AsyncDB(temp_db, "counted", _Counted)
+    try:
+        for n in (1, 1, 2):
+            await db.save(_Counted(count=n))
+        with pytest.raises(ValueError, match=r"\['count'\] would be the name of both"):
+            await db.aggregate(group_by="count", count=True)
+        assert await db.aggregate(group_by=["count", "count"], max="count", order_by="count") == [
+            {"count": 1, "max_count": 1}, {"count": 2, "max_count": 2}]
+    finally:
+        await db.close()
+
+
 async def test_aggregate_having_supports_between(temp_db):
     """HAVING with __between picks rows whose aggregate falls in the range."""
     db = await _seed_rows(temp_db)

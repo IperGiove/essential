@@ -24,7 +24,7 @@ from .fsync import _started
 from .locks import _refuse_to_wait_for_itself
 from .block import _raw_conn
 from .moves import _Moves, _moves
-from .writes import _FastStmt, _NOT_NOW, _PK_BIND, _drain_writes, _try_inline_write
+from .writes import _FastStmt, _NOT_NOW, _PK_BIND, _Queued, _drain_writes, _try_inline_write
 from .models import SchemaType
 
 if TYPE_CHECKING:
@@ -205,7 +205,8 @@ class _Writing:
             _refuse_to_wait_for_itself(self._file, "a write")
         loop = asyncio.get_running_loop()
         fut = loop.create_future()
-        queue.pending.append((stmt, params, fut, loop.time() + _WRITE_LOCK_TIMEOUT, long))
+        queue.pending.append(
+            _Queued(stmt, params, fut, loop.time() + _WRITE_LOCK_TIMEOUT, long))
         if queue.task is None or queue.task.done():
             queue.task = _started(loop, _drain_writes(queue, lock))
         return await fut

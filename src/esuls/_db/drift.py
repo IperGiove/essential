@@ -3,7 +3,7 @@
 import dataclasses
 import sqlite3
 from dataclasses import fields
-from typing import Optional
+from typing import Iterator, Optional
 
 from loguru import logger
 from sqlalchemy import Boolean, CheckConstraint, Column, UniqueConstraint, text
@@ -19,6 +19,16 @@ from .tables import (
     _change_default, _checks_in, _clash_free_name, _or_null, _sql_literal, _sql_tokens,
 )
 from .old_json import _from_old_json
+
+
+# Constraints SQLite adds to an existing table only by rebuilding it:
+# declared since, they were never enforced, and nothing said so, not
+# even with strict_schema=True.
+_REBUILD = (
+    "SQLite changes it only by rebuilding the table, in a migration "
+    "(create the new table, copy, drop, rename: esuls turns foreign "
+    "keys off while migrations run)"
+)
 
 
 class _Drift:
@@ -247,28 +257,41 @@ class _Drift:
         Each is `logger.warning` by default; with `strict_schema=True`,
         the first issue is raised as `RuntimeError` to stop the world.
         """
-        issues = list(issues or ())
+        live = {row[1].lower(): row for row in conn.execute(
+            text(f'PRAGMA table_info("{self.table_name}")')).fetchall()}
+        issues = [
+            *(issues or ()),
+            *self._drift_of_types(conn, live, retrofit_names),
+            *self._drift_of_primary_key(live),
+            *self._drift_of_foreign_keys(conn),
+            *self._drift_of_not_null(live, retrofit_names),
+            *self._orphan_columns(live),
+        ]
+        for msg in issues:
+            logger.warning(f"schema drift: {msg}")
+        if issues and self.strict_schema:
+            raise RuntimeError(
+                f"strict_schema=True: {len(issues)} schema drift issue(s) "
+                f"on {self.table_name}. See warnings above."
+            )
 
-        info = conn.execute(
-            text(f'PRAGMA table_info("{self.table_name}")')
-        )
-        live_by_name = {row[1].lower(): row for row in info.fetchall()}
-        declared_by_name = {c.name: c for c in self._table.columns}
-        # Dataclass field metadata is the source of truth for `required` —
-        # SQLA Column doesn't carry that flag forward, so we look it up here.
-        dataclass_field_meta = {
-            f.name: f.metadata for f in fields(self.schema_class)
-        }
+    # Each gives the issues it finds. `live`: the table's columns as PRAGMA
+    # table_info has them, by name in lower case.
 
-        for name, col in declared_by_name.items():
+    def _drift_of_types(
+        self, conn: Connection, live: dict, retrofit_names: "set[str]",
+    ) -> "Iterator[str]":
+        # The dataclass says what is `required`: a Column does not carry it.
+        required = {f.name: f.metadata.get("required") for f in fields(self.schema_class)}
+        for name, col in self._table.columns.items():
             declared_ddl = col.type.compile(dialect=conn.dialect)
-            live_row = live_by_name.get(name.lower())
+            live_row = live.get(name.lower())
             if live_row is None:
                 continue  # should not happen post-retrofit
             live_type = (live_row[2] or "")
             live_text = _normalise_sql_type(live_type) == "TEXT"
-            if name in retrofit_names and dataclass_field_meta.get(name, {}).get("required", False):
-                issues.append(
+            if name in retrofit_names and required.get(name):
+                yield (
                     f"column {self.table_name}.{name}: retrofitted via "
                     f"ALTER TABLE ADD COLUMN but declared required=True. "
                     f"SQLite cannot enforce NOT NULL on retrofitted columns; "
@@ -299,7 +322,7 @@ class _Drift:
                 and _normalise_sql_type(live_type) != "TEXT"
                 and not _types_equivalent(live_type, declared_ddl)
             ):
-                issues.append(
+                yield (
                     f"column {self.table_name}.{name}: Decimal in a {live_type} "
                     f"column. SQLite stores a number there, not the text: past "
                     f"~15 significant digits Decimals come back changed "
@@ -308,30 +331,24 @@ class _Drift:
                 )
                 continue
             if live_type and declared_ddl and not _types_equivalent(live_type, declared_ddl):
-                issues.append(
+                yield (
                     f"column {self.table_name}.{name}: type drift "
                     f"(DB declared {live_type!r}, schema would declare {declared_ddl!r}). "
                     f"SQLite is dynamically typed so reads may still work, "
                     f"but writes can store values the schema can't decode."
                 )
 
-        live_pk = [r[1].lower() for r in sorted(live_by_name.values(), key=lambda r: r[5]) if r[5]]
+    def _drift_of_primary_key(self, live: dict) -> "Iterator[str]":
+        live_pk = [r[1].lower() for r in sorted(live.values(), key=lambda r: r[5]) if r[5]]
         declared_pk = [c.name.lower() for c in self._table.primary_key]
         if sorted(live_pk) != sorted(declared_pk):
-            issues.append(
+            yield (
                 f"table {self.table_name}: primary key ({', '.join(declared_pk)}) declared, "
                 f"({', '.join(live_pk) or 'none'}) in the table: save() needs it. SQLite "
                 f"changes it only by rebuilding the table, in a migration."
             )
 
-        # Constraints SQLite adds to an existing table only by rebuilding it:
-        # declared since, they were never enforced, and nothing said so, not
-        # even with strict_schema=True.
-        rebuild = (
-            "SQLite changes it only by rebuilding the table, in a migration "
-            "(create the new table, copy, drop, rename: esuls turns foreign "
-            "keys off while migrations run)"
-        )
+    def _drift_of_foreign_keys(self, conn: Connection) -> "Iterator[str]":
         live_fks = {
             (r[3], r[2], r[4], (r[6] or "NO ACTION").upper())
             for r in conn.execute(
@@ -345,46 +362,41 @@ class _Drift:
                     (col.name, target_table, target_col, (fk.ondelete or "NO ACTION").upper())
                 )
         for col_name, target_table, target_col, on_delete in sorted(declared_fks - live_fks):
-            issues.append(
+            yield (
                 f"column {self.table_name}.{col_name}: foreign key to "
                 f"{target_table}.{target_col} (ON DELETE {on_delete}) declared but "
-                f"not in the table, so not enforced. {rebuild}."
+                f"not in the table, so not enforced. {_REBUILD}."
             )
         for col_name, target_table, target_col, on_delete in sorted(live_fks - declared_fks):
-            issues.append(
+            yield (
                 f"column {self.table_name}.{col_name}: the table has a foreign key "
                 f"to {target_table}.{target_col} (ON DELETE {on_delete}) the "
-                f"dataclass does not declare. {rebuild}."
+                f"dataclass does not declare. {_REBUILD}."
             )
-        for name, col in declared_by_name.items():
-            live_row = live_by_name.get(name.lower())
+
+    def _drift_of_not_null(self, live: dict, retrofit_names: "set[str]") -> "Iterator[str]":
+        for name, col in self._table.columns.items():
+            live_row = live.get(name.lower())
             if live_row is None or col.primary_key or name in retrofit_names:
                 continue
             if live_row[3] and col.info.get("esuls_was_required"):
                 logger.warning(
                     f"column {self.table_name}.{name}: declared by an alias that allows None; "
-                    f"esuls up to 0.30.0 made it NOT NULL, so None is refused. {rebuild}."
+                    f"esuls up to 0.30.0 made it NOT NULL, so None is refused. {_REBUILD}."
                 )
             elif bool(live_row[3]) != (not col.nullable):
                 want = "NOT NULL" if not col.nullable else "nullable"
-                issues.append(
+                yield (
                     f"column {self.table_name}.{name}: declared {want}, the table "
-                    f"has it {'NOT NULL' if live_row[3] else 'nullable'}. {rebuild}."
+                    f"has it {'NOT NULL' if live_row[3] else 'nullable'}. {_REBUILD}."
                 )
 
-        known = {name.lower() for name in declared_by_name}
-        for name in (row[1] for row in live_by_name.values()):
+    def _orphan_columns(self, live: dict) -> "Iterator[str]":
+        known = {c.name.lower() for c in self._table.columns}
+        for name in (row[1] for row in live.values()):
             if name.lower() not in known:
-                issues.append(
+                yield (
                     f"column {self.table_name}.{name}: present in DB but not "
                     f"on {self.schema_class.__name__}. Either drop it via a "
                     f"migration or add the field to the dataclass."
                 )
-
-        for msg in issues:
-            logger.warning(f"schema drift: {msg}")
-        if issues and self.strict_schema:
-            raise RuntimeError(
-                f"strict_schema=True: {len(issues)} schema drift issue(s) "
-                f"on {self.table_name}. See warnings above."
-            )

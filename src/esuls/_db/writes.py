@@ -4,9 +4,10 @@ groups.
 import asyncio
 import collections
 import functools
+import itertools
 import sqlite3
 from time import monotonic
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+from typing import Any, Dict, List, NamedTuple, Optional, TYPE_CHECKING
 
 from sqlalchemy.sql import operators as sa_operators
 
@@ -245,14 +246,44 @@ def _inline_write(file: "_File", writer: "_Writer", dbapi, stmt: _FastStmt, para
 _MAX_GROUP = 256
 
 
+class _Queued(NamedTuple):
+    """A point write waiting for its group."""
+    stmt: _FastStmt
+    params: tuple
+    fut: asyncio.Future             # its caller's: the rowcount, or the error
+    deadline: float                 # on the loop's clock
+    long: bool                      # its group runs in the writer's thread
+
+
 class _WriteQueue:
     """Point writes waiting for one database file, in one event loop."""
     __slots__ = ("pending", "task", "timer")
 
-    def __init__(self, pending: "collections.deque[tuple[_FastStmt, tuple, asyncio.Future]]"):
+    def __init__(self, pending: "collections.deque[_Queued]"):
         self.pending = pending          # the `_WriteLock`'s, which looks at it
         self.task: "Optional[asyncio.Task]" = None
         self.timer: "Optional[asyncio.TimerHandle]" = None
+
+    def fill(self, batch: "list[_Queued]", now: float = 0.0) -> None:
+        """Move to `batch` as many writes as a group takes. Not those whose caller
+        gave up; those whose deadline is before `now` fail."""
+        while self.pending and len(batch) < _MAX_GROUP:
+            item = self.pending.popleft()
+            if item.fut.done():
+                continue
+            if item.deadline <= now:
+                item.fut.set_exception(_locked_out())
+                continue
+            batch.append(item)
+
+    def put_back(self, items: "list[_Queued]") -> None:
+        """To run before those queued since."""
+        self.pending.extendleft(reversed(items))
+
+    def stop_timer(self) -> None:
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
 
 
 def _expire_at_deadline(queue: _WriteQueue, loop) -> None:
@@ -262,11 +293,11 @@ def _expire_at_deadline(queue: _WriteQueue, loop) -> None:
     now = loop.time()
     at = now + _WRITE_LOCK_TIMEOUT      # nothing queued later ends before
     for item in queue.pending:
-        if not item[2].done():
-            if item[3] > now:
-                at = item[3]
+        if not item.fut.done():
+            if item.deadline > now:
+                at = item.deadline
                 break
-            item[2].set_exception(_locked_out())
+            item.fut.set_exception(_locked_out())
     queue.timer = loop.call_at(at, _expire_at_deadline, queue, loop)
 
 
@@ -311,7 +342,7 @@ def _run_group(dbapi, batch: list) -> list:
         dbapi.commit()
     except Exception as e:
         _rollback_quietly(dbapi)
-        dialect = batch[0][0].dialect
+        dialect = batch[0].stmt.dialect
         return [
             (None, own if own is not None else _wrap_db_error(e, "COMMIT", None, dialect))
             for _, own in outcomes
@@ -327,8 +358,8 @@ def _settle_when_durable(batch: list, outcomes: list, ticket: "asyncio.Future") 
     """`_settle`, once the fsync covering the group's COMMIT has run."""
     if ticket.cancelled():
         for item in batch:
-            if not item[2].done():
-                item[2].cancel()
+            if not item.fut.done():
+                item.fut.cancel()
         return
     error = ticket.exception()
     if error is not None:
@@ -337,13 +368,45 @@ def _settle_when_durable(batch: list, outcomes: list, ticket: "asyncio.Future") 
 
 
 def _settle(batch: list, outcomes: list) -> None:
-    for (_, _, fut, *_), (result, error) in zip(batch, outcomes):
+    for item, (result, error) in zip(batch, outcomes):
+        fut = item.fut
         if fut.done():                 # its caller was cancelled meanwhile
             continue
         if error is None:
             fut.set_result(result)
         else:
             fut.set_exception(error)
+
+
+def _fail_group(queue: _WriteQueue, batch: list, error: Exception, now: float) -> None:
+    """The group's transaction did not begin. When the file was locked, only the
+    writes whose deadline has come have waited enough."""
+    if "database is locked" in str(error):
+        queue.put_back([i for i in batch if i.deadline > now and not i.fut.done()])
+        batch = [i for i in batch if i.deadline <= now]
+    _settle(batch, [(None, error)] * len(batch))
+
+
+async def _commit_group(lock: _WriteLock, writer: _Writer, dbapi, batch: list) -> tuple:
+    """`_run_group`, on the loop or in the writer's thread: its outcomes, and
+    whether this task was cancelled meanwhile."""
+    file, cancelled = lock.file, False
+    try:
+        if writer.durable or _commits_off_loop(file) or any(item.long for item in batch):
+            fut = lock.thread.submit(functools.partial(_timed, file, _run_group, dbapi, batch))
+            cancelled = await _wait_out(fut)
+            return fut.result(), cancelled
+        t0 = monotonic()
+        outcomes = _run_group(dbapi, batch)
+        _note_write_time(file, monotonic() - t0)
+        return outcomes, cancelled
+    except Exception as e:
+        _rollback_quietly(dbapi)
+        error = _wrap_db_error(e, None, None, writer.dialect)
+        return [(None, error)] * len(batch), cancelled
+    except BaseException:               # Ctrl-C
+        _rollback_quietly(dbapi)
+        raise
 
 
 async def _drain_writes(queue: _WriteQueue, lock: _WriteLock) -> None:
@@ -356,43 +419,25 @@ async def _drain_writes(queue: _WriteQueue, lock: _WriteLock) -> None:
     database has not).
     """
     file, loop = lock.file, asyncio.get_running_loop()
-    batch: list = []
+    batch: "list[_Queued]" = []
     try:
         while queue.pending:
             if lock.locked() or lock.waiting or lock.baton.taken_by_another(lock):
                 _expire_at_deadline(queue, loop)
             async with lock:
-                if queue.timer is not None:
-                    queue.timer.cancel()
-                    queue.timer = None
+                queue.stop_timer()
                 batch = []
-                now = loop.time()
-                while queue.pending and len(batch) < _MAX_GROUP:
-                    item = queue.pending.popleft()
-                    if item[2].done():
-                        continue
-                    if item[3] <= now:          # waited its 30 s already
-                        item[2].set_exception(_locked_out())
-                        continue
-                    batch.append(item)
+                queue.fill(batch, loop.time())
                 if not batch:
                     continue
                 try:
                     # Until the first deadline: with the last, the oldest write
-                    # waited up to twice its 30 s. The others go back in the
-                    # queue.
+                    # waited up to twice its 30 s.
                     writer, dbapi = await _open_write(
-                        file, min(item[3] for item in batch)
+                        file, min(item.deadline for item in batch)
                     )
                 except Exception as e:
-                    now = loop.time()
-                    if "database is locked" in str(e):
-                        later = [item for item in batch if item[3] > now and not item[2].done()]
-                        _settle([i for i in batch if i not in later],
-                                [(None, e)] * (len(batch) - len(later)))
-                        queue.pending.extendleft(reversed(later))
-                    else:
-                        _settle(batch, [(None, e)] * len(batch))
+                    _fail_group(queue, batch, e, loop.time())
                     batch = []
                     continue
                 # Again, now that the lock is ours: the wait for it can be long,
@@ -400,40 +445,17 @@ async def _drain_writes(queue: _WriteQueue, lock: _WriteLock) -> None:
                 # was queued meanwhile joins the group: a write that came a
                 # step of the loop later (`_YIELD_EVERY`) made a COMMIT of its
                 # own.
-                batch = [item for item in batch if not item[2].done()]
-                while queue.pending and len(batch) < _MAX_GROUP:
-                    item = queue.pending.popleft()
-                    if not item[2].done():
-                        batch.append(item)
+                batch = [item for item in batch if not item.fut.done()]
+                queue.fill(batch)
                 if not batch:
                     _rollback_quietly(dbapi)
                     continue
-                cancelled = False
-                try:
-                    if (writer.durable or _commits_off_loop(file)
-                            or any(item[4] for item in batch)):
-                        fut = lock.thread.submit(
-                            functools.partial(_timed, file, _run_group, dbapi, batch)
-                        )
-                        cancelled = await _wait_out(fut)
-                        outcomes = fut.result()
-                    else:
-                        t0 = monotonic()
-                        outcomes = _run_group(dbapi, batch)
-                        _note_write_time(file, monotonic() - t0)
-                except Exception as e:
-                    _rollback_quietly(dbapi)
-                    err = _wrap_db_error(e, None, None, writer.dialect)
-                    outcomes = [(None, err)] * len(batch)
-                except BaseException:   # Ctrl-C
-                    _rollback_quietly(dbapi)
-                    raise
-                if any(out[1] is _REQUEUED for out in outcomes):
-                    queue.pending.extendleft(reversed(
-                        [item for item, out in zip(batch, outcomes) if out[1] is _REQUEUED]))
-                    kept = [(item, out) for item, out in zip(batch, outcomes)
-                            if out[1] is not _REQUEUED]
-                    batch, outcomes = [k[0] for k in kept], [k[1] for k in kept]
+                outcomes, cancelled = await _commit_group(lock, writer, dbapi, batch)
+                if any(error is _REQUEUED for _, error in outcomes):
+                    done = [error is not _REQUEUED for _, error in outcomes]
+                    queue.put_back([item for item, ran in zip(batch, done) if not ran])
+                    batch = list(itertools.compress(batch, done))
+                    outcomes = list(itertools.compress(outcomes, done))
                 _after_commit(file, dbapi)
                 if writer.shares_fsync:
                     # Committed, not yet durable: the callers hear back after the
@@ -448,19 +470,17 @@ async def _drain_writes(queue: _WriteQueue, lock: _WriteLock) -> None:
                     raise asyncio.CancelledError()
     except BaseException as e:
         # Loop shutting down, or a bug: never leave a caller waiting forever.
-        for _, _, fut, *_ in [*batch, *queue.pending]:
-            if fut.done():
+        for item in (*batch, *queue.pending):
+            if item.fut.done():
                 continue
             if isinstance(e, Exception):
-                fut.set_exception(e)
+                item.fut.set_exception(e)
             else:
-                fut.cancel()
+                item.fut.cancel()
         queue.pending.clear()
         if not isinstance(e, Exception):
             raise                       # else its callers have it; nobody awaits this task
     finally:
-        if queue.timer is not None:
-            queue.timer.cancel()
-            queue.timer = None
+        queue.stop_timer()
         queue.task = None
         lock.settle()

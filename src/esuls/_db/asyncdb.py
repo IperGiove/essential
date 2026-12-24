@@ -44,6 +44,64 @@ def _init_takes(cls) -> Optional[tuple]:
     return tuple(p.name for p in params)
 
 
+def _row_makers(cls, names: tuple) -> "tuple[Callable, Callable]":
+    """`make(mapping)` and `make_row(*values)`, the values in the order of `names`."""
+    # The fields `__init__` takes, then the others (`field(init=False)`): passing
+    # them made every read of the table fail.
+    later = {f.name for f in fields(cls) if not f.init}
+
+    def make(row):
+        obj = cls(**{k: v for k, v in row.items() if k not in later})
+        for k in later:
+            if k in row:
+                object.__setattr__(obj, k, row[k])
+        return obj
+
+    if not later:
+        # Without a dict, when the dataclass takes its fields in that order.
+        if _init_takes(cls) == names:
+            return (lambda row: cls(**row)), cls
+        make = lambda row: cls(**row)           # noqa: E731
+    return make, lambda *values: make(dict(zip(names, values)))
+
+
+def _columns_with_index(table) -> "tuple[set[str], set[str], set[str]]":
+    """The columns a query can be bounded by, the primary key and those declared
+    `index` or `unique`; among them, those where a value is in one row at most;
+    and those whose index gives the order."""
+    # Not a Decimal one: it is compared by number, and its index by text cannot
+    # serve that (see `_DEC_COLLATION`).
+    served = {c.name for c in table.columns if not isinstance(c.type, _DecimalDecorator)}
+    pk = {c.name for c in table.primary_key}
+    unique = {c.name for c in table.columns if c.unique} | {
+        ix.columns[0].name for ix in table.indexes if ix.unique and len(ix.columns) == 1}
+    indexed = pk | unique | {c.name for ix in table.indexes for c in ix.columns}
+    if len(pk) == 1:
+        unique |= pk
+    # Not the numbers of an Enum kept as text, sorted by CAST.
+    by_cast = {c.name for c in table.columns if getattr(c.type, "text_column", False)}
+    return indexed & served, unique & served, (indexed & served) - by_cast
+
+
+def _database_path(db_path: Union[str, Path]) -> Path:
+    if str(db_path) in ("", ":memory:") or str(db_path).startswith("file:"):
+        # Every AsyncDB on a file shares its connections, and a :memory:
+        # database is one per connection; ":memory:" was a file of that
+        # name in the working directory.
+        raise ValueError(
+            f"db_path={str(db_path)!r}: AsyncDB needs a file path; for a "
+            f"throwaway database use a file in a temporary directory"
+        )
+    return Path(db_path).expanduser().resolve()
+
+
+def _synchronous_mode(value) -> str:
+    mode = str(value).upper()
+    if mode not in _SYNCHRONOUS_MODES:
+        raise ValueError(f"synchronous={mode!r}: expected one of {_SYNCHRONOUS_MODES}")
+    return mode
+
+
 class AsyncDB(
     _Filters, _StoredValues, _Drift, _Schema, _Lifecycle, _Transactions, _Reading, _Writing,
     Generic[SchemaType],
@@ -99,21 +157,8 @@ class AsyncDB(
         if not is_dataclass(schema_class):
             raise TypeError(f"Schema must be a dataclass, got {schema_class}")
         if synchronous is not None:
-            synchronous = str(synchronous).upper()
-            if synchronous not in _SYNCHRONOUS_MODES:
-                raise ValueError(
-                    f"synchronous={synchronous!r}: expected one of {_SYNCHRONOUS_MODES}"
-                )
-
-        if str(db_path) in ("", ":memory:") or str(db_path).startswith("file:"):
-            # Every AsyncDB on a file shares its connections, and a :memory:
-            # database is one per connection; ":memory:" was a file of that
-            # name in the working directory.
-            raise ValueError(
-                f"db_path={str(db_path)!r}: AsyncDB needs a file path; for a "
-                f"throwaway database use a file in a temporary directory"
-            )
-        self.db_path = Path(db_path).expanduser().resolve()
+            synchronous = _synchronous_mode(synchronous)
+        self.db_path = _database_path(db_path)
         self._path_str = str(self.db_path)
         self._file = _file_at(self._path_str)
         if synchronous is not None:
@@ -155,7 +200,6 @@ class AsyncDB(
         # Of the class, not of its name: a second `Order` from another module,
         # or the same with strict_schema, found the table "ready" and was never
         # checked against it.
-        self._last_moves = _UNKNOWN_MOVES
         self._db_key = (self.table_name, _class_number(schema_class), strict_schema)
 
         # Build the SQLA Table synchronously — pure-Python, no I/O. The
@@ -172,6 +216,7 @@ class AsyncDB(
         self._schema_ready = False
         # The background rewrite of dates stored in another zone, if started.
         self._datetimes_fixed: "Optional[asyncio.Task]" = None
+        self._last_moves = _UNKNOWN_MOVES
         # Point-write statements compiled once per shape (see `_FastStmt`).
         self._fast_cache: Dict[tuple, _FastStmt] = {}
         self._keyword_columns = bool(self._valid_columns & {"max_retries", "conn"})
@@ -188,27 +233,10 @@ class AsyncDB(
             isinstance(getattr(self._table.c.get(n), "type", None), _UTCDateTimeDecorator)
             for n in ("created_at", "updated_at")
         )
-        # Rows are built with the fields `__init__` takes; the others
-        # (`field(init=False)`) set afterwards: passing them made every read
-        # of the table fail.
-        later = {f.name for f in fields(schema_class) if not f.init}
-        if later:
-            def _make(row, _cls=schema_class, _later=later):
-                obj = _cls(**{k: v for k, v in row.items() if k not in _later})
-                for k in _later:
-                    if k in row:
-                        object.__setattr__(obj, k, row[k])
-                return obj
-            self._make = _make
-        else:
-            self._make = lambda row, _cls=schema_class: _cls(**row)
-        # A whole row, in the table's column order, as an object: positionally
-        # when the dataclass takes its fields in that order, without a dict.
-        names = tuple(c.name for c in self._table.columns)
-        if not later and _init_takes(schema_class) == names:
-            self._make_row = schema_class
-        else:
-            self._make_row = lambda *r, _k=names, _m=self._make: _m(dict(zip(_k, r)))
+        # A row as an object: from a mapping, and from its values in the order of
+        # the table's columns.
+        self._make, self._make_row = _row_makers(
+            schema_class, tuple(c.name for c in self._table.columns))
         # The compiled reads `find()` took, by the shape of its arguments.
         self._find_plans: Dict[tuple, Any] = {}
         self._by_id: Optional[_FastRead] = None
@@ -220,35 +248,10 @@ class AsyncDB(
             c.name: c.type.coerce for c in self._table.columns
             if isinstance(c.type, (_EnumDecorator, _UUIDDecorator))
         }
-        # Columns a query can be BOUNDED by: the primary key and anything
-        # declared `index` or `unique`. `_bounded()` reads this to decide
-        # whether a read runs inline or goes to a thread.
-        self._indexed_columns: set[str] = {c.name for c in self._table.primary_key}
-        for _idx in self._table.indexes:
-            self._indexed_columns.update(c.name for c in _idx.columns)
-        self._indexed_columns.update(
-            c.name for c in self._table.columns if c.unique or c.primary_key
-        )
-        # Not a Decimal one: it is compared by number, and its index by text
-        # cannot serve that (see `_DEC_COLLATION`).
-        self._indexed_columns.difference_update(
-            c.name for c in self._table.columns if isinstance(c.type, _DecimalDecorator)
-        )
-        # Those where a value is in one row at most.
-        pk = [c.name for c in self._table.primary_key]
-        self._unique_columns: set[str] = set(pk) if len(pk) == 1 else set()
-        self._unique_columns.update(c.name for c in self._table.columns if c.unique)
-        self._unique_columns.update(
-            ix.columns[0].name for ix in self._table.indexes
-            if ix.unique and len(ix.columns) == 1
-        )
-        self._unique_columns &= self._indexed_columns
-        # Those whose index gives the order: not the numbers of an Enum kept as
-        # text, sorted by CAST.
-        self._sorted_columns: set[str] = {
-            c.name for c in self._table.columns if c.name in self._indexed_columns
-            and not getattr(c.type, "text_column", False)
-        }
+        # What `_bounded()` reads to decide whether a read runs inline or goes to
+        # a thread.
+        self._indexed_columns, self._unique_columns, self._sorted_columns = (
+            _columns_with_index(self._table))
 
     # ──────────────── engines + write lock ────────────────
 

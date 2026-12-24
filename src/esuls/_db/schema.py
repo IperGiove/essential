@@ -289,91 +289,24 @@ class _Schema:
         orphan columns) as warnings — or as `RuntimeError` when
         `strict_schema=True`.
         """
-        result = conn.execute(
+        table_exists = conn.execute(
             text("SELECT name FROM sqlite_master WHERE type='table' "
                  "AND name=:n COLLATE NOCASE"),        # as SQLite looks it up
             {"n": self.table_name},
-        )
-        table_exists = result.fetchone() is not None
-
-        # Whether the DATABASE is new, which is a different question from
-        # whether this TABLE is new — and the distinction decides whether the
-        # migration pointer may be leap-frogged below. Read BEFORE create_all,
-        # because create_all is what stops it from being empty.
-        db_is_empty = not table_exists and conn.execute(text(
-            "SELECT 1 FROM sqlite_master WHERE type='table' "
-            "AND name NOT LIKE 'sqlite_%' LIMIT 1"
-        )).fetchone() is None
-
+        ).fetchone() is not None
         if not table_exists:
-            # Fresh table — create_all handles columns and indexes in one shot.
-            #
-            # It runs over the WHOLE shared MetaData (every table declared on
-            # this file), not just this one, and that is deliberate: SQLAlchemy
-            # emits CREATE TABLE in foreign-key dependency order, so a child
-            # declared before its parent still lands after it. Restricting it to
-            # `tables=[self._table]` would create a child whose parent table does
-            # not exist yet, and with `foreign_keys=ON` the failure would surface
-            # much later, as "no such table" on the first INSERT.
-            #
-            # `checkfirst` (the default) makes the sibling creations no-ops once
-            # they exist, so this stays idempotent.
-            self._own_the_declaration()
-            _unclash_index_names(conn, self._metadata)
-            new = [t for t in self._tables_needed() if conn.exec_driver_sql(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (t.name,)
-            ).first() is None]
-            listed = _has_old_json_list(conn)
-            if not listed and any(_aliases_of(t) for t in new):
-                _list_old_json(conn)        # before they are there: they hold no JSON
-            elif listed:
-                conn.exec_driver_sql(
-                    f'DELETE FROM "{_OLD_JSON}" WHERE tbl = ?', [(t.name,) for t in new])
-            try:
-                # This table and those it refers to, parents first; not every
-                # table of the file: a sibling was made from whatever
-                # declaration of it was constructed last, a read model without
-                # the model's CHECK and UNIQUE. Each table is made at its own
-                # first use.
-                self._metadata.create_all(conn, tables=self._tables_needed())
-            except sa_exc.NoReferencedTableError as e:
-                raise sa_exc.NoReferencedTableError(
-                    f"{e.args[0] if e.args else e}\n\n"
-                    f"esuls: {self.table_name!r} declares a foreign key to a table "
-                    f"that has no AsyncDB on {self.db_path}. A FK is resolved "
-                    f"against the other AsyncDBs declared for the SAME file, so "
-                    f"the module defining the referenced model must be imported "
-                    f"before this one is first used — and both must point at "
-                    f"{self.db_path}, since SQLite cannot reference across files.",
-                    e.table_name,
-                ) from e
+            # Read before the table is made, which is what ends it.
+            db_is_empty = conn.execute(text(
+                "SELECT 1 FROM sqlite_master WHERE type='table' "
+                "AND name NOT LIKE 'sqlite_%' LIMIT 1"
+            )).fetchone() is None
+            self._create_table(conn)
             if db_is_empty:
-                # Fresh DATABASE: the dataclass-driven schema is by definition
-                # "at the latest version", so leap-frog `PRAGMA user_version` to
-                # the max declared migration. Otherwise the next start would try
-                # to re-apply migrations that already match the live schema
-                # (typically ALTER ADD COLUMN of a column the dataclass already
-                # declared).
-                if self.migrations_dir.is_dir():
-                    migs = _discover_migrations(self.migrations_dir)
-                    if migs:
-                        max_version = migs[-1].version
-                        conn.execute(
-                            text(f"PRAGMA user_version = {int(max_version)}")
-                        )
-                return
-
-            # A NEW TABLE in an EXISTING database, which must NOT leap-frog.
-            # `user_version` is a property of the DATABASE while "is it new?" was
-            # asked about one TABLE, so leap-frogging here would burn the pending
-            # migrations of every OTHER table in the file — and burn them
-            # silently: nothing fails, the migration simply never runs and
-            # `user_version` is already past it, so it never runs again either.
-            # Adding a table to a live schema is one of the most ordinary things
-            # a project does, which is what made this quiet.
-            #
-            # The pending ones have run already, before this init and in a
-            # transaction of their own (`_run_migrations`).
+                self._leap_frog_migrations(conn)
+            # Not for a new TABLE in an existing database: `user_version` is the
+            # DATABASE's, and the pending migrations of every other table in the
+            # file would never run, with nothing to say so. (They have run by now,
+            # in a transaction of their own: `_run_migrations`.)
             return
 
         # Existing table — retrofit missing columns. SQLite's ADD COLUMN
@@ -391,18 +324,7 @@ class _Schema:
             declared = list(self._metadata.tables.values())
         await _own_thread_to_the_end(_settle_old_json, conn, self._table, declared)
         self._settle_json_defaults(conn, {row[1].lower(): row[4] for row in columns})
-        retrofit_names: set[str] = set()
-        for col in self._table.columns:
-            if col.name.lower() in existing:        # as SQLite compares them
-                continue
-            type_ddl = col.type.compile(dialect=conn.dialect)
-            # Not through text(): a default with ":name" in it was a missing
-            # parameter, and the table could not be opened.
-            conn.exec_driver_sql(
-                f'ALTER TABLE "{self.table_name}" '
-                f'ADD COLUMN "{col.name}" {type_ddl}{self._default_sql(col, conn.dialect)}'
-            )
-            retrofit_names.add(col.name)
+        retrofit_names = self._add_missing_columns(conn, existing)
         # Pick up any index declared since the table was created. NOT
         # `metadata.create_all`: with checkfirst it skips an existing table
         # WHOLESALE, indexes included, so a `metadata={"unique": True}` added to
@@ -416,6 +338,64 @@ class _Schema:
 
         # Drift detection: surface mismatches the retrofit cannot fix.
         await self._check_schema_drift(conn, retrofit_names, await self._ensure_checks(conn))
+
+    def _create_table(self, conn: Connection) -> None:
+        """The table with its indexes, and those it refers to, parents first
+        (`create_all` orders them, and leaves alone the ones already there): of a
+        child made without its parent the first INSERT said "no such table"."""
+        self._own_the_declaration()
+        _unclash_index_names(conn, self._metadata)
+        new = [t for t in self._tables_needed() if conn.exec_driver_sql(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (t.name,)
+        ).first() is None]
+        listed = _has_old_json_list(conn)
+        if not listed and any(_aliases_of(t) for t in new):
+            _list_old_json(conn)        # before they are there: they hold no JSON
+        elif listed:
+            conn.exec_driver_sql(
+                f'DELETE FROM "{_OLD_JSON}" WHERE tbl = ?', [(t.name,) for t in new])
+        try:
+            # Not every table of the file: a sibling was made from whatever
+            # declaration of it was constructed last, a read model without
+            # the model's CHECK and UNIQUE. Each table is made at its own
+            # first use.
+            self._metadata.create_all(conn, tables=self._tables_needed())
+        except sa_exc.NoReferencedTableError as e:
+            raise sa_exc.NoReferencedTableError(
+                f"{e.args[0] if e.args else e}\n\n"
+                f"esuls: {self.table_name!r} declares a foreign key to a table "
+                f"that has no AsyncDB on {self.db_path}. A FK is resolved "
+                f"against the other AsyncDBs declared for the SAME file, so "
+                f"the module defining the referenced model must be imported "
+                f"before this one is first used — and both must point at "
+                f"{self.db_path}, since SQLite cannot reference across files.",
+                e.table_name,
+            ) from e
+
+    def _leap_frog_migrations(self, conn: Connection) -> None:
+        """In a new database the schema is at the latest version already:
+        `user_version` says so, or the next start would apply migrations that
+        match it (typically ADD COLUMN of a column the dataclass declares)."""
+        if self.migrations_dir.is_dir():
+            migs = _discover_migrations(self.migrations_dir)
+            if migs:
+                conn.execute(text(f"PRAGMA user_version = {int(migs[-1].version)}"))
+
+    def _add_missing_columns(self, conn: Connection, existing: "set[str]") -> "set[str]":
+        """The columns added: those declared and not among `existing`."""
+        added = set()
+        for col in self._table.columns:
+            if col.name.lower() in existing:        # as SQLite compares them
+                continue
+            type_ddl = col.type.compile(dialect=conn.dialect)
+            # Not through text(): a default with ":name" in it was a missing
+            # parameter, and the table could not be opened.
+            conn.exec_driver_sql(
+                f'ALTER TABLE "{self.table_name}" '
+                f'ADD COLUMN "{col.name}" {type_ddl}{self._default_sql(col, conn.dialect)}'
+            )
+            added.add(col.name)
+        return added
 
     def _ready_on(self, conn: "ConnLike"):
         """`_ensure_schema_initialized(conn)`, as an awaitable that costs
