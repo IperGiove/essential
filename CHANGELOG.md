@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.31.0 — 2026-12-24
 
 ### Data loss in 0.29.0 and 0.30.0: aliases over `str`
 
