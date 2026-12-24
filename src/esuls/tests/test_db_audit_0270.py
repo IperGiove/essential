@@ -957,6 +957,7 @@ async def test_on_a_slow_disk_the_commits_leave_the_loop(tmp_path, monkeypatch):
     await db.count()
     key = db._path_str
     seen = _where_commits_ran(monkeypatch)
+    db_cli._off_loop_until[key] = 0.0           # whatever this disk did just now
     await db.save(_Row(name="fast"), skip_errors=False)
     assert seen == [("_inline_write", "MainThread")]
 

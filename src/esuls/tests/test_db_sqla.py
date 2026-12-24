@@ -28,6 +28,7 @@ import pytest
 import sqlalchemy.exc as sa_exc
 from sqlalchemy import event, text
 
+import esuls.db_cli as db_cli
 from esuls.db_cli import (
     AsyncDB, BaseModel, IdModel, IntIdModel, TimestampedIntModel,
     TimestampedModel, _db_state_by_loop, _engines_by_path, _initialized_dbs,
@@ -62,7 +63,9 @@ _EXPECTED_PRAGMAS = {
 # And it must not checkpoint inside a COMMIT at 1000 pages, which fsyncs on the
 # loop: `_run_checkpoint` does that in a thread, and this is only its backstop.
 _EXPECTED_WRITER_PRAGMAS = {
-    **_EXPECTED_PRAGMAS, "busy_timeout": 0, "wal_autocheckpoint": 10_000,
+    **_EXPECTED_PRAGMAS, "busy_timeout": 0,
+    # None on a SQLite whose checkpoints can lose rows (`_has_wal_reset_bug`).
+    "wal_autocheckpoint": db_cli._CHECKPOINT_BACKSTOP,
 }
 
 
@@ -1864,10 +1867,12 @@ def test_coercion_for_key_type_known_and_unknown():
     """The helper returns int/float/Decimal/UUID coercions and None elsewhere."""
     from esuls.db_cli import _coercion_for_key_type
     import uuid as _uuid
-    assert _coercion_for_key_type(int) is int
-    assert _coercion_for_key_type(float) is float
-    assert _coercion_for_key_type(Decimal) is Decimal
-    assert _coercion_for_key_type(_uuid.UUID) is _uuid.UUID
+    one = _uuid.UUID(int=1)
+    for kind, text_, key in ((int, "5", 5), (float, "1.5", 1.5), (Decimal, "9.50", Decimal("9.50")),
+                             (_uuid.UUID, str(one), one)):
+        read = _coercion_for_key_type(kind)
+        assert read(text_) == key and type(read(text_)) is kind
+        assert read("no such key") == "no such key"     # stays readable
     # str (no-op) and unknown types return None.
     assert _coercion_for_key_type(str) is None
     assert _coercion_for_key_type(None) is None

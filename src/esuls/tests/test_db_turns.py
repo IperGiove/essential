@@ -342,13 +342,13 @@ async def test_a_turn_that_never_comes_does_not_stop_the_writes(db, other):
     """A process stopped (SIGSTOP, a debugger) between two writes of its turn.
 
     The first write waits for the turn as long as it is patient; once the file
-    turns out free, it queues in the next generation, and the next writes do
+    turns out free (it is next in line: 20 ms), it queues in the next generation, and the next writes do
     not wait for that turn again (the 0.23.1 audit, C2: an idle holder used to
     cost every write elsewhere 0.1 s)."""
     assert other.take_turn()
     t0 = time.perf_counter()
     assert await db.save(_Row(name="x"), skip_errors=False)
-    assert 0.08 < time.perf_counter() - t0 < 2
+    assert 0.015 < time.perf_counter() - t0 < 2
     assert _turn(db).gen.number == 1, "it still queues behind the one that does not run"
     t1 = time.perf_counter()
     for i in range(20):
@@ -665,7 +665,7 @@ def test_a_loop_closed_in_the_queue_leaves_nothing_behind(tmp_path):
 
         async def _give_up():
             with pytest.raises(TimeoutError):
-                await asyncio.wait_for(db.save(_Row(name="b"), skip_errors=False), 0.1)
+                await asyncio.wait_for(db.save(_Row(name="b"), skip_errors=False), 0.01)
 
         asyncio.run(_give_up())
         other.free_turn()

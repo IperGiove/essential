@@ -1,5 +1,155 @@
 # Changelog
 
+## Unreleased
+
+### Data loss in 0.29.0 and 0.30.0: aliases over `str`
+
+- **A field declared with an alias over `str`** (`ETag = NewType("ETag", str)`,
+  `type Name = str`) **lost a pair of quotes at every start** when its oldest
+  and newest values were quoted text: `"33a6"` became `33a6`, in the file. Also at
+  the first use of a second class on the table. The rewrite of what esuls up to
+  0.28 stored as JSON judged by the values, at every start. Now the file itself
+  lists the columns that may still hold it (`_esuls_old_json`, made only where a
+  class has such an alias), and each is rewritten once.
+  A table made by 0.29.0 or 0.30.0 whose `str` alias holds mostly quoted text
+  cannot be told from an old one, and loses one more pair at the first start of
+  this version. To avoid it, before that start:
+  `CREATE TABLE _esuls_old_json (tbl TEXT NOT NULL COLLATE NOCASE, col TEXT NOT
+  NULL COLLATE NOCASE, PRIMARY KEY (tbl, col)) WITHOUT ROWID` — left empty, it
+  says there is nothing to rewrite.
+- **An alias as a key other rows refer to** (written by 0.28 or older): every
+  operation failed, `FOREIGN KEY constraint failed`. Keys and what refers to
+  them are now rewritten together, triggers off.
+- In a column of numbers made by hand (`DECIMAL(20,2)`, `INTEGER`) the rewrite
+  dropped digits (`00184` to 184). Left as it is, with an error in the log, and
+  rewritten once the column is TEXT.
+- One plain value, a row added with SQL say, stopped the rewrite of the whole
+  column, and every other value came back quoted. Now value by value.
+- One value the type cannot read (`""` in a Decimal alias) made every `find()`
+  raise. It comes back as its text, as up to 0.28.
+- A value a UNIQUE index already holds stopped the background rewrite for good;
+  a column of the user's named `rowid` got every row the same date.
+
+### `checkpoint()` could lose committed rows on SQLite up to 3.51.2
+
+A doubt left open by the audit of 0.27.0, now reproduced: with a commit of
+another connection in the ~130 instructions after `checkpoint("PASSIVE")` starts,
+SQLite's WAL-reset bug lost 124 rows of 200, `integrity_check` still "ok" (a
+debugger held it there; by chance it is very rare). uv's Python has 3.53.1,
+without the bug; Fedora 44's 3.14.8 has 3.51.2. `checkpoint()` now holds the
+write lock, so nobody commits meanwhile, and waits for a checkpoint already
+running in the background, where it did nothing (busy=1). On a SQLite with the
+bug no checkpoint is left that runs beside other processes' commits.
+
+The other two doubts: a cancelled write may be in the file all the same, whole
+(131 of 171 transactions cancelled at random while the COMMIT was slowed down;
+none in part), which the README now says; and the directory of a WAL made anew is always fsynced, by SQLite itself.
+
+### Event loops, interruptions, closing
+
+- **Two event loops on one file** (threads with a loop each, an AsyncDB per
+  request) could stop excluding each other once the file's last AsyncDB was gone
+  and collected: writes failed with "cannot start a transaction within a
+  transaction", and in 20 s runs up to 12 confirmed rows of 40,000 were missing
+  (since 0.28.0). With `asyncio.eager_task_factory` too: a background checkpoint
+  started inside the write that was ending.
+- **A table first used in a block undone by `conn.rollback()`**, or by a savepoint,
+  was taken for ready: "no such table" for the rest of the process (since 0.28.0).
+- `close()` raised, then never returned, when the first use had been in a loop now
+  closed or stopped (one `run_until_complete()` per call; since 0.28.0). Closed in one
+  loop, the file stayed open in the others, which read the old one after a restore.
+  Nor did it wait for the look at old dates or close the connection of a read
+  under way.
+- A synchronous program that goes from one `run_until_complete(db.save())` to the
+  next could stop its loop with a checkpoint under way: the file stayed locked,
+  30 s errors in every other process, until the loop ran again.
+- Ctrl-C between BEGIN and COMMIT, where the loop goes on (`python -m asyncio`, a
+  notebook), left the transaction open: no write worked any more.
+- With one `asyncio.run()` per operation dates stored with an offset were never
+  rewritten in UTC.
+- A result read in part and kept after its `transaction()` block locked this
+  process out of writing. It is read to its end when the block ends.
+- After an fsync failed (`FULL`), `close()` forgot it even when another process's
+  read kept the WAL from being emptied: writes confirmed after reopening could
+  go in a power cut. An error whose SQL or values said "closed" or "database is
+  locked" was retried.
+- On the event loop no more: `count(kind=, n__gt=)`, two filters or two ORDER BY
+  columns, both indexed, and an indexed Enum of ints in an ORDER BY (50-95 ms for
+  300,000 rows, up to 490 for 2 million); the COMMIT of `update_many(id=)` on a slow
+  disk (240 ms); the rows of `stream(batch_size=100_000)` (480 ms, now 65).
+- Leaks: a descriptor per turn that came too late, a connection per failed open, 2.5 KB
+  per write refused after a failed fsync.
+
+### The queue of processes (0.30.0)
+
+- Two processes stopped, one with the turn and one next in line (`docker pause`, 60
+  of 150 tries): every transaction of the others waited 0.1 s, for as long as they
+  stayed stopped: 56-81 in 8 s. They now find out within 0.3 s, once: 27,000-37,000.
+- A transaction by itself, in a program whose loop then stops or works on the CPU,
+  kept the turn: with 4 processes writing every 200 ms each write took 84-94 ms on
+  average; now 4-7, half of them under 0.4. The next in line tries after 20 ms, not
+  100.
+- A loop whose steps last over 0.1 s never wrote beside a process that writes all the
+  time, nor failed after its 30 s. It now tries as soon as it runs.
+- A thread that could not start left a place nobody stood in: 30 s for every
+  later write. A queued `save()` could wait past its 30 s, up to twice.
+
+### Values
+
+- **A `time` with an offset** is stored with it again. In UTC (0.29.0, 0.30.0)
+  01:00+02:00 is 23:00: it came back as another time, and sorted after
+  08:00+02:00. Rows rewritten by those versions keep the UTC time.
+- `type Money = Annotated[Decimal, "EUR"]` was still JSON text:
+  `delete_many(price__lt=9.99)` deleted 10 and 100 too.
+- `__in` / `__not_in` with more than 1000 floats compared them as text: on SQLite
+  3.51.2 `delete_many(score__not_in=keep)` deleted 1111 rows instead of 199, on
+  3.53.1 infinities were missed. `having` with a long list too.
+- An Enum of ints with a `_missing_` that returns a default read every member
+  back as that default.
+- min/max of an Enum of ints, or of numbers in an old TEXT column, compared as
+  text.
+- `find(order_by=<iterator>)` came back unsorted, and so did later calls.
+- Decimal: `-col("price")` and `avg` were rounded to 28 digits;
+  `col("qty") * Decimal("0.1")` failed; `col()` of an alias over a number
+  multiplied as REAL.
+- A dict key its type cannot read, or text in a UUID field, was saved and then
+  every `find()` of the table raised. The key stays text; the UUID is refused.
+- `from_dict(to_dict())`: bytes inside lists and nested dataclasses, dicts keyed
+  by bool or time, `init=False` fields. LIKE on a JSON column with half a
+  surrogate pair, or a NaN. `[True, 5]`, `[1, Decimal(2)]` in `__in`.
+  `on__lt=True` in `aggregate` and `delete_many`. An `id: Optional[str]` that is
+  not the key got a UUID.
+- Memory: 400 `__in` lists of Decimals of different lengths kept 600 MB, now
+  under 1; long lists of ids were kept as cache keys; `from_dict` kept every class
+  alive.
+
+### Schema
+
+- A dataclass or alias that refers to itself (`children: List["Node"]`) raised
+  RecursionError when the AsyncDB was constructed (since 0.25.0).
+- A table of only its key could not be written (since 0.25.0).
+- Two classes with one name on a table: the second was never checked. The same
+  for `strict_schema=True` after a class without.
+- `strict_schema` did not report `required=True` on an added column of some types,
+  nor a missing primary key; a partial index passed for a UNIQUE; a
+  single-column `UNIQUE (x)` in `__table_constraints__` was not added.
+- `:name` in a default or a CHECK was taken for a parameter; a bytes default was
+  not applied to the rows already there.
+- A foreign key mismatch in the file stopped the migration that repairs it.
+- `type Maybe = str | None` without a default refused None (in new tables).
+
+### run_parallel
+
+- With `return_exceptions=False`, functions not yet called went on being called after
+  the first exception. Only `limit` tasks exist at a time, not one per item
+  (200,000 functions held the loop for 1 s, now 70 ms); a `limit` that is not a whole
+  number is refused (2.5 meant none).
+
+What is not changed: the speed (CPU instructions per operation: `save` the same, a
+transaction of three writes +0.7%, reads +1%), and what a power cut can undo (420
+simulated cuts: nothing confirmed under `FULL` lost, no transaction in part).
+README: the `User` example did not run (`email` needs a default).
+
 ## 0.30.0 — 2026-12-23
 
 ### A process that does not run no longer slows down the others (C10)

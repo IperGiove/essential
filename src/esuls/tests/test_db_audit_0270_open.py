@@ -147,7 +147,7 @@ async def test_rows_an_older_process_writes_afterwards_are_rewritten_too(tmp_pat
 
     db = AsyncDB(tmp_path / "x.db", "tx", _Tx)
     await db.count()
-    assert await db._datetimes_fixed == 1
+    await db._datetimes_fixed           # amount, at, flag: here, or at the close above
     assert _q(db.db_path, "SELECT amount, at, code, flag FROM tx WHERE id = 'old'")[0] == (
         "20.5", "2026-12-22T10:00:00+00:00", '"o"', 1)
     assert [r.id for r in await db.find(amount__gt=D(10))] == ["old"]
@@ -155,8 +155,7 @@ async def test_rows_an_older_process_writes_afterwards_are_rewritten_too(tmp_pat
 
 
 async def test_a_str_alias_is_left_alone_when_its_values_are_its_own(tmp_path):
-    """A quoted string is text too: a str column is rewritten only when its
-    oldest and newest values are JSON, never because one is."""
+    """A quoted string is text too: a table this version made is never rewritten."""
     db = AsyncDB(tmp_path / "x.db", "tx", _Tx)
     await db.save(_Tx(id="a", code=Code('"quoted"')), skip_errors=False)
     await db.save(_Tx(id="b", code=Code("plain")), skip_errors=False)
@@ -181,7 +180,9 @@ async def test_a_rewritten_value_a_unique_index_already_holds_stays_as_it_was(tm
     await db.close()
 
 
-async def test_a_column_whose_newest_value_is_not_json_is_not_rewritten(tmp_path):
+async def test_a_plain_value_among_the_json_does_not_stop_the_rewrite(tmp_path):
+    """0.29.0 and 0.30.0 left the whole column as JSON if its newest value was
+    not, a row added with SQL say, and every other value came back quoted."""
     path = tmp_path / "x.db"
     _old_table(path)
     c = sqlite3.connect(path)
@@ -189,7 +190,7 @@ async def test_a_column_whose_newest_value_is_not_json_is_not_rewritten(tmp_path
     c.commit()
     c.close()
     db = AsyncDB(path, "tx", _Tx)
-    assert sorted(r.code for r in await db.find()) == ['"ac0"', '"ac1"', '"ac2"', '"ac3"', "ac9"]
+    assert sorted(r.code for r in await db.find()) == ["ac0", "ac1", "ac2", "ac3", "ac9"]
     await db.close()
 
 
@@ -268,30 +269,21 @@ async def test_tuples_and_nested_dataclasses_come_back_as_declared(tmp_path):
     await db.close()
 
 
-async def test_times_with_an_offset_compare_in_utc(tmp_path):
+async def test_a_time_keeps_its_offset(tmp_path):
+    """Stored in UTC (0.29.0, 0.30.0), 01:00+02:00 is 23:00: after 08:00+02:00
+    instead of before it, and not the time that was saved."""
     db = AsyncDB(tmp_path / "x.db", "t", _Thing)
-    for i, t in enumerate([dtime(9, tzinfo=timezone(timedelta(hours=2))),
-                           dtime(8, tzinfo=timezone.utc), dtime(7, 30)]):
-        await db.save(_Thing(id=f"t{i}", opens=t), skip_errors=False)
-    assert _q(db.db_path, "SELECT opens FROM t WHERE id = 't0'") == [("07:00:00+00:00",)]
-    eight = dtime(8, tzinfo=timezone.utc)
-    assert sorted(r.id for r in await db.find(opens__lt=eight)) == ["t0", "t2"]
-    assert (await db.get_by_id("t0")).opens == dtime(7, tzinfo=timezone.utc)
+    rome = timezone(timedelta(hours=2))
+    for hour in (0, 1, 8, 9, 23):
+        await db.save(_Thing(id=f"t{hour}", opens=dtime(hour, tzinfo=rome)), skip_errors=False)
+    assert _q(db.db_path, "SELECT opens FROM t WHERE id = 't1'") == [("01:00:00+02:00",)]
+    assert sorted(r.id for r in await db.find(opens__lt=dtime(9, tzinfo=rome))) == ["t0", "t1", "t8"]
+    assert [r.id for r in await db.find(order_by="opens")] == ["t0", "t1", "t8", "t9", "t23"]
+    assert (await db.get_by_id("t1")).opens == dtime(1, tzinfo=rome)
     await db.close()
-
-
-async def test_times_an_older_esuls_stored_with_an_offset_are_rewritten(tmp_path):
     db = AsyncDB(tmp_path / "x.db", "t", _Thing)
-    await db.save(_Thing(id="a"), skip_errors=False)
-    await db.close()
-    c = sqlite3.connect(tmp_path / "x.db")
-    c.execute("UPDATE t SET opens = '09:00:00+02:00'")
-    c.commit()
-    c.close()
-    db = AsyncDB(tmp_path / "x.db", "t", _Thing)
-    await db.count()
-    assert await db._datetimes_fixed == 1
-    assert _q(db.db_path, "SELECT opens FROM t") == [("07:00:00+00:00",)]
+    await db.count()                                        # nor is it rewritten
+    assert _q(db.db_path, "SELECT opens FROM t WHERE id = 't1'") == [("01:00:00+02:00",)]
     await db.close()
 
 

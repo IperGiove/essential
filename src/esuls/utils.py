@@ -22,7 +22,7 @@ async def run_parallel(
 
     Each task is a coroutine (`fetch(1)`) or a function without arguments that
     returns one (`lambda: fetch(1)`). A function is called only when the task
-    gets its place: with 10,000 tasks and `limit=20`, only 20 coroutines exist
+    gets its place: with 10,000 functions and `limit=20`, only 20 run or exist
     at a time. The README showed functions and the code took only coroutines:
     every call answered `TypeError: 'function' object can't be awaited`, in
     the results, since exceptions are returned.
@@ -30,7 +30,7 @@ async def run_parallel(
     `return_exceptions` defaults to True so a single failure does not leave
     its siblings running as orphan tasks. With raw `asyncio.gather` and
     `return_exceptions=False`, the first raised exception propagates
-    immediately to the caller but the other in-flight coroutines keep
+    immediately to the caller but the others already in flight keep
     running in the background to natural completion — wasting CPU/IO and
     holding resources (sockets, file handles, DB cursors) the caller
     thinks were already torn down.
@@ -40,8 +40,9 @@ async def run_parallel(
     classic "wait for everyone, surface failures in the result" semantics
     iterate the returned list and check `isinstance(r, BaseException)`.
     """
-    if limit < 1:
-        raise ValueError(f"limit must be at least 1, not {limit!r}: nothing would run")
+    if not isinstance(limit, int) or limit < 1:
+        raise ValueError(
+            f"limit must be a whole number, at least 1, not {limit!r}: nothing would run")
     for task in tasks:
         if not inspect.isawaitable(task) and not callable(task):
             raise TypeError(
@@ -49,18 +50,30 @@ async def run_parallel(
                 f"not {type(task).__name__}"
             )
 
-    semaphore = asyncio.Semaphore(limit)
+    results: list = [None] * len(tasks)
+    todo = iter(enumerate(tasks))
 
-    async def limited(task) -> T:
-        async with semaphore:
-            if not inspect.isawaitable(task):
-                task = task()
-            return await task
+    def forget_the_rest() -> None:
+        for _, task in todo:
+            if inspect.iscoroutine(task):
+                task.close()            # or Python warns it was never awaited
 
-    results = await asyncio.gather(
-        *[limited(task) for task in tasks],
-        return_exceptions=return_exceptions,
-    )
+    async def worker() -> None:
+        # `limit` of these, not a task per item: 200,000 functions made as many
+        # coroutines and held the loop for a second (the audit of 0.30.0).
+        for i, task in todo:
+            try:
+                if not inspect.isawaitable(task):
+                    task = task()
+                # In a task of its own: its context is not the next one's.
+                results[i] = await asyncio.ensure_future(task)
+            except BaseException as e:
+                if not return_exceptions or asyncio.current_task().cancelling():
+                    forget_the_rest()   # nothing more starts
+                    raise
+                results[i] = e
+
+    await asyncio.gather(*[worker() for _ in range(min(limit, len(tasks)))])
 
     # `return_exceptions=True` captures EVERY BaseException, including
     # KeyboardInterrupt and SystemExit. Bundling those into the result

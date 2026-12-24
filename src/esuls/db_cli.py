@@ -45,7 +45,9 @@ import enum
 import functools
 import importlib.util
 import inspect
+import itertools
 import json
+import math
 import os
 import queue
 import random
@@ -65,6 +67,7 @@ from decimal import Decimal
 from pathlib import Path
 from time import monotonic
 from typing import (
+    Annotated,
     Any, AsyncIterator, Awaitable, Callable, Dict, Generic, List, Optional,
     Literal, Tuple, Type, TypeVar, Union, get_args, get_origin, get_type_hints,
 )
@@ -81,6 +84,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.dialects.sqlite import dialect as _sqlite_dialect
 from sqlalchemy.engine import URL, Connection, Engine
+from sqlalchemy.engine.cursor import CursorFetchStrategy, FullyBufferedCursorFetchStrategy
 from sqlalchemy.pool import StaticPool
 from sqlalchemy.sql import operators as sa_operators
 from sqlalchemy.sql.elements import BindParameter, ClauseElement, ColumnElement
@@ -138,13 +142,17 @@ def _resolve_alias(tp):
 
     Neither is a class, so both fell through to the JSON fallback: `Cents =
     NewType("Cents", int)` was stored as text and compared as text, 10 < 9
-    (the 0.23.1 audit, C6).
+    (the 0.23.1 audit, C6). An `Annotated` in one too: `get_type_hints` takes
+    off only those it sees, and `type Money = Annotated[Decimal, "EUR"]` was
+    JSON still (the audit of 0.30.0).
     """
     for _ in range(16):
         if hasattr(tp, "__supertype__"):            # NewType
             tp = tp.__supertype__
         elif type(tp).__name__ == "TypeAliasType":  # PEP 695
             tp = tp.__value__
+        elif get_origin(tp) is Annotated:
+            tp = tp.__origin__
         else:
             break
     return tp
@@ -180,7 +188,10 @@ def _is_sqlite_busy(exc: BaseException) -> bool:
     code = getattr(inner, "sqlite_errorcode", None)
     if code in _RETRYABLE_SQLITE_CODES:
         return True
-    msg = str(exc).lower()
+    # Its own text: SQLAlchemy's has the SQL and the values as well, and a
+    # value saying "database is locked" ran a failed batch three times (the
+    # audit of 0.30.0).
+    msg = str(inner).lower()
     return "database is locked" in msg or "database is busy" in msg
 
 
@@ -201,7 +212,10 @@ def _is_stale_connection(exc: BaseException) -> bool:
     """
     if isinstance(exc, _STALE_CONNECTION_TYPES):
         return True
-    msg = str(exc).lower()
+    inner = getattr(exc, "orig", None) or exc
+    if isinstance(inner, sqlite3.Error) and not isinstance(inner, sqlite3.ProgrammingError):
+        return False                    # "UNIQUE constraint failed: t.closed_at"
+    msg = str(inner).lower()
     return "closed" in msg or "no active connection" in msg
 
 
@@ -422,9 +436,6 @@ def _sweep_files() -> None:
                 del _table_owners[key]
             if not _users_by_path.get(path, True):
                 _users_by_path.pop(path, None)
-            baton = _batons.get(path)
-            if baton is not None and baton._holder is None and not baton._waiting:
-                del _batons[path]
             # Not `_synchronous_by_path`: an AsyncDB made later without a
             # mode takes the file's, and forgetting a FULL would make it NORMAL.
             _dates_checked.difference_update([m for m in _dates_checked if m[0] == path])
@@ -443,8 +454,97 @@ _db_state_by_loop: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict]" 
 # in part, or crash the process (the 0.23.1 audit, A1). An instance that is
 # garbage collected without `close()` leaves the set by itself.
 _users_by_path: "dict[str, weakref.WeakSet]" = {}
-# (file, table) whose dates this process has looked at (`_check_dates_once`).
+# (file, table) whose dates this process has looked at, and rewritten if need be;
+# those being looked at (`_Look`), and the tasks that wait for it and rewrite
+# (`AsyncDB._check_dates_once`).
 _dates_checked: "set[tuple[str, str]]" = set()
+_dates_looks: "dict[tuple[str, str], _Look]" = {}
+_dates_tasks: "dict[tuple[str, str], weakref.ref]" = {}
+# What the last `close()` waits for them before it stops them.
+_DATES_GRACE = 0.02
+
+
+class _Look:
+    """Which of some queries find a row: read in a thread of its own, on a
+    connection of its own.
+
+    Of its own so that it outlives the loop that asked: in a program with one
+    `asyncio.run()` per operation each one cancelled the look the last had
+    begun, and dates with an offset were never rewritten (the audit of
+    0.30.0). And so that `close()` can end it: SQLite interrupts a query.
+    """
+
+    def __init__(self, path: str, queries: "list[tuple[Any, str]]"):
+        self.path, self.queries = path, queries
+        self.found: "concurrent.futures.Future" = concurrent.futures.Future()
+        self.stopped = False
+        self.dbapi: Optional[sqlite3.Connection] = None
+        self.thread = threading.Thread(target=self._run, name="esuls-look")
+        self.thread.start()
+
+    def _run(self) -> None:
+        self.found.set_running_or_notify_cancel()
+        try:
+            self.found.set_result(self._find())
+        except BaseException as e:
+            self.found.set_exception(e)
+
+    def _find(self) -> list:
+        uri = "file:" + urllib.parse.quote(self.path) + "?mode=rw"
+        dbapi = self.dbapi = sqlite3.connect(
+            uri, uri=True, timeout=30.0, isolation_level=None, check_same_thread=False)
+        try:
+            dbapi.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+            out = []
+            for what, sql in self.queries:
+                if self.stopped:
+                    break
+                if dbapi.execute(sql).fetchone() is not None:
+                    out.append(what)
+            return out
+        finally:
+            dbapi.close()
+
+    def stop(self) -> None:
+        """End it, and wait until its connection is closed. In a thread."""
+        self.stopped = True
+        while self.thread.is_alive():
+            if self.dbapi is not None:
+                with contextlib.suppress(sqlite3.Error):    # closed already
+                    self.dbapi.interrupt()
+            self.thread.join(0.01)
+
+
+async def _end_date_checks(key: str) -> None:
+    """Before the last `close()`: nothing of them may use the file after it.
+    They get a moment first: in a program that opens, writes and closes they
+    would never finish."""
+    here = asyncio.get_running_loop()
+    tasks = []
+    for mark in [m for m in list(_dates_tasks) if m[0] == key]:
+        ref = _dates_tasks.pop(mark, None)
+        task = None if ref is None else ref()
+        if task is not None and not task.done():
+            tasks.append(task)
+    mine = [t for t in tasks if t.get_loop() is here]
+    if mine:
+        _, mine = await asyncio.wait(mine, timeout=_DATES_GRACE)
+    for task in tasks:
+        if task.get_loop() is not here:
+            # Not waited for: its loop may never run again, and one that is
+            # closed refused, with the file left open (the audit of 0.30.0).
+            with contextlib.suppress(RuntimeError):
+                task.get_loop().call_soon_threadsafe(task.cancel)
+    for task in mine:
+        task.cancel()
+    for mark in [m for m in list(_dates_looks) if m[0] == key]:
+        look = _dates_looks.pop(mark, None)
+        if look is not None:
+            look.stopped = True
+            if look.thread.is_alive():
+                await _own_thread_to_the_end(look.stop)
+    if mine:
+        await asyncio.wait(mine)
 
 
 def _db_loop_state() -> dict:
@@ -485,6 +585,36 @@ def _db_loop_state() -> dict:
     with contextlib.suppress(StopIteration):
         end.asend(None).send(None)          # up to its `yield`
     return state
+
+
+def _let_go_in_other_loops(key: str, here) -> None:
+    """In a thread, while `close()` holds the write lock: have the other loops
+    close what they keep of the file, each in its own thread if it runs."""
+    with _db_state_guard:
+        others = [(loop, state) for loop, state in _db_state_by_loop.items() if loop is not here]
+    def _drop(state: dict, done: threading.Event) -> None:
+        conn = state["read_conns"].pop(key, None)
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+        lock = state["locks"].get(key)
+        if lock is not None and not lock.locked():
+            lock.turn.close()
+        done.set()
+
+    asked = []
+    for loop, state in others:
+        if key not in state["read_conns"] and key not in state["locks"]:
+            continue
+        done = threading.Event()
+        if loop.is_running():
+            with contextlib.suppress(RuntimeError):         # closed meanwhile
+                loop.call_soon_threadsafe(_drop, state, done)
+                asked.append(done)
+        elif not loop.is_closed():
+            _drop(state, done)
+    for done in asked:
+        done.wait(0.5)                  # a busy loop does it later
 
 
 def _forget_loop(ref: "weakref.ref") -> None:
@@ -549,6 +679,40 @@ class _AwaitableConn:
 _LOST = "this transaction was rolled back after an earlier error"
 
 
+class _FetchInBlock(CursorFetchStrategy):
+    """How the results of a `transaction()` block are read: as they were, and
+    from memory once the block has ended (`_TransactionConn.buffer_results`)."""
+
+    def __init__(self, cursor, how: CursorFetchStrategy):
+        self.cursor, self.how = cursor, how
+
+    def buffer(self) -> None:
+        cursor = self.cursor
+        self.how = FullyBufferedCursorFetchStrategy(cursor, initial_buffer=cursor.fetchall())
+        cursor.close()
+
+    def soft_close(self, result, dbapi_cursor):
+        self.how.soft_close(result, dbapi_cursor)
+
+    def hard_close(self, result, dbapi_cursor):
+        self.how.hard_close(result, dbapi_cursor)
+
+    def yield_per(self, result, dbapi_cursor, num):
+        self.how.yield_per(result, dbapi_cursor, num)
+
+    def fetchone(self, result, dbapi_cursor, hard_close=False):
+        return self.how.fetchone(result, dbapi_cursor, hard_close)
+
+    def fetchmany(self, result, dbapi_cursor, size=None):
+        return self.how.fetchmany(result, dbapi_cursor, size)
+
+    def fetchall(self, result, dbapi_cursor):
+        return self.how.fetchall(result, dbapi_cursor)
+
+    def handle_exception(self, result, dbapi_cursor, err):
+        self.how.handle_exception(result, dbapi_cursor, err)
+
+
 class _TransactionConn(_AwaitableConn):
     """The connection of a write `transaction()`: SQLAlchemy's only if asked for.
 
@@ -567,6 +731,7 @@ class _TransactionConn(_AwaitableConn):
 
     __slots__ = (
         "_writer", "_dbapi", "_sa", "_trans", "_lost", "path", "loop", "done", "on_commit",
+        "_results",
     )
 
     def __init__(self, writer: Engine, dbapi: sqlite3.Connection, path: str):
@@ -586,6 +751,33 @@ class _TransactionConn(_AwaitableConn):
         self.done = False
         # Run once the transaction has committed.
         self.on_commit: list = []
+        self._results: list = []        # by weak reference: what `execute` returned
+
+    async def execute(self, *args, **kwargs):
+        return self._kept(self._conn.execute(*args, **kwargs))
+
+    def exec_driver_sql(self, *args, **kwargs):
+        return self._kept(self._conn.exec_driver_sql(*args, **kwargs))
+
+    def _kept(self, result):
+        if result.returns_rows and result.cursor is not None:
+            how = result.cursor_strategy = _FetchInBlock(result.cursor, result.cursor_strategy)
+            self._results.append(weakref.ref(how))
+        return result
+
+    def buffer_results(self) -> None:
+        """Read to its end what the block did not, before the transaction ends.
+
+        A result still open keeps the connection on the old snapshot: once
+        another process had written, every write here failed "database is
+        locked" for as long as somebody kept it (the audit of 0.30.0). Read,
+        it still gives its rows after the block, as with SQLAlchemy's async."""
+        for ref in self._results:
+            how = ref()
+            if how is not None:
+                with contextlib.suppress(Exception):    # read to its end, or closed
+                    how.buffer()
+        self._results.clear()
 
     @property
     def _conn(self) -> Connection:
@@ -705,6 +897,20 @@ def _unquoted(value):
     return value
 
 
+def _read_old_json(value, parse):
+    """`parse` of the text in a value an older esuls stored as JSON; that text
+    itself if the type cannot read it. Up to 0.28 a "" or an "N/A" under
+    `NewType("Money", Decimal)` came back as it was; from 0.29 it made every
+    find() of the table raise (the audit of 0.30.0)."""
+    plain = _unquoted(value)
+    if plain is value:
+        return parse(value)
+    try:
+        return parse(plain)
+    except (ValueError, ArithmeticError):
+        return plain
+
+
 def _json_encode_default(v):
     """JSON default for nested values embedded in list/dict/set columns."""
     if isinstance(v, datetime):
@@ -747,6 +953,7 @@ _KEY_COERCIONS: Dict[type, Callable[[Any], Any]] = {
     bool: lambda k: k == "true",            # json.dumps writes True as "true"
     date: date.fromisoformat,
     datetime: datetime.fromisoformat,
+    time: time.fromisoformat,
 }
 
 
@@ -760,25 +967,54 @@ def _coercion_for_key_type(key_type) -> Optional[Callable[[Any], Any]]:
     if key_type is None or key_type is str:
         return None
     if isinstance(key_type, type) and issubclass(key_type, enum.Enum):
-        return functools.partial(_enum_member, key_type)
-    return _KEY_COERCIONS.get(key_type)
+        read = functools.partial(_enum_member, key_type)
+    elif (read := _KEY_COERCIONS.get(key_type)) is None:
+        return None
+
+    def _key(k):
+        # Only text is read: `from_dict(to_dict())` without JSON between has
+        # the keys as they were, and True became False. And a key the type
+        # does not have stays text: one None in a Dict[int, X] made every
+        # find() of the table raise (the audit of 0.30.0).
+        if not isinstance(k, str):
+            return k
+        try:
+            return read(k)
+        except (ValueError, ArithmeticError):
+            return k
+    return _key
 
 
 def _enum_member(enum_cls, value):
     """The member for a stored value, also when it was stored as text: an
     Enum whose values are ints, in a TEXT column or as a JSON key, comes back
-    as '2', and `Level('2')` is no member."""
+    as '2', and `Level('2')` is no member.
+
+    The class itself is asked last: a `_missing_` that returns a default took
+    '2' for unknown, every member read back as that default, and the next
+    save wrote it (the audit of 0.30.0)."""
     try:
+        member = enum_cls._value2member_map_.get(value)
+    except TypeError:                   # not hashable
         return enum_cls(value)
-    except ValueError:
-        if (plain := _unquoted(value)) is not value:
-            return _enum_member(enum_cls, plain)
-        for member in enum_cls:
-            if str(member.value) == str(value):
-                return member
-        if isinstance(value, str) and value.lstrip("-").isdigit():
+    if member is not None:
+        return member
+    if (plain := _unquoted(value)) is not value:
+        return _enum_member(enum_cls, plain)
+    text_ = str(value)
+    for member in enum_cls:
+        if str(member.value) == text_:
+            return member
+    if isinstance(value, str):
+        if value.lstrip("-").isdigit():
             return enum_cls(int(value))         # a Flag's combination
-        raise
+        for member in enum_cls:
+            # SQLite writes 1e16 as '1.0e+16', and up to 3.51 15 digits.
+            if isinstance(member.value, float):
+                with contextlib.suppress(ValueError):
+                    if math.isclose(float(value), member.value, rel_tol=1e-14):
+                        return member
+    return enum_cls(value)
 
 
 def _stringify_dict_key(k):
@@ -842,7 +1078,10 @@ class _JSONDecorator(TypeDecorator):
                 # re-running the audit on 0.27.0).
                 x = self.expr
                 plain = type_coerce(case(
-                    (func.json_valid(x) == 0, x),
+                    # A NaN, which Python writes and SQLite does not take for
+                    # JSON, has escapes to write out too.
+                    (func.json_valid(x) == 0, case(
+                        (func.instr(x, "\\u") > 0, func.esuls_json_text(x)), else_=x)),
                     (func.json_type(x) == "text", func.json_extract(x, "$")),
                     (func.instr(x, "\\u") > 0, func.esuls_json_text(x)),
                     else_=x,
@@ -895,15 +1134,40 @@ class _JSONDecorator(TypeDecorator):
         return decoded
 
 
-def _json_reader(tp) -> Optional[Callable[[Any], Any]]:
+def _json_reader(tp, _open: Optional[dict] = None) -> Optional[Callable[[Any], Any]]:
     """How to turn the decoded JSON of a field annotated `tp` back into what the
     annotation says, or None when the JSON is it already.
 
     JSON has strings for Decimal, dates and UUIDs, objects for dataclasses:
     `List[Decimal]` came back as strings, an `Optional[Point]` as a dict (the
     0.23.1 audit, C6). Containers stay lists, as documented for sets and tuples.
+
+    `_open`: the dataclasses and aliases this call is inside of, each with
+    its reader once made. One that refers to itself, `children: List["Node"]`
+    or `type Tree = dict[str, Tree]`, was followed for ever, and the AsyncDB
+    could not be constructed (the audit of 0.30.0).
     """
-    tp = _resolve_alias(_unwrap_optional(_resolve_alias(tp)))
+    _open = {} if _open is None else _open
+    alias, tp = tp, _resolve_alias(_unwrap_optional(_resolve_alias(tp)))
+    entered = []
+    for key in {id(alias): alias, id(tp): tp}.values():
+        if key is tp and not (isinstance(tp, type) and is_dataclass(tp)):
+            continue
+        try:
+            made = _open.get(key)
+        except TypeError:               # not hashable: no name to refer to it by
+            continue
+        if made is not None:
+            return lambda v: v if made[0] is None else made[0](v)
+        entered.append(_open.setdefault(key, [None]))
+    reader = _reader_of(tp, _open)
+    for made in entered:
+        made[0] = reader
+    return reader
+
+
+def _reader_of(tp, _open: dict) -> Optional[Callable[[Any], Any]]:
+    """`_json_reader`, for a type that is no alias."""
     if tp is Decimal:
         return lambda v: _to_decimal(v) if isinstance(v, (str, int, float)) else v
     for kind in (datetime, date, time):
@@ -911,11 +1175,18 @@ def _json_reader(tp) -> Optional[Callable[[Any], Any]]:
             return lambda v, k=kind: k.fromisoformat(v) if isinstance(v, str) else v
     if tp is uuid.UUID:
         return lambda v: uuid.UUID(v) if isinstance(v, str) else v
+    if tp is bytes:
+        # Came back as "b64:..." (the audit of 0.30.0).
+        return lambda v: (base64.b64decode(v[len(_B64_PREFIX):])
+                          if isinstance(v, str) and v.startswith(_B64_PREFIX) else v)
     if isinstance(tp, type) and issubclass(tp, enum.Enum):
         return lambda v: _enum_member(tp, v)
     if isinstance(tp, type) and is_dataclass(tp):
-        hints = get_type_hints(tp)
-        readers = {f.name: _json_reader(hints.get(f.name)) for f in fields(tp)}
+        try:
+            hints = get_type_hints(tp)
+        except NameError:
+            hints = {}      # a name imported under TYPE_CHECKING: values as JSON has them
+        readers = {f.name: _json_reader(hints.get(f.name), _open) for f in fields(tp)}
         init = {f.name for f in fields(tp) if f.init}
 
         def _dataclass(v):
@@ -933,21 +1204,21 @@ def _json_reader(tp) -> Optional[Callable[[Any], Any]]:
         return _dataclass
     origin, args = get_origin(tp), get_args(tp)
     if origin in (list, set, frozenset) or (origin is tuple and len(args) == 2 and args[1] is ...):
-        elem = _json_reader(args[0]) if args else None
+        elem = _json_reader(args[0], _open) if args else None
         if elem is None:
             return None
         return lambda v: [x if x is None else elem(x) for x in v] if isinstance(v, list) else v
     if origin is tuple and args and args != ((),):
         # A tuple of fixed length, `Tuple[Decimal, Decimal]`: came back as
         # strings (the audit of 0.27.0). A list, as other tuples.
-        each = [_json_reader(a) for a in args]
+        each = [_json_reader(a, _open) for a in args]
         if all(r is None for r in each):
             return None
         return lambda v: [
             x if x is None or r is None else r(x) for x, r in zip(v, each)
         ] if isinstance(v, list) and len(v) == len(each) else v
     if origin is dict and len(args) == 2:
-        key, val = _coercion_for_key_type(_resolve_alias(args[0])), _json_reader(args[1])
+        key, val = _coercion_for_key_type(_resolve_alias(args[0])), _json_reader(args[1], _open)
         if key is None and val is None:
             return None
         return lambda v: {
@@ -993,35 +1264,14 @@ class _UTCDateTimeDecorator(TypeDecorator):
             try:
                 value = datetime.fromisoformat(value)
             except ValueError:
-                value = datetime.fromisoformat(_unquoted(value))
+                value = _read_old_json(value, datetime.fromisoformat)
+                if isinstance(value, str):
+                    return value
         if value.tzinfo is timezone.utc:       # what is written: nothing to do
             return value
         if value.tzinfo is None:
             return value.replace(tzinfo=timezone.utc)
         return value.astimezone(timezone.utc)
-
-
-def _fixed(kind: str, value):
-    """`value` as the column stores it now (`AsyncDB._fix_stored_values`); None
-    if it cannot be read."""
-    if kind == "datetime":
-        return _in_utc_text(value)
-    if kind == "time":
-        return _time_in_utc_text(value)
-    return _from_old_json(kind, value)
-
-
-# A time of day written with an offset: '09:00:00+02:00', '09:00:00.5-05:00'.
-_OFFSET_TEXT_GLOB = "*[0-9][+-][0-9][0-9]:[0-9][0-9]"
-
-
-def _time_in_utc_text(value) -> Optional[str]:
-    """A stored time as `_TimeDecorator` writes it, or None if it is none."""
-    try:
-        t = time.fromisoformat(_unquoted(value))
-    except (TypeError, ValueError):
-        return None
-    return _TimeDecorator.text(t)
 
 
 # What `_UTCDateTimeDecorator` writes, as a GLOB: the date, 'T', the time, and
@@ -1050,7 +1300,13 @@ class _TimeDecorator(TypeDecorator):
     ("13:45:00", "09:30:00.500000", optionally "13:45:00+02:00") and parse
     it back with `time.fromisoformat()`. Without this, a `time` field would
     fall through to `_JSONDecorator`, whose `json.loads` raises on the
-    colons in an ISO time string. Any tzinfo on the value is preserved.
+    colons in an ISO time string.
+
+    An offset is kept as written, and compared as text: right between times
+    with the same one, not between different ones. 0.29.0 and 0.30.0 stored
+    the time in UTC, where 01:00+02:00 is 23:00 of the day before: it came
+    back as another time, after 08:00+02:00 instead of before it, and the
+    offsets of the rows already there were lost (the audit of 0.30.0).
     """
     impl = Text
     cache_ok = True
@@ -1058,19 +1314,6 @@ class _TimeDecorator(TypeDecorator):
     def process_bind_param(self, value, dialect):
         if value is None:
             return None
-        return self.text(value)
-
-    @staticmethod
-    def text(value: time) -> str:
-        """In UTC when it has an offset, as datetimes are: compared as text,
-        09:00+02:00 came after 08:00+00:00 though it is an hour before it (the
-        audit of 0.27.0). A time without one stays as it is."""
-        offset = value.utcoffset()
-        if offset:
-            moment = datetime.combine(date(2000, 1, 1), value) - offset
-            value = moment.time().replace(tzinfo=timezone.utc)
-        elif offset is not None and value.tzinfo is not timezone.utc:
-            value = value.replace(tzinfo=timezone.utc)
         return value.isoformat()
 
     def process_result_value(self, value, dialect):
@@ -1081,7 +1324,7 @@ class _TimeDecorator(TypeDecorator):
         try:
             return time.fromisoformat(value)
         except ValueError:
-            return time.fromisoformat(_unquoted(value))
+            return _read_old_json(value, time.fromisoformat)
 
 
 # ─── Decimal: stored as text, compared and computed as numbers ───────────
@@ -1169,7 +1412,14 @@ class _DecimalSum:
 
 class _DecimalAvg(_DecimalSum):
     def finalize(self):
-        return None if self.total is None else str(self.total / self.n)
+        if self.total is None:
+            return None
+        # Exact where the quotient ends; a third is rounded, at 28 digits or
+        # at as many as the sum has: the average of one 36-digit row was not
+        # that row (the audit of 0.30.0).
+        digits = len(self.total.as_tuple().digits) if self.total.is_finite() else 0
+        return str(decimal.Context(prec=max(28, digits + len(str(self.n)) + 1)).divide(
+            self.total, Decimal(self.n)))
 
 
 _DECIMAL_FUNCTIONS = {
@@ -1186,7 +1436,7 @@ def _register_decimal_sql(dbapi_conn) -> None:
         dbapi_conn.create_function(name, 2, fn, deterministic=True)
     dbapi_conn.create_function(
         "esuls_dec_neg", 1,
-        lambda a: None if a is None else str(-_to_decimal(a)), deterministic=True,
+        lambda a: None if a is None else str(_EXACT.minus(_to_decimal(a))), deterministic=True,
     )
     dbapi_conn.create_aggregate("esuls_dec_sum", 1, _DecimalSum)
     dbapi_conn.create_aggregate("esuls_dec_avg", 1, _DecimalAvg)
@@ -1197,9 +1447,12 @@ def _json_text(stored):
     """A JSON list or object as esuls wrote it, with its non-ASCII characters
     as themselves instead of \\u escapes: what LIKE on such a column matches."""
     try:
-        return json.dumps(json.loads(stored), ensure_ascii=False)
+        out = json.dumps(json.loads(stored), ensure_ascii=False)
     except (ValueError, TypeError):
         return stored
+    # Half a surrogate pair is no text to SQLite: one such row failed every
+    # LIKE on the column (the audit of 0.30.0).
+    return out.encode("utf-8", "replace").decode()
 
 
 _DEC_COMPARE = frozenset({
@@ -1246,7 +1499,10 @@ def _many_values(lhs, values: list):
     never equalled it, and a JSON column holds '"abc"' where json_each gave
     abc. Unconverted, `__in` found nothing and `__not_in` everything (found
     re-running the audit on 0.27.0). A column whose stored values are no
-    JSON scalars (bytes) keeps the ordinary IN.
+    JSON scalars (bytes) keeps the ordinary IN. A column of numbers takes them
+    as they are: as text 0.1 + 0.2 lost its last digits (up to 3.51) and inf
+    was 'Inf', so `delete_many(score__not_in=keep)` deleted what it had to
+    keep; and a count compared with '3' came back as it (the audit of 0.30.0).
     """
     try:
         process = lhs.type.dialect_impl(_SQLITE).bind_processor(_SQLITE)
@@ -1255,8 +1511,28 @@ def _many_values(lhs, values: list):
         return None
     if not all(v is None or type(v) in (int, str, float) for v in stored):
         return None
-    rows = func.json_each(literal(json.dumps(stored), type_=Text())).table_valued("value")
+    if any(type(v) is float and v != v for v in stored):
+        return None                     # NaN is no JSON
+    if any(type(v) is float and abs(v) == math.inf for v in stored):
+        # json.dumps writes it as a word; 9e999 is how JSON has it.
+        array = "[" + ",".join(
+            ("9e999" if v > 0 else "-9e999") if type(v) is float and abs(v) == math.inf
+            else json.dumps(v) for v in stored) + "]"
+    else:
+        array = json.dumps(stored)
+    rows = func.json_each(literal(array, type_=Text())).table_valued("value")
+    if _holds_numbers(lhs.type):
+        return select(rows.c.value).scalar_subquery()
     return select(sa_cast(rows.c.value, Text())).scalar_subquery()
+
+
+def _holds_numbers(sa_type) -> bool:
+    """Whether what has this type is stored, or computed, as a number."""
+    if getattr(sa_type, "live_text", False):
+        return False                    # a TEXT column of an older table
+    impl = sa_type.dialect_impl(_SQLITE)
+    impl = getattr(impl, "impl_instance", impl)
+    return isinstance(impl, (Integer, Numeric, Float, Boolean, NullType))
 
 
 def _first(value, *_):
@@ -1269,9 +1545,18 @@ def _value_shape(value):
     kind = type(value)
     if kind is bool:
         return value
-    if kind is tuple or kind is list:
-        return kind, len(value), tuple([type(v) for v in value])
-    return kind
+    if (kind is tuple or kind is list) and len(value) == 2:
+        return kind, type(value[0]), type(value[1])
+    return kind             # a long one's types were 48 MB of keys (the audit of 0.30.0)
+
+
+def _ordering(order_by):
+    """`order_by`, once for all the places that go through it: an iterator was
+    empty at the second, the rows came unsorted, and so did those of every
+    later call of the same shape (the audit of 0.30.0)."""
+    if order_by is None or isinstance(order_by, (str, list, tuple)):
+        return order_by
+    return list(order_by)
 
 
 def _is_clause(value) -> bool:
@@ -1353,6 +1638,11 @@ class _NumberColumn(TypeDecorator):
     class comparator_factory(TypeDecorator.Comparator):
         def operate(self, op, *other, **kwargs):
             right = other[0] if other else None
+            if isinstance(right, Decimal):
+                # A plain Decimal, as a parameter of the column's own type,
+                # was refused by sqlite3 (the audit of 0.30.0).
+                right = literal(right, type_=_DecimalDecorator())
+                other = (right, *other[1:])
             if _is_clause(right) and isinstance(getattr(right, "type", None), _DecimalDecorator):
                 if op in _DEC_ARITHMETIC:
                     return getattr(func, _DEC_ARITHMETIC[op])(self.expr, right, type_=right.type)
@@ -1401,7 +1691,14 @@ class _DecimalDecorator(TypeDecorator):
             if op in (sa_operators.in_op, sa_operators.not_in_op):
                 values = other[0]
                 if isinstance(values, (list, tuple, set, frozenset)):
-                    values = [self._compared(v) for v in values]
+                    if any(_is_clause(v) for v in values):
+                        values = [self._compared(v) for v in values]
+                    else:
+                        # One parameter that takes a list: with one each,
+                        # SQLAlchemy kept a statement for every length, 600 MB
+                        # after 400 of them (the audit of 0.30.0).
+                        values = bindparam(None, list(values), type_=self.expr.type,
+                                           expanding=True, unique=True)
                 left = _decimal_ordered(self.expr)
                 return left.in_(values) if op is sa_operators.in_op else left.not_in(values)
             if op in (sa_operators.asc_op, sa_operators.desc_op):
@@ -1429,12 +1726,25 @@ class _DecimalDecorator(TypeDecorator):
     def process_result_value(self, value, dialect):
         if value is None:
             return None
+        if isinstance(value, str) and value[:1] == '"':
+            return _read_old_json(value, Decimal)
         return _to_decimal(value)
 
 
 class _UUIDDecorator(TypeDecorator):
     impl = Text
     cache_ok = True
+
+    def coerce(self, value):
+        """The value to be written, if it is a UUID or the text of one: any
+        other text was saved, and every find() of the table then failed on it
+        (the audit of 0.30.0)."""
+        if not isinstance(value, uuid.UUID):
+            try:
+                uuid.UUID(value)
+            except (ValueError, TypeError, AttributeError):
+                raise ValueError(f"{value!r} is not a UUID") from None
+        return value
 
     def process_bind_param(self, value, dialect):
         return None if value is None else str(value)
@@ -1445,7 +1755,7 @@ class _UUIDDecorator(TypeDecorator):
         try:
             return uuid.UUID(value)
         except ValueError:
-            return uuid.UUID(_unquoted(value))
+            return _read_old_json(value, uuid.UUID)
 
 
 class _EnumDecorator(TypeDecorator):
@@ -1479,6 +1789,7 @@ class _EnumDecorator(TypeDecorator):
         # Kept as text: by CAST then. An IntEnum's INTEGER column needs none,
         # unless an older esuls made it TEXT (`_check_schema_drift`).
         self.text_column = self.numbers and impl_cls is Text
+        self.live_text = impl_cls is Text
         super().__init__()
 
     @property
@@ -1503,7 +1814,12 @@ class _EnumDecorator(TypeDecorator):
     def process_result_value(self, value, dialect):
         # An Enum (not an IntEnum) whose values are ints lives in a TEXT
         # column, which stores 2 as '2' (see `_enum_member`).
-        return None if value is None else _enum_member(self.enum_cls, value)
+        if value is None:
+            return None
+        try:
+            return _enum_member(self.enum_cls, value)
+        except ValueError:
+            return _read_old_json(value, functools.partial(_enum_member, self.enum_cls))
 
 
 class _FromJSONText(TypeDecorator):
@@ -1525,8 +1841,9 @@ class _FromJSONText(TypeDecorator):
 
     def __init__(self, impl_type):
         self._impl_type = impl_type
-        # A TEXT column of an older table: compared by number with CAST.
-        self.text_column = False
+        # A TEXT column of an older table: compared by number with CAST. A
+        # bool has no order to compare, but the text all the same.
+        self.text_column = self.live_text = False
         super().__init__()
 
     def load_dialect_impl(self, dialect):
@@ -1573,7 +1890,7 @@ class _DateText(TypeDecorator):
     def process_result_value(self, value, dialect):
         if value is None or isinstance(value, date):
             return value
-        return date.fromisoformat(_unquoted(value))
+        return _read_old_json(value, date.fromisoformat)
 
 
 class _BytesFromJSON(TypeDecorator):
@@ -1616,7 +1933,7 @@ def _literal_type(tp):
 def _was_json_until_0_28(ftype, sa_type) -> Optional[str]:
     """How the rows an older esuls wrote for this column differ, if they do: a
     NewType or alias over anything but a number, a list or a dict was JSON
-    text up to 0.28 (`_rewrite_json_aliases`). "str" text that may be a
+    text up to 0.28 (`_settle_old_json`). "str" text that may be a
     JSON string too; "bool" 'true' and 'false'; "bytes" '"b64:..."'; "json"
     any other quoted text, which no value of the type is."""
     if ftype is None or _resolve_alias(ftype) is ftype:
@@ -1639,69 +1956,230 @@ def _old_json_where(c: str, kind: str) -> str:
         return f"{q} IN ('true', 'false')"
     if kind == "bytes":
         return f"typeof({q}) = 'text' AND {q} GLOB '\"b64:*'"
-    return (f"typeof({q}) = 'text' AND {q} GLOB '\"*' "
-            f"AND json_valid({q}) AND json_type({q}) = 'text'")
+    # Valid JSON that begins with a quote is a string. Not by `json_type`: it
+    # raises on what is not JSON, and AND does not keep its order.
+    return f"typeof({q}) = 'text' AND {q} GLOB '\"*' AND json_valid({q})"
 
 
-def _is_old_json(kind: str, value) -> bool:
-    if kind == "bool":
-        return value in ("true", "false")
-    if not isinstance(value, str) or value[:1] != '"' or _unquoted(value) is value:
-        return False
-    return kind != "bytes" or _unquoted(value).startswith(_B64_PREFIX)
+def _from_old_json(kind: str, sa_type, dialect) -> Callable[[Any], Any]:
+    """A function for SQL: a value an older esuls wrote as JSON, as the column
+    stores it now; anything else, and what the type cannot read, as it is."""
+    def _native(value):
+        if kind == "bool":
+            return {"true": 1, "false": 0}.get(value, value)
+        plain = _unquoted(value)
+        if plain is value:
+            return value
+        try:
+            if kind == "str":
+                plain.encode()          # half a surrogate pair: not text to SQLite
+                return plain
+            if kind == "bytes":
+                if not plain.startswith(_B64_PREFIX):
+                    return value
+                return base64.b64decode(plain[len(_B64_PREFIX):])
+            read = sa_type.process_result_value(plain, dialect)
+            return value if type(read) is str else sa_type.process_bind_param(read, dialect)
+        except (ValueError, ArithmeticError, TypeError, AttributeError):
+            return value
+    return _native
 
 
-def _from_old_json(kind: str, value):
-    """A value an older esuls wrote as JSON, as the column stores it now; None
-    if it is none of those."""
-    if not _is_old_json(kind, value):
-        return None
-    if kind == "bool":
-        return int(value == "true")
-    if kind == "bytes":
-        return base64.b64decode(_unquoted(value)[len(_B64_PREFIX):])
-    return _unquoted(value)
+# Which columns may still hold what esuls up to 0.28 wrote as JSON, in a table
+# of the file itself: every column there was when the table was made, less those
+# looked at since. A str column cannot tell by its values, '"abc"' is JSON and
+# text too. 0.29.0 and 0.30.0 judged by the oldest and newest value, at every
+# start: a column of quoted text (an ETag) lost its quotes, one pair per start
+# (the audit of 0.30.0). A column that is not in it is never rewritten.
+#
+# Made only in files where some class has such an alias.
+_OLD_JSON = "_esuls_old_json"
 
 
-def _rewrite_json_aliases(conn, table: str, columns: "list[tuple[str, str, str]]") -> "dict[str, int]":
-    """Rewrite the rows an older esuls wrote as JSON, in a table it made.
+def _has_old_json_list(conn) -> bool:
+    return conn.exec_driver_sql(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (_OLD_JSON,)
+    ).first() is not None
 
-    Once, at the first start of this version: a column whose oldest and
-    newest values are still JSON is rewritten whole. A `str` column cannot be
-    told from its values alone — a JSON string is text too — so only that
-    look decides; for the other types the background check
-    (`_fix_stored_values`) also finds rows a process of an older version
-    writes afterwards. Dates and times go to UTC at once, or they would be
-    compared with their old offsets until that check. `OR IGNORE`: a row
-    whose new value a UNIQUE index already holds stays as it was, and is
-    read back all the same.
 
-    `columns`: (name, kind of JSON, how to convert: "datetime", "time",
-    "bytes", "bool", or the kind itself for SQL's json_extract).
-    """
-    done = {}
-    for c, kind, conv in columns:
-        ends = [conn.execute(text(
-            f'SELECT "{c}" FROM "{table}" WHERE "{c}" IS NOT NULL ORDER BY rowid {way} LIMIT 1'
-        )).first() for way in ("ASC", "DESC")]
-        if any(end is None or not _is_old_json(kind, end[0]) for end in ends):
+def _list_old_json(conn) -> None:
+    """Make `_OLD_JSON`, with every column there is now."""
+    conn.exec_driver_sql(
+        f'CREATE TABLE "{_OLD_JSON}" (tbl TEXT NOT NULL COLLATE NOCASE, '
+        f'col TEXT NOT NULL COLLATE NOCASE, PRIMARY KEY (tbl, col)) WITHOUT ROWID')
+    conn.exec_driver_sql(
+        f'INSERT INTO "{_OLD_JSON}" SELECT m.name, c.name '
+        f"FROM sqlite_master m, pragma_table_info(m.name) c "
+        f"WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite\\_%' ESCAPE '\\' "
+        f"AND m.sql NOT LIKE 'CREATE VIRTUAL%' AND m.name <> ?", (_OLD_JSON,))
+
+
+def _aliases_of(table: Table) -> "dict[str, tuple[str, Any]]":
+    """The columns an older esuls stored as JSON: name -> (kind, type)."""
+    return {c.name: (c.info["esuls_was_json"], c.type)
+            for c in table.columns if c.info.get("esuls_was_json")}
+
+
+def _keeps_text(declared: str) -> bool:
+    """Whether a column declared so stores text as it is (SQLite's affinities)."""
+    t = declared.upper()
+    return "INT" not in t and (
+        not t or any(k in t for k in ("CHAR", "CLOB", "TEXT", "BLOB")))
+
+
+@contextlib.contextmanager
+def _keys_and_triggers_off(dbapi):
+    """For rewriting a value as itself, in a transaction. A key and the rows
+    that refer to it change one after the other, which SQLite refused at every
+    start (the audit of 0.30.0), or answered with ON UPDATE SET NULL; and a
+    trigger would count it as a change of the user's."""
+    flags = (sqlite3.SQLITE_DBCONFIG_ENABLE_FKEY, sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER)
+    were = [dbapi.getconfig(flag) for flag in flags]
+    try:
+        for flag in flags:
+            dbapi.setconfig(flag, False)
+        yield
+    finally:
+        for flag, on in zip(flags, were):
+            dbapi.setconfig(flag, on)
+
+
+def _linked_columns(conn) -> "dict[tuple[str, str], set[tuple[str, str]]]":
+    """Each column in a foreign key -> those it refers to or is referred to by."""
+    links: dict = collections.defaultdict(set)
+    for table, col, parent, to in conn.exec_driver_sql(
+        'SELECT m.name, f."from", f."table", coalesce(f."to", (SELECT c.name FROM '
+        'pragma_table_info(f."table") c WHERE c.pk = f.seq + 1)) '
+        "FROM sqlite_master m, pragma_foreign_key_list(m.name) f "
+        "WHERE m.type = 'table' AND m.sql NOT LIKE 'CREATE VIRTUAL%'"
+    ).fetchall():
+        if to is not None:
+            a, b = (table.lower(), col.lower()), (parent.lower(), to.lower())
+            links[a].add(b)
+            links[b].add(a)
+    return links
+
+
+def _convert_old_json(conn, wanted: "dict[tuple[str, str], tuple[str, Any]]",
+                      pending: "Optional[set]" = None) -> int:
+    """Rewrite as native what an older esuls wrote as JSON in the columns
+    `wanted`, (table, column) -> (kind, type), and in those tied to them by
+    foreign keys, declared here or not: together, or the references break.
+    `pending`: the columns that may hold JSON at all (`_OLD_JSON`), if not
+    any; those settled here are taken out of it. Each value by itself: one the
+    type cannot read, or a UNIQUE index already holds, stays. Returns how many
+    were rewritten."""
+    dbapi = conn.connection.dbapi_connection
+    live = {(t.lower(), c.lower()): (t, c, ddl or "") for t, c, ddl in conn.exec_driver_sql(
+        "SELECT m.name, c.name, c.type FROM sqlite_master m, pragma_table_info(m.name) c "
+        "WHERE m.type = 'table' AND m.sql NOT LIKE 'CREATE VIRTUAL%'").fetchall()}
+    links = _linked_columns(conn)
+    total, seen = 0, set()
+    for first, (kind, sa_type) in wanted.items():
+        group, todo = [], [first]
+        while todo:
+            key = todo.pop()
+            if key in seen or (pending is not None and key not in pending):
+                continue
+            if key not in live:
+                if pending is not None:     # dropped since: the next one is new
+                    pending.discard(key)
+                continue
+            seen.add(key)
+            group.append(live[key])
+            todo.extend(links.get(key, ()))
+        if not group:
             continue
-        where = _old_json_where(c, kind)
-        if conv in ("datetime", "time", "bytes"):
-            rows = conn.execute(text(f'SELECT rowid, "{c}" FROM "{table}" WHERE {where}')).fetchall()
-            params = [{"v": v, "r": r} for r, old in rows
-                      if (v := _fixed(conv, old) if conv != "bytes" else _from_old_json(kind, old))
-                      is not None]
-            if params:
-                conn.execute(text(
-                    f'UPDATE OR IGNORE "{table}" SET "{c}" = :v WHERE rowid = :r'), params)
-            done[c] = len(params)
+        keys = {(t.lower(), c.lower()) for t, c, _ in group}
+        counts = [conn.exec_driver_sql(
+            f'SELECT count("{c}"), count(CASE WHEN {_old_json_where(c, kind)} THEN 1 END) FROM "{t}"'
+        ).first() for t, c, _ in group]
+        values, quoted = sum(n for n, _ in counts), sum(q for _, q in counts)
+        if not quoted:
+            if pending is not None:
+                pending -= keys
             continue
-        new = f'("{c}" = \'true\')' if kind == "bool" else f'json_extract("{c}", \'$\')'
-        done[c] = conn.execute(text(
-            f'UPDATE OR IGNORE "{table}" SET "{c}" = {new} WHERE {where}'
-        )).rowcount
-    return {c: n for c, n in done.items() if n}
+        names = ", ".join(f"{t}.{c}" for t, c, _ in group)
+        bad = [f"{t}.{c} ({ddl})" for t, c, ddl in group if not _keeps_text(ddl)]
+        if bad and kind not in ("bool", "bytes"):
+            logger.error(
+                f"{names}: {quoted} values esuls up to 0.28 stored as JSON left as they "
+                f"are: {', '.join(bad)} stores numbers, and would change them (00184 to "
+                f"184, digits past ~15 lost). Rebuild the column as TEXT with a migration."
+            )
+            continue                    # still pending: converted once it is TEXT
+        if pending is not None:
+            pending -= keys
+        if kind == "str" and quoted * 2 < values:
+            # Text of its own that looks like JSON, if this field became an
+            # alias only now, or 0.29.0 or 0.30.0 made the table. Left quoted
+            # it can still be put right; a quote taken off cannot.
+            logger.warning(
+                f"{names}: {quoted} of {values} values are quoted text, or JSON that "
+                f"esuls up to 0.28 wrote; left as they are. If they are JSON: "
+                + "; ".join(f'UPDATE "{t}" SET "{c}" = json_extract("{c}", \'$\') WHERE '
+                            f"{_old_json_where(c, kind)}" for t, c, _ in group)
+            )
+            continue
+        native = _from_old_json(kind, sa_type, conn.dialect)
+        left = 0
+
+        def _counted(value):
+            nonlocal left
+            new = native(value)
+            left += new is value
+            return new
+
+        dbapi.create_function("esuls_native", 1, _counted)
+        done = same = 0
+        for (t, c, _), (_, before) in zip(group, counts):
+            if before:
+                n = conn.exec_driver_sql(
+                    f'UPDATE OR IGNORE "{t}" SET "{c}" = esuls_native("{c}") '
+                    f"WHERE {_old_json_where(c, kind)}").rowcount
+                done, same = done + n, same + before - n
+        total += done - left
+        if done > left:
+            logger.info(f"{names}: {done - left} values stored as JSON by esuls up to 0.28 "
+                        f"rewritten as what they stand for")
+        if left or same:
+            logger.warning(
+                f"{names}: {left + same} values stored as JSON by esuls up to 0.28 stay so: "
+                f"{left} the type cannot read, {same} a UNIQUE index holds already"
+            )
+    return total
+
+
+def _settle_old_json(conn, table: Table, others: "list[Table]") -> None:
+    """At the first use of an existing `table`: what esuls up to 0.28 wrote as
+    JSON in it becomes native, once for good (`_OLD_JSON`).
+
+    In every table declared on the file at the same time: a query that joins
+    two on such a column found nothing until both had been used."""
+    aliases = _aliases_of(table)
+    if not _has_old_json_list(conn):
+        if not aliases:
+            return
+        _list_old_json(conn)
+    pending = {(t.lower(), c.lower()) for t, c in conn.exec_driver_sql(
+        f'SELECT tbl, col FROM "{_OLD_JSON}"').fetchall()}
+    mine = {(table.name.lower(), c.name.lower()) for c in table.columns} & pending
+    if not mine:
+        return
+    wanted: dict = {}
+    if aliases:
+        for t in [table, *(t for t in others if t is not table)]:
+            for c, how in _aliases_of(t).items():
+                key = (t.name.lower(), c.lower())
+                if key in pending:
+                    wanted.setdefault(key, how)
+    before = set(pending)
+    pending -= mine - set(wanted)       # declared as no alias: never was JSON
+    if wanted:
+        with _keys_and_triggers_off(conn.connection.dbapi_connection):
+            _convert_old_json(conn, wanted, pending)
+    if (settled := before - pending):
+        conn.exec_driver_sql(f'DELETE FROM "{_OLD_JSON}" WHERE tbl = ? AND col = ?', list(settled))
 
 
 def _python_to_sa_type(ftype):
@@ -1712,7 +2190,7 @@ def _python_to_sa_type(ftype):
         # Stored as what it stands for. Up to 0.28 everything but numbers
         # was JSON: `Money = NewType("Money", Decimal)` held '"9.50"', compared
         # and summed as text, a datetime kept its offset (the audit of 0.27.0,
-        # V4). Old rows are rewritten (`_rewrite_json_aliases`), and read back
+        # V4). Old rows are rewritten (`_settle_old_json`), and read back
         # meanwhile: each type also takes the JSON text (`_unquoted`).
         if type(mapped) in (Integer, Float, Boolean):
             return _FromJSONText(type(mapped)())
@@ -1799,7 +2277,9 @@ def _constraint(c, schema_class: type):
     if not isinstance(c, str):
         return c
     if (m := _CHECK_TEXT.match(c)):
-        return CheckConstraint(m.group(1))
+        # As written: ':none' in it was taken for a parameter, and the table
+        # made with NULL in its place (the audit of 0.30.0).
+        return CheckConstraint(m.group(1).replace(":", "\\:"))
     if (m := _UNIQUE_TEXT.match(c)):
         return UniqueConstraint(*(x.strip().strip('"') for x in m.group(1).split(",")))
     raise ValueError(
@@ -1856,6 +2336,11 @@ def _table_from_schema(metadata: MetaData, table_name: str, schema_class: type) 
             or f.default_factory is not dataclasses.MISSING
         )
         is_optional = _get_union_origin(declared) is not None
+        # `type MaybeStr = str | None`: None was refused (the audit of 0.30.0).
+        alias_optional = not is_optional and (
+            type(None) in get_args(_resolve_alias(declared))
+            and _get_union_origin(_resolve_alias(declared)) is not None)
+        is_optional = is_optional or alias_optional
         # A column is nullable if the declared type is Optional, OR the
         # dataclass field has a default (so callers can omit it), OR the
         # metadata explicitly opts out of NOT NULL.
@@ -1874,6 +2359,8 @@ def _table_from_schema(metadata: MetaData, table_name: str, schema_class: type) 
         )
         if was_json:
             col.info["esuls_was_json"] = was_json
+        if alias_optional and not has_default:
+            col.info["esuls_was_required"] = True
         columns.append(col)
 
         if f.metadata.get("unique"):
@@ -2040,8 +2527,11 @@ def _attach_pragmas(
                 cur.execute(f"PRAGMA wal_autocheckpoint={autocheckpoint}")
             # Last, so the PRAGMAs above still wait like any connection does.
             cur.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
-        finally:
+        except BaseException:
             cur.close()
+            dbapi_conn.close()          # nobody else would (the audit of 0.30.0)
+            raise
+        cur.close()
         # Make DDL transactional. See SQLA "Serializable isolation /
         # Savepoints / Transactional DDL" recipe for pysqlite.
         try:
@@ -2076,6 +2566,15 @@ def _attach_pragmas(
             dbapi.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
 
     if not writer:
+        @event.listens_for(engine, "checkin")
+        def _on_checkin(_dbapi_conn, record):
+            # From a read that was running when `close()` disposed the engine:
+            # the file stayed open until a garbage collection (the audit of
+            # 0.30.0).
+            marker = _engine_markers.get(engine)
+            if marker is not None and marker.disposed:
+                record.invalidate()
+
         return
 
     @event.listens_for(engine, "before_cursor_execute")
@@ -2478,7 +2977,7 @@ async def _run_fsyncs(rounds: _FsyncRounds, path: str) -> None:
             try:
                 failed = _fsync_failed.get(path)
                 if failed is not None:
-                    raise failed
+                    raise failed.with_traceback(None)       # it grew at every raise
                 await rounds.thread.run(
                     functools.partial(_fsync_wal, path, not rounds.dir_synced)
                 )
@@ -2572,6 +3071,23 @@ def _rollback_quietly(dbapi) -> None:
         pass
 
 
+def _begin(dbapi) -> None:
+    """`BEGIN IMMEDIATE` on the writer, by whoever holds the file's locks.
+
+    A transaction already open there is nobody's: Ctrl-C arrived in the middle
+    of a write, and the loop went on (`python -m asyncio`, a notebook). Every
+    later write failed, and the other processes found the file locked (the
+    audit of 0.30.0)."""
+    try:
+        dbapi.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError as e:
+        if "within a transaction" not in str(e):
+            raise
+        logger.warning("a write interrupted halfway is rolled back")
+        dbapi.rollback()
+        dbapi.execute("BEGIN IMMEDIATE")
+
+
 def _in_transaction(dbapi) -> bool:
     try:
         return dbapi.in_transaction
@@ -2610,8 +3126,8 @@ def _wrap_db_error(exc: BaseException, statement: Optional[str], params, dialect
 #     others sleep on NEXT, and Linux wakes them in order of arrival.
 #
 # A process keeps its turn for as long as it has writes ready, up to
-# `_TURN_SECONDS`, and for two more steps of its event loop after the last one,
-# in case another follows. Then it looks whether somebody holds NEXT: if so it
+# `_TURN_SECONDS`, and in a series of writes for two more steps of its event loop
+# after each one, in case another follows. Then it looks whether somebody holds NEXT: if so it
 # goes to the back of the queue, if not it goes on. Waiting costs no CPU, and
 # taking a turn nobody wants costs ~1 µs.
 #
@@ -2625,9 +3141,9 @@ def _wrap_db_error(exc: BaseException, statement: Optional[str], params, dialect
 #
 # So a process waiting for its turn looks at the queue, `_TURN_LOOK` after it
 # lined up and every `_TURN_PATIENCE` after that. NEXT held with TURN free, and
-# still so at two more looks (`_TURN_RELOOKS`), or TURN held with the file free
-# after `_TURN_PATIENCE` as the next in line: whoever holds it does not run. It
-# gives its place up
+# still so at two more looks (`_TURN_RELOOKS`); TURN held with the file free
+# after `_TURN_STUCK` as the next in line; both held with the file free, at two
+# looks in a row: whoever holds them does not run. It gives its place up
 # (`_Place`, a descriptor of its own, whose locks go with it) and moves to a new
 # pair of locks, the next GENERATION of the queue, two bytes further on. A
 # process that finds a newer generation in use follows it there, at its next
@@ -2666,6 +3182,11 @@ _TURN_RELOOKS = (0.003, 0.007)
 # each time it passes: the process whose turn it is may be stuck between two
 # writes, with the file free.
 _TURN_PATIENCE = 0.1
+# The next in line knows more: a turn is over after `_TURN_SECONDS`, or with the
+# transaction under way. So it tries after this, then twice as long each time,
+# up to `_TURN_PATIENCE` (at 0.1 s from the start, a writer that left the turn
+# with its loop stopped cost the others 100 ms each: the audit of 0.30.0).
+_TURN_STUCK = 0.02
 # A turn that arrives while the event loop is stuck is passed on after this.
 _TURN_ANSWER = 0.1
 # TURN of generation 0, where every esuls since 0.22 queues; NEXT is the byte
@@ -2754,17 +3275,26 @@ class _Place:
     the thread closes as soon as it wakes.
     """
     __slots__ = ("fd", "gen", "future", "mutex", "answered", "has_next", "next_since",
-                 "got", "dropped", "born", "looked", "suspect", "next_try")
+                 "got", "dropped", "over", "born", "looked", "suspect", "next_try",
+                 "tries")
 
     def __init__(self, fd: int, gen: _Generation, future: "asyncio.Future"):
         self.fd, self.gen, self.future = fd, gen, future
         self.mutex = threading.Lock()
         self.answered = threading.Event()
         self.has_next = self.got = self.dropped = False
+        self.over = False               # the thread has nothing left to do
         self.born = self.next_since = monotonic()
         self.looked = False
         self.suspect = 0                # looks in a row that found the queue stuck
         self.next_try = self.born + _TURN_PATIENCE
+        self.tries = 0                  # of `BEGIN`, as the next in line
+
+    def close(self) -> None:
+        """Once, under `mutex`: the number may be another file's by the second."""
+        fd, self.fd = self.fd, None
+        if fd is not None:
+            _close_turn_fd(fd)
 
     def next_look(self, now: float) -> float:
         if not self.looked:
@@ -2777,7 +3307,9 @@ class _Place:
         """Give it up: NEXT goes now, anything else when the thread wakes."""
         with self.mutex:
             self.dropped = True
-            if self.has_next:
+            if self.over:
+                self.close()
+            elif self.has_next:
                 with contextlib.suppress(OSError):
                     fcntl.fcntl(self.fd, _OFD_SETLK, self.gen.free_next)
 
@@ -2790,7 +3322,7 @@ def _line_up(place: _Place, loop, arrived: Callable[[_Place], None]) -> None:
         fcntl.fcntl(fd, _OFD_SETLKW, gen.take_next)
         with place.mutex:
             if place.dropped:
-                _close_turn_fd(fd)
+                place.close()
                 return
             place.has_next, place.next_since = True, monotonic()
         fcntl.fcntl(fd, _OFD_SETLKW, gen.take_turn)
@@ -2801,26 +3333,27 @@ def _line_up(place: _Place, loop, arrived: Callable[[_Place], None]) -> None:
     with place.mutex:
         place.has_next = False
         if place.dropped:
-            _close_turn_fd(fd)
+            place.close()
             return
-        place.got = got
+        place.got, place.over = got, not got
     try:
         loop.call_soon_threadsafe(arrived, place)
     except RuntimeError:                # the loop is closed
         with place.mutex:
             place.dropped = True
-        _close_turn_fd(fd)
+            place.close()
         return
     if got and not place.answered.wait(_TURN_ANSWER):
         with place.mutex:
             if place.answered.is_set():
                 return
-            place.got = False           # the loop is stuck: on to the next one
+            # The loop is stuck: on to the next one.
+            place.got, place.over = False, True
             with contextlib.suppress(OSError):
                 fcntl.fcntl(fd, _OFD_SETLK, gen.free_turn)
-            if loop.is_closed():        # and nobody will close it
+            if place.dropped or loop.is_closed():       # nobody will close it
                 place.dropped = True
-                _close_turn_fd(fd)
+                place.close()
 
 
 # What a look at the queue says to do (`_Turn.look`).
@@ -2836,7 +3369,8 @@ class _Turn:
 
     Every method runs on the loop; the waiting happens in `_line_up`.
     """
-    __slots__ = ("path", "fd", "gen", "held", "holder", "since", "place", "_free",
+    __slots__ = ("path", "fd", "gen", "held", "holder", "since", "place", "missed",
+                 "passed", "_free",
                  "_writer", "_close", "_let_go", "__weakref__")
 
     def __init__(self, path: str):
@@ -2851,6 +3385,8 @@ class _Turn:
         self._let_go = None
         self.since = 0.0                # when the current turn began
         self.place: Optional[_Place] = None     # while waiting for the turn
+        self.missed = False             # it came while the loop was busy, and went on
+        self.passed = 0                 # `got_past()` in a row
         self._writer: Callable[[], Optional[Engine]] = lambda: None
         self._close = None
 
@@ -2937,12 +3473,22 @@ class _Turn:
             if fd is None:
                 return False
             place = self.place = _Place(fd, self.gen, loop.create_future())
-            # Daemon: it sleeps in the kernel until another process is done,
-            # and this one must be able to exit meanwhile.
-            threading.Thread(
-                target=_line_up, args=(place, loop, functools.partial(self._arrived, lock)),
-                name="esuls-turn", daemon=True,
-            ).start()
+            try:
+                # Daemon: it sleeps in the kernel until another process is
+                # done, and this one must be able to exit meanwhile.
+                threading.Thread(
+                    target=_line_up, args=(place, loop, functools.partial(self._arrived, lock)),
+                    name="esuls-turn", daemon=True,
+                ).start()
+            except RuntimeError as e:
+                # No more threads, or memory. Left there, a place nobody waits
+                # in was waited for by every later write, 30 s each (the audit
+                # of 0.30.0).
+                logger.debug(f"no queue on {self.path}: {e}")
+                self.place = None
+                with place.mutex:
+                    place.close()
+                return False
         timeout = min(place.next_look(monotonic()), deadline - loop.time())
         await asyncio.wait((place.future,), timeout=max(0.0, timeout))
         return True
@@ -2950,15 +3496,19 @@ class _Turn:
     def _arrived(self, lock: "_WriteLock", place: _Place) -> None:
         with place.mutex:
             place.answered.set()
-            got = place.got and not place.dropped
+            fd = None
+            if place.got and not place.dropped and not self.held:
+                fd, place.fd = place.fd, None
+            else:
+                place.close()
         if self.place is place:
             self.place = None
-        if got and not self.held:
-            self.held, self.holder, self.since = True, place.fd, monotonic()
+            self.missed = fd is None
+        if fd is not None:
+            self.held, self.holder, self.since = True, fd, monotonic()
+            self.passed = 0
             self._free = place.gen.free_turn
-            self._let_go = weakref.finalize(self, _close_turn_fd, place.fd)
-        else:
-            _close_turn_fd(place.fd)
+            self._let_go = weakref.finalize(self, _close_turn_fd, fd)
         _wake(place.future)
         lock.settle()                   # whoever wanted it may have given up
 
@@ -2967,6 +3517,12 @@ class _Turn:
         caller's deadline has passed."""
         place = self.place
         if place is None:
+            if self.missed or final:
+                # A loop whose steps last longer than `_TURN_ANSWER` misses each
+                # turn: back at the end of the queue it never wrote, nor failed
+                # after its 30 s (the audit of 0.30.0).
+                self.missed = False
+                return _TRY
             return _AGAIN               # it came, or it could not: take() tells
         now = monotonic()
         with place.mutex:
@@ -2980,6 +3536,7 @@ class _Turn:
                 next_held = not has_next and _found_at(
                     fcntl.fcntl(place.fd, _OFD_GETLK, place.gen.take_next)) is not None
             except OSError:
+                place.looked, place.next_try = True, now + _TURN_PATIENCE
                 return _TRY
         place.looked = True
         if newer is not None:           # the others moved on: follow them
@@ -2996,17 +3553,32 @@ class _Turn:
             self.move()
             return _AGAIN
         place.suspect = 0
-        if has_next and not final:
+        if has_next and not place.tries:
             # Patient with the turn's holder from when it had somebody next, not
             # from when we lined up: after a long queue, the first gap between
             # two of its transactions passed for a holder that does not run.
-            place.next_try = max(place.next_try, place.next_since + _TURN_PATIENCE)
+            place.next_try = place.next_since + _TURN_STUCK
         if turn_held and (final or now >= place.next_try):
-            place.next_try = now + _TURN_PATIENCE
-            return _TRY_PAST if has_next else _TRY
+            if not has_next:
+                place.next_try = now + _TURN_PATIENCE
+                return _TRY
+            place.tries += 1
+            place.next_try = now + min(_TURN_STUCK * 2 ** place.tries, _TURN_PATIENCE)
+            return _TRY_PAST
         if not turn_held:               # about to come: not a look per loop step
             place.next_try = max(place.next_try, now + _TURN_LOOK)
         return _TRY if final else _WAIT
+
+    def got_past(self, what: str) -> None:
+        """`BEGIN` found the file free without the turn, on the `what` of a look."""
+        if self.place is None:
+            return
+        self.passed += 1
+        # Next in line, and the turn's holder idle. Or further back, twice in a
+        # row: neither it nor the next in line runs (the audit of 0.30.0: with
+        # both stopped, every transaction of the others waited 0.1 s).
+        if what is _TRY_PAST or self.passed > 1:
+            self.move()
 
     def drop(self) -> None:
         """Give up the place in the queue."""
@@ -3018,6 +3590,7 @@ class _Turn:
         """Queue from now on in a newer generation: the next one, or `number`."""
         self.end()
         self.drop()
+        self.passed = 0
         number = max(self.gen.number + 1, number or 0)
         self.gen = _generation(number)
         self.since = 0.0
@@ -3084,6 +3657,8 @@ def _forget_the_parents_connections() -> None:
         _users_by_path.clear()
     _wal_syncs.clear()
     _dates_checked.clear()
+    _dates_looks.clear()
+    _dates_tasks.clear()
     _flushing.clear()
     _disk_fast.clear()
     _off_loop_until.clear()
@@ -3165,7 +3740,7 @@ class _Baton:
     handed over longer ago than that and not yet taken. The slow loop's writer
     finds it gone when its loop runs, and waits again.
     """
-    __slots__ = ("_mutex", "_holder", "_waiting", "_handed")
+    __slots__ = ("_mutex", "_holder", "_waiting", "_handed", "__weakref__")
 
     def __init__(self):
         self._mutex = threading.Lock()
@@ -3233,6 +3808,16 @@ class _Baton:
                 ) from None
             raise
 
+    def lend(self, holder) -> None:
+        """`holder` is done with the writer, but its loop may not be running to
+        say so: like a baton handed over, whoever waits may take it back."""
+        with self._mutex:
+            if self._holder is holder:
+                self._handed = monotonic()
+
+    def taken_by_another(self, holder) -> bool:
+        return self._holder is not None and self._holder is not holder
+
     def give(self, holder) -> None:
         with self._mutex:
             if self._holder is not holder:
@@ -3254,7 +3839,11 @@ class _Baton:
             return
 
 
-_batons: "dict[str, _Baton]" = {}
+# For as long as a `_WriteLock` refers to it: forgotten with the file's last
+# AsyncDB, while the lock of another loop kept it, the next lock got a new one,
+# and two loops wrote on the one connection together (the audit of 0.30.0:
+# confirmed rows missing, rows of failed transactions in the file).
+_batons: "weakref.WeakValueDictionary[str, _Baton]" = weakref.WeakValueDictionary()
 
 
 def _baton_of(path: str) -> _Baton:
@@ -3263,6 +3852,12 @@ def _baton_of(path: str) -> _Baton:
         if baton is None:
             baton = _batons[path] = _Baton()
         return baton
+
+
+# A write that asks for the lock this soon after the last one gave it back is
+# one of a series; and after this many that did not, there are no series.
+_IN_A_ROW = 0.001
+_SERIES = 3
 
 
 class _WriteLock(asyncio.Lock):
@@ -3282,10 +3877,16 @@ class _WriteLock(asyncio.Lock):
         self.waiting = 0
         self._lingering = False
         self._idle_steps = 0
+        self._released = 0.0
+        self._series = _SERIES          # > 0: writes have been coming in series
         self.pending: "collections.deque" = collections.deque()     # `_WriteQueue`'s
         self.thread = _WriterThread()
 
     async def acquire(self) -> bool:
+        if self.locked() or monotonic() - self._released < _IN_A_ROW:
+            self._series = _SERIES
+        elif self._series:
+            self._series -= 1
         self.waiting += 1
         try:
             await super().acquire()
@@ -3307,20 +3908,35 @@ class _WriteLock(asyncio.Lock):
     def release(self) -> None:
         self.baton.give(self)
         super().release()
+        self._released = monotonic()
         self.settle()
 
     def settle(self) -> None:
         """End the turn if it is over, or if nobody here is writing or about to.
 
-        "About to" includes the next two steps of the loop, enough for a task
-        that yields with `sleep(0)`: writing one transaction after the other, it
-        would change process at each.
+        Where writes come in series, "about to" includes the next two steps of
+        the loop, enough for a task that yields with `sleep(0)`: it would change
+        process at each. Not where they come one at a time: the loop may not run
+        again for long (a synchronous program between two `run_until_complete()`,
+        work on the CPU), and the others paid for it, 84-94 ms a transaction
+        (the audit of 0.30.0).
         """
-        if not self.turn.held or self.locked():
+        if self.locked():
+            return
+        if not self.turn.held:
+            if (self.turn.place is not None
+                    and not (self.waiting or self.pending or self._series)):
+                # Written without the turn (`got_past`), or given up. The place
+                # is for nobody, and the turn would come to a loop that may
+                # not be running.
+                self.turn.drop()
             return
         if self.turn.expired():
             self.turn.end()
         elif not (self.waiting or self.pending):
+            if not self._series:
+                self.turn.end()
+                return
             self._idle_steps = 0
             if not self._lingering:
                 self._lingering = True
@@ -3352,12 +3968,17 @@ def _locked_out() -> sa_exc.OperationalError:
     )
 
 
+def _inside_its_own_transaction(state: dict, key: str) -> bool:
+    """Whether the running code is part of a write transaction on the file."""
+    return (state["lock_owners"].get(key) is asyncio.current_task()
+            or _migrating.get() == key or _transaction_here(key) is not None)
+
+
 def _refuse_to_wait_for_itself(state: dict, key: str, what: str) -> None:
     """A write that takes the lock, from inside this task's own `transaction()`
     on the file, would wait for the block it is part of: forever, with the file
     locked for every other process too (the 0.23.1 audit, B9)."""
-    if (state["lock_owners"].get(key) is asyncio.current_task()
-            or _migrating.get() == key or _transaction_here(key) is not None):
+    if _inside_its_own_transaction(state, key):
         # A task the block started counts as the block: `gather(db.save(a),
         # db.save(b))` in there waited forever (found re-running the audit on
         # 0.27.0).
@@ -3421,23 +4042,23 @@ async def _begin_immediate(
             if what is _WAIT or what is _AGAIN:
                 continue
             try:
-                dbapi.execute("BEGIN IMMEDIATE")
+                _begin(dbapi)
             except sqlite3.OperationalError as e:
                 if not _is_sqlite_busy(e) or loop.time() >= deadline:
                     raise
+                turn.passed = 0
                 continue                # whoever holds the turn is writing
-            if what is _TRY_PAST:
-                turn.move()             # next in line, and the turn's holder idle
+            turn.got_past(what)
             return
         try:
-            dbapi.execute("BEGIN IMMEDIATE")
+            _begin(dbapi)
             return
         except sqlite3.OperationalError as e:
             if not _is_sqlite_busy(e):
                 raise
             if not turn.newer():
                 break                   # somebody who does not take turns
-    await _retry_while_busy(lambda: dbapi.execute("BEGIN IMMEDIATE"), deadline)
+    await _retry_while_busy(lambda: _begin(dbapi), deadline)
 
 
 # Files this process has seen in WAL mode: `_ensure_wal` checks each one once
@@ -3700,7 +4321,10 @@ class _WriterThread:
 #   * SQLite up to 3.51.2 (3.50.7 and 3.44.6 have the fix) can corrupt the
 #     file when a commit resets the WAL at the instant a checkpoint starts on
 #     another connection: https://sqlite.org/wal.html#walresetbug. Under the
-#     write lock no process can commit, so it cannot happen.
+#     write lock no process can commit, so it cannot happen. The same goes for
+#     `AsyncDB.checkpoint()`, which ran beside the writers up to 0.30.0: with
+#     a commit made in the ~130 instructions it takes, 3.51.2 lost 124 of 200
+#     rows, `integrity_check` still "ok".
 #   * under steady writes there would always be pages it had not copied yet, so
 #     the WAL could never start over and would grow without limit.
 #
@@ -3722,7 +4346,16 @@ _SYNC_FRAMES = 1000
 # pages (~40 MB). It takes a background checkpoint that never gets to run, as
 # under `for x in xs: await db.save(x)`: point writes complete without giving
 # the loop back, so no other task runs until the last one.
-_CHECKPOINT_BACKSTOP = 10_000
+#
+# Not with a SQLite that has the WAL-reset bug: that checkpoint runs after the
+# COMMIT, the write lock already let go. Nothing is lost by it: such a loop
+# gives way every `_YIELD_EVERY`, and the WAL stays at ~4100 pages without.
+def _has_wal_reset_bug(version: "tuple[int, int, int]") -> bool:
+    return not (version >= (3, 51, 3) or (3, 50, 7) <= version < (3, 51)
+                or (3, 44, 6) <= version < (3, 45))
+
+
+_CHECKPOINT_BACKSTOP = 0 if _has_wal_reset_bug(sqlite3.sqlite_version_info) else 10_000
 # Rows written between two looks at the WAL. A look costs ~15 µs, half a point
 # write; a row adds a handful of pages (its own, and one per index).
 _LOOK_EVERY = 32
@@ -3941,7 +4574,11 @@ def _after_commit(db_path: Path, dbapi) -> None:
     last_salts, pages = cp.last
     if salts == last_salts and _wal_salts_at(key, pages + _CHECKPOINT_FRAMES) is None:
         return
-    cp.task = asyncio.get_running_loop().create_task(_run_checkpoint(cp, db_path))
+    # Not through the loop's task factory: an eager one runs it here and now,
+    # inside the write that is ending, whose lock it took for its own; and its
+    # transaction on the shared writer met another loop's (the audit of 0.30.0:
+    # transactions of the other loop committed in part).
+    cp.task = asyncio.Task(_run_checkpoint(cp, db_path), loop=asyncio.get_running_loop())
 
 
 def _checkpoint_file(path: str, writer=None) -> "tuple[Optional[bytes], int]":
@@ -3961,6 +4598,19 @@ def _checkpoint_file(path: str, writer=None) -> "tuple[Optional[bytes], int]":
         if after != salts:
             return after, 0
     return salts, max(pages, 0)
+
+
+def _checkpoint_and_end(path: str, writer, lock: "_WriteLock") -> "tuple[Optional[bytes], int]":
+    """`_checkpoint_file`, then the end of the writer's empty transaction, in
+    this same thread. The loop may have stopped: a synchronous program goes from
+    one `run_until_complete(db.save())` to the next, and the save that started
+    the checkpoint had returned. The file stayed locked, for every process,
+    until the loop ran again (the audit of 0.30.0)."""
+    try:
+        return _checkpoint_file(path, writer)
+    finally:
+        _rollback_quietly(writer)
+        lock.baton.lend(lock)
 
 
 def _restart_wal(dbapi) -> bool:
@@ -4037,10 +4687,11 @@ async def _run_checkpoint(cp: _Checkpoints, db_path: Path) -> None:
                 db_path, pair[0], dbapi, loop.time() + _WRITE_LOCK_TIMEOUT
             )
             try:
-                fut = _in_own_thread(_checkpoint_file, key, dbapi)
-                cancelled = await _wait_out(fut)
-            finally:
+                fut = _in_own_thread(_checkpoint_and_end, key, dbapi, lock)
+            except BaseException:       # no thread to end the transaction
                 _rollback_quietly(dbapi)
+                raise
+            cancelled = await _wait_out(fut)
             if cancelled:
                 fut.exception()         # retrieved: the cancellation wins
                 raise asyncio.CancelledError()
@@ -4227,25 +4878,31 @@ def _try_inline_write(db_path: Path, lock: _WriteLock, stmt: _FastStmt, params: 
 
 
 def _inline_write(db_path: Path, writer: Engine, dbapi, stmt: _FastStmt, params: tuple):
+    what = "BEGIN IMMEDIATE"
     try:
-        dbapi.execute("BEGIN IMMEDIATE")
-    except sqlite3.Error as e:
-        if isinstance(e, sqlite3.OperationalError) and _is_sqlite_busy(e):
-            return _NOT_NOW
-        if isinstance(e, sqlite3.ProgrammingError) and _is_stale_connection(e):
-            _forget_writer_dbapi(writer)
-            return _NOT_NOW
-        raise _wrap_db_error(e, "BEGIN IMMEDIATE", None, writer.dialect) from e
-    try:
-        rowcount = dbapi.execute(stmt.sql, params).rowcount
-    except Exception as e:
-        _rollback_quietly(dbapi)
-        raise _wrap_db_error(e, stmt.sql, params, stmt.dialect) from e
-    try:
+        try:
+            dbapi.execute(what)
+        except sqlite3.OperationalError as e:
+            if "within a transaction" not in str(e):
+                raise
+            _begin(dbapi)
+        what = stmt.sql
+        rowcount = dbapi.execute(what, params).rowcount
+        what = "COMMIT"
         dbapi.commit()
     except Exception as e:
+        if what == "BEGIN IMMEDIATE":
+            if isinstance(e, sqlite3.OperationalError) and _is_sqlite_busy(e):
+                return _NOT_NOW
+            if isinstance(e, sqlite3.ProgrammingError) and _is_stale_connection(e):
+                _forget_writer_dbapi(writer)
+                return _NOT_NOW
         _rollback_quietly(dbapi)
-        raise _wrap_db_error(e, "COMMIT", None, stmt.dialect) from e
+        raise _wrap_db_error(
+            e, what, params if what is stmt.sql else None, stmt.dialect) from e
+    except BaseException:               # Ctrl-C
+        _rollback_quietly(dbapi)
+        raise
     _after_commit(db_path, dbapi)
     return rowcount
 
@@ -4257,13 +4914,29 @@ _MAX_GROUP = 256
 
 class _WriteQueue:
     """Point writes waiting for one database file, in one event loop."""
-    __slots__ = ("pending", "task")
+    __slots__ = ("pending", "task", "timer")
 
     def __init__(self):
         self.pending: "collections.deque[tuple[_FastStmt, tuple, asyncio.Future]]" = (
             collections.deque()
         )
         self.task: "Optional[asyncio.Task]" = None
+        self.timer: "Optional[asyncio.TimerHandle]" = None
+
+
+def _expire_at_deadline(queue: _WriteQueue, loop) -> None:
+    """While the drain waits for the write lock: fail each write queued at its
+    own deadline. Behind transactions that came later, a `save()` waited up to
+    twice its 30 s (the audit of 0.30.0)."""
+    now = loop.time()
+    at = now + _WRITE_LOCK_TIMEOUT      # nothing queued later ends before
+    for item in queue.pending:
+        if not item[2].done():
+            if item[3] > now:
+                at = item[3]
+                break
+            item[2].set_exception(_locked_out())
+    queue.timer = loop.call_at(at, _expire_at_deadline, queue, loop)
 
 
 def _run_group(dbapi, batch: list) -> list:
@@ -4355,7 +5028,12 @@ async def _drain_writes(queue: _WriteQueue, db_path: Path, lock: _WriteLock) -> 
     batch: list = []
     try:
         while queue.pending:
+            if lock.locked() or lock.waiting or lock.baton.taken_by_another(lock):
+                _expire_at_deadline(queue, loop)
             async with lock:
+                if queue.timer is not None:
+                    queue.timer.cancel()
+                    queue.timer = None
                 batch = []
                 now = loop.time()
                 while queue.pending and len(batch) < _MAX_GROUP:
@@ -4415,6 +5093,9 @@ async def _drain_writes(queue: _WriteQueue, db_path: Path, lock: _WriteLock) -> 
                     _rollback_quietly(dbapi)
                     err = _wrap_db_error(e, None, None, writer.dialect)
                     outcomes = [(None, err)] * len(batch)
+                except BaseException:   # Ctrl-C
+                    _rollback_quietly(dbapi)
+                    raise
                 if any(out[1] is _AGAIN for out in outcomes):
                     queue.pending.extendleft(reversed(
                         [item for item, out in zip(batch, outcomes) if out[1] is _AGAIN]))
@@ -4445,6 +5126,9 @@ async def _drain_writes(queue: _WriteQueue, db_path: Path, lock: _WriteLock) -> 
         queue.pending.clear()
         raise
     finally:
+        if queue.timer is not None:
+            queue.timer.cancel()
+            queue.timer = None
         queue.task = None
         lock.settle()
 
@@ -4779,7 +5463,14 @@ class _ModelBase:
                     converted[k] = v
             else:
                 converted[k] = v
-        return cls(**converted)
+        # A field with init=False is in `to_dict()` too, and the constructor
+        # refused it (the audit of 0.30.0).
+        after = {f.name: converted.pop(f.name) for f in fields(cls)
+                 if not f.init and f.name in converted}
+        obj = cls(**converted)
+        for k, v in after.items():
+            object.__setattr__(obj, k, v)
+        return obj
 
     def _serialize_value(self, value):
         if value is None:
@@ -4811,16 +5502,16 @@ class _ModelBase:
         return value
 
 
-@functools.lru_cache(maxsize=None)
 def _transport_readers(cls) -> tuple:
-    """(type hints, field -> reader) for `from_dict`, once per class."""
-    hints = get_type_hints(cls)
-    readers = {}
-    for f in fields(cls):
-        read = _json_reader(hints.get(f.name))
-        if read is not None and not _is_bytes_field(hints.get(f.name)):
-            readers[f.name] = read
-    return hints, readers
+    """(type hints, field -> reader) for `from_dict`, once per class. Kept on
+    the class: a cache of them kept every class ever made alive (the audit of
+    0.30.0)."""
+    if (known := cls.__dict__.get("_esuls_readers")) is None:
+        hints = get_type_hints(cls)
+        readers = {f.name: read for f in fields(cls)
+                   if (read := _json_reader(hints.get(f.name))) is not None}
+        cls._esuls_readers = known = hints, readers
+    return known
 
 
 @dataclass
@@ -4866,6 +5557,16 @@ class TimestampedIntModel(IntIdModel):
 # that inherits from it keeps working because `TimestampedModel` has the
 # same fields + methods. New code can prefer the explicit names.
 BaseModel = TimestampedModel
+
+
+_class_numbers = itertools.count(1)
+
+
+def _class_number(cls) -> int:
+    """A number of the class's own, never given again (as id() is)."""
+    if (n := cls.__dict__.get("_esuls_number")) is None:
+        n = cls._esuls_number = next(_class_numbers)
+    return n
 
 
 def _clash_free_name(index: Index, table: str) -> str:
@@ -4999,7 +5700,11 @@ class AsyncDB(Generic[SchemaType]):
         self._composite_conflict_targets: set[frozenset[str]] = {
             frozenset(cols) for cols in unique_together
         }
-        self._db_key = f"{self.db_path}:{self.table_name}:{self.schema_class.__name__}"
+        # Of the class, not of its name: a second `Order` from another module,
+        # or the same with strict_schema, found the table "ready" and was
+        # never checked against it (the audit of 0.30.0).
+        self._db_key = (f"{self.db_path}:{self.table_name}:{_class_number(schema_class)}"
+                        f"{':strict' if strict_schema else ''}")
 
         # Build the SQLA Table synchronously — pure-Python, no I/O. The
         # MetaData is shared with every other AsyncDB on this file so that a
@@ -5063,7 +5768,7 @@ class AsyncDB(Generic[SchemaType]):
         # Enum columns, and how a value written to them is checked.
         self._enum_columns: Dict[str, Callable[[Any], Any]] = {
             c.name: c.type.coerce for c in self._table.columns
-            if isinstance(c.type, _EnumDecorator)
+            if isinstance(c.type, (_EnumDecorator, _UUIDDecorator))
         }
         # Columns a query can be BOUNDED by: the primary key and anything
         # declared `index` or `unique`. `_bounded()` reads this to decide
@@ -5088,6 +5793,12 @@ class AsyncDB(Generic[SchemaType]):
             if ix.unique and len(ix.columns) == 1
         )
         self._unique_columns &= self._indexed_columns
+        # Those whose index gives the order: not the numbers of an Enum kept as
+        # text, sorted by CAST.
+        self._sorted_columns: set[str] = {
+            c.name for c in self._table.columns if c.name in self._indexed_columns
+            and not getattr(c.type, "text_column", False)
+        }
 
     # ──────────────── engines + write lock ────────────────
 
@@ -5133,7 +5844,7 @@ class AsyncDB(Generic[SchemaType]):
         # everything first), and not a limit of 100,000, or an OFFSET that
         # reads 390,000 rows to skip them.
         small = (type(limit) is int and type(offset) in (int, type(None))
-                 and limit + (offset or 0) <= _INLINE_LIMIT)
+                 and 0 <= limit and limit + (offset or 0) <= _INLINE_LIMIT)
         on_index = bool(filters)
         for key, value in filters.items():
             name, op = self._split_key(key)
@@ -5144,16 +5855,18 @@ class AsyncDB(Generic[SchemaType]):
                                or len(value) > _INLINE_LIMIT):
                 on_index = False
                 continue
-            if name in self._unique_columns or not rows:
+            if name in self._unique_columns:
                 return True
-        if on_index and small and not order_by:
+        # SQLite uses one index: a second filter, indexed or not, is tested row
+        # by row, and so is a second ORDER BY column sorted (300,000 rows held
+        # the loop 50-95 ms, 2 million 290-490: the audit of 0.30.0).
+        if on_index and len(filters) == 1 and (not rows or small and not order_by):
             return True
         if not small or filters:
             return False
-        for entry in [order_by] if isinstance(order_by, str) else (order_by or ()):
-            if str(entry).lstrip("-") not in self._indexed_columns:
-                return False
-        return True
+        orders = [order_by] if isinstance(order_by, str) else list(order_by or ())
+        return not orders or (
+            len(orders) == 1 and str(orders[0]).removeprefix("-") in self._sorted_columns)
 
     def _pending_tx(self) -> Optional[Connection]:
         """The open transaction this table's schema was just made in, if any.
@@ -5231,6 +5944,11 @@ class AsyncDB(Generic[SchemaType]):
         conns = state.setdefault("read_conns", {})
         key = self._path_str
         conn = conns.get(key)
+        if conn is not None and conn.engine is not reader:
+            # Closed in another loop, and opened again: this one read the old
+            # file for good (the audit of 0.30.0).
+            self._drop_loop_read_conn()
+            conn = None
         if conn is None or conn.closed:
             conn = reader.connect().execution_options(isolation_level="AUTOCOMMIT")
             conns[key] = conn
@@ -5324,6 +6042,7 @@ class AsyncDB(Generic[SchemaType]):
             self._check_same_file(conn)
         if self._db_key in _initialized_dbs:
             self._schema_ready = True
+            self._check_dates_once()
             return
         if conn is None:
             # First use from inside a write `transaction()` on this file, or a
@@ -5345,8 +6064,9 @@ class AsyncDB(Generic[SchemaType]):
             # write) — two tasks, each holding the lock the other waits for.
             await self._init_or_migrate_schema(_raw_conn(conn))
             if isinstance(conn, _TransactionConn):
-                conn.on_commit.append(functools.partial(_initialized_dbs.add, self._db_key))
-                conn.on_commit.append(self._check_dates_once)
+                dbapi = _raw_conn(conn).connection.dbapi_connection
+                conn.on_commit.append(functools.partial(
+                    self._ready_after, dbapi, self._schema_now(dbapi)))
             return
         state = _db_loop_state()
         key = self._path_str
@@ -5384,6 +6104,27 @@ class AsyncDB(Generic[SchemaType]):
             self._schema_ready = True
             self._check_dates_once()
 
+    def _schema_now(self, dbapi) -> tuple:
+        """The table as it is in the file, with the columns still to convert."""
+        out = dbapi.execute(
+            "SELECT type, name, sql FROM sqlite_master WHERE tbl_name = ? COLLATE NOCASE "
+            "ORDER BY 1, 2", (self.table_name,)).fetchall()
+        if any(kind == "table" for kind, *_ in out) and dbapi.execute(
+                "SELECT 1 FROM sqlite_master WHERE name = ?", (_OLD_JSON,)).fetchone():
+            out.append(dbapi.execute(
+                f"SELECT col FROM {_OLD_JSON} WHERE tbl = ? COLLATE NOCASE ORDER BY 1",
+                (self.table_name,)).fetchall())
+        return tuple(map(str, out))
+
+    def _ready_after(self, dbapi, made: tuple) -> None:
+        """Once the transaction the table was first used in has ended. The block
+        may have undone it and ended well: `conn.rollback()`, a savepoint
+        rolled back. Marked as ready all the same, the table did not exist for
+        the rest of the process (the audit of 0.30.0)."""
+        if self._schema_now(dbapi) == made:
+            _initialized_dbs.add(self._db_key)
+            self._check_dates_once()
+
     def _check_dates_once(self) -> None:
         """Start `_fix_stored_values`, once per process and table, from
         whichever path made the table ready: started only on the normal one,
@@ -5392,101 +6133,116 @@ class AsyncDB(Generic[SchemaType]):
         mark = (self._path_str, self.table_name)
         if self._engines is None or mark in _dates_checked or not self._fixable_columns():
             return              # without engines: `_ensure_engines` calls again
-        _dates_checked.add(mark)
+        loop = asyncio.get_running_loop()
+        ref = _dates_tasks.get(mark)
+        task = None if ref is None else ref()
+        if task is not None and not task.done() and (
+                task.get_loop() is loop or task.get_loop().is_running()):
+            if task.get_loop() is loop:
+                self._datetimes_fixed = task
+            return                      # another AsyncDB of the table did
         # In a context of its own: started inside a transaction() block, it is
-        # no part of it, and its write waits for the block to end.
-        self._datetimes_fixed = asyncio.get_running_loop().create_task(
-            self._fix_stored_values(), context=contextvars.Context(),
+        # no part of it, and its write waits for the block to end. Not through
+        # an eager task factory, which would run it here.
+        self._datetimes_fixed = asyncio.Task(
+            self._fix_stored_values(), loop=loop, context=contextvars.Context(),
         )
+        _dates_tasks[mark] = weakref.ref(self._datetimes_fixed)
 
     def _fixable_columns(self) -> "list[tuple[str, str]]":
-        """The columns `_fix_stored_values` looks at, and how: "datetime" and
-        "time" for values with an offset other than UTC, or else the kind of
-        JSON an older esuls wrote (`_was_json_until_0_28`; not "str", whose
-        values cannot tell)."""
+        """The columns `_fix_stored_values` looks at, and how: "datetime" for
+        values with an offset other than UTC, or else the kind of JSON an
+        older esuls wrote (`_was_json_until_0_28`; not "str", whose values
+        cannot tell)."""
         out = []
         for c in self._table.columns:
             if isinstance(c.type, _UTCDateTimeDecorator):
                 out.append((c.name, "datetime"))
-            elif isinstance(c.type, _TimeDecorator):
-                out.append((c.name, "time"))
             elif c.info.get("esuls_was_json") not in (None, "str"):
                 out.append((c.name, c.info["esuls_was_json"]))
         return out
 
     async def _fix_stored_values(self) -> int:
         """Rewrite the values an older esuls, or a process of one, stored
-        otherwise: dates and times with an offset other than UTC, the JSON
-        text of a NewType or alias (the audit of 0.27.0, V4).
+        otherwise: dates with an offset other than UTC, the JSON text of a
+        NewType or alias (the audit of 0.27.0, V4).
 
         In the background, once per process and table: looking costs ~150 ms
         per million rows and column, too much to hold the write lock for at
-        every start. The look is a read, in a thread; only rows to rewrite, if
-        any, take the lock. Returns how many rows were rewritten.
+        every start. The look is a read, in a thread; only values to rewrite,
+        if any, take the lock. Returns how many were rewritten.
         """
+        mark = (self._path_str, self.table_name)
+        look = None
         try:
             fixable = self._fixable_columns()
-            cols = [c for c, _ in fixable]
-            kinds = dict(fixable)
             table = self.table_name
 
             def _wrong(c: str, kind: str) -> str:
                 if kind == "datetime":
-                    return f"(typeof(\"{c}\") = 'text' AND \"{c}\" NOT GLOB :g)"
-                if kind == "time":
-                    return (f"(typeof(\"{c}\") = 'text' AND \"{c}\" GLOB :tz "
-                            f"AND \"{c}\" NOT GLOB '*+00:00')")
+                    return f"(typeof(\"{c}\") = 'text' AND \"{c}\" NOT GLOB '{_UTC_TEXT_GLOB}')"
                 return f"({_old_json_where(c, kind)})"
 
-            where = " OR ".join(_wrong(c, k) for c, k in fixable)
-            # The engines as they are: reopened from here, the file came back
-            # after its last close() (found re-running the audit on 0.27.0).
-            if self._engines is None:
+            look = _dates_looks.get(mark)
+            if look is None:
+                look = _dates_looks[mark] = _Look(self._path_str, [
+                    ((c, kind), f'SELECT 1 FROM "{table}" WHERE {_wrong(c, kind)} LIMIT 1')
+                    for c, kind in fixable
+                ])
+            # Without a wait if it is over: in a loop about to end there is
+            # one step for this task, and the rewrite below finishes once begun.
+            found = (look.found.result() if look.found.done()
+                     else await asyncio.wrap_future(look.found))
+            if look.stopped:            # closed: a rewrite would open it again
                 return 0
-            reader = self._engines[1]
-
-            def _look() -> bool:
-                with reader.connect() as conn:
-                    return conn.execute(
-                        text(f'SELECT 1 FROM "{table}" WHERE {where} LIMIT 1'),
-                        {"g": _UTC_TEXT_GLOB, "tz": _OFFSET_TEXT_GLOB},
-                    ).first() is not None
-
-            if not await asyncio.to_thread(_look):
+            if not found:
+                _dates_checked.add(mark)
+                _dates_looks.pop(mark, None)
                 return 0
-            names = ", ".join(f'"{c}"' for c in cols)
 
             def _rewrite(conn) -> int:
-                rows = conn.execute(
-                    text(f'SELECT rowid, {names} FROM "{table}" WHERE {where}'),
-                    {"g": _UTC_TEXT_GLOB, "tz": _OFFSET_TEXT_GLOB},
-                ).fetchall()
+                # In SQL, a row at a time: a value a UNIQUE index holds already
+                # stopped the whole table at every start, and a column of the
+                # user's named rowid got every row the same date (the audit of
+                # 0.30.0).
+                dbapi = conn.connection.dbapi_connection
+                dbapi.create_function("esuls_utc", 1, lambda v: _in_utc_text(v) or v)
                 done = 0
-                for rowid, *values in rows:
-                    fixed = {
-                        c: u for c, v in zip(cols, values)
-                        if isinstance(v, str) and (u := _fixed(kinds[c], v)) not in (None, v)
-                    }
-                    if fixed:
-                        sets = ", ".join(f'"{c}" = :{c}' for c in fixed)
-                        conn.execute(
-                            text(f'UPDATE "{table}" SET {sets} WHERE rowid = :_rowid'),
-                            {**fixed, "_rowid": rowid},
-                        )
-                        done += 1
+                with _keys_and_triggers_off(dbapi):
+                    for c, kind in found:
+                        if kind == "datetime":
+                            done += conn.exec_driver_sql(
+                                f'UPDATE OR IGNORE "{table}" SET "{c}" = esuls_utc("{c}") '
+                                f'WHERE {_wrong(c, kind)} AND esuls_utc("{c}") IS NOT "{c}"'
+                            ).rowcount
+                    aliases = _aliases_of(self._table)
+                    done += _convert_old_json(
+                        conn, {(table.lower(), c.lower()): aliases[c]
+                               for c, kind in found if kind != "datetime"})
                 return done
 
             done = await self._locked_write(_rewrite, in_thread=True)
+            if not look.stopped:
+                _dates_checked.add(mark)
+            _dates_looks.pop(mark, None)
             if done:
                 logger.info(
-                    f"{table}: {done} rows had dates or times with an offset other "
-                    f"than UTC, or values stored as JSON by esuls up to 0.28, "
-                    f"compared wrongly as text; rewritten"
+                    f"{table}: {done} values were dates with an offset other than "
+                    f"UTC, or stored as JSON by esuls up to 0.28, compared wrongly "
+                    f"as text; rewritten"
                 )
             return done
         except Exception as e:
+            if look is not None and look.stopped:
+                return 0
+            _dates_checked.add(mark)            # not at every call
+            _dates_looks.pop(mark, None)
             logger.warning(f"{self.table_name}: stored values not checked: {e}")
             return 0
+        except BaseException:
+            # Its loop ends: the next use, in another one, goes on from here.
+            self._schema_ready = False
+            raise
 
     async def _run_migrations(self) -> None:
         """Apply the pending migrations, before anything else and on their own.
@@ -5532,7 +6288,20 @@ class AsyncDB(Generic[SchemaType]):
                     # Broken references already in the file (written with
                     # foreign keys off, by the sqlite3 shell say) are not the
                     # migrations' doing: only new ones fail them.
-                    before = set(conn.execute(text("PRAGMA foreign_key_check")).fetchall())
+                    # Nor is a key that refers to what cannot be referred to
+                    # ("foreign key mismatch"): the check itself fails on it,
+                    # and refused the very migration that repairs it (the
+                    # audit of 0.30.0).
+                    def _broken_keys() -> "Optional[set]":
+                        try:
+                            return set(conn.execute(text("PRAGMA foreign_key_check")).fetchall())
+                        except sa_exc.OperationalError as e:
+                            if "foreign key mismatch" not in str(e):
+                                raise
+                            logger.warning(f"{self.db_path}: foreign keys not checked: {e.orig}")
+                            return None
+
+                    before = _broken_keys()
                     if before:
                         logger.warning(
                             f"{self.db_path}: {len(before)} broken foreign key "
@@ -5551,8 +6320,18 @@ class AsyncDB(Generic[SchemaType]):
                     finally:
                         _migrating.reset(token)
                         dbapi.set_authorizer(None)
-                    broken = [r for r in conn.execute(text("PRAGMA foreign_key_check")).fetchall()
-                              if r not in before]
+                    after = _broken_keys()
+                    if after is None and before is not None:
+                        raise RuntimeError(
+                            f"migrations {applied} leave a foreign key that refers to no "
+                            f"unique column (foreign key mismatch): rolled back"
+                        )
+                    if before is None and after:
+                        # Hidden until now: whose doing they are, nobody can say.
+                        logger.warning(
+                            f"{self.db_path}: {len(after)} broken foreign key reference(s), "
+                            f"e.g. table {next(iter(after))[0]!r}, seen now that the check runs")
+                    broken = [r for r in after or () if before is not None and r not in before]
                     if broken:
                         raise RuntimeError(
                             f"migrations {applied} leave {len(broken)} broken foreign "
@@ -5615,7 +6394,8 @@ class AsyncDB(Generic[SchemaType]):
         `strict_schema=True`.
         """
         result = conn.execute(
-            text("SELECT name FROM sqlite_master WHERE type='table' AND name=:n"),
+            text("SELECT name FROM sqlite_master WHERE type='table' "
+                 "AND name=:n COLLATE NOCASE"),        # as SQLite looks it up
             {"n": self.table_name},
         )
         table_exists = result.fetchone() is not None
@@ -5644,6 +6424,15 @@ class AsyncDB(Generic[SchemaType]):
             # they exist, so this stays idempotent.
             self._own_the_declaration()
             _unclash_index_names(conn, self._metadata)
+            new = [t for t in self._tables_needed() if conn.exec_driver_sql(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (t.name,)
+            ).first() is None]
+            listed = _has_old_json_list(conn)
+            if not listed and any(_aliases_of(t) for t in new):
+                _list_old_json(conn)        # before they are there: they hold no JSON
+            elif listed:
+                conn.exec_driver_sql(
+                    f'DELETE FROM "{_OLD_JSON}" WHERE tbl = ?', [(t.name,) for t in new])
             try:
                 # This table and those it refers to, parents first; not every
                 # table of the file: a sibling was made from whatever
@@ -5697,38 +6486,25 @@ class AsyncDB(Generic[SchemaType]):
         info = conn.execute(
             text(f'PRAGMA table_info("{self.table_name}")')
         )
-        existing = {row[1] for row in info.fetchall()}
+        existing = {row[1].lower() for row in info.fetchall()}
+        # Values of a NewType or alias an older esuls wrote as JSON (the audit
+        # of 0.27.0, V4). Before the new columns: those hold none. In a
+        # thread: the first time it reads the column, the whole of it.
+        with _db_state_guard:
+            declared = list(self._metadata.tables.values())
+        await _own_thread_to_the_end(_settle_old_json, conn, self._table, declared)
         retrofit_names: set[str] = set()
         for col in self._table.columns:
-            if col.name in existing:
+            if col.name.lower() in existing:        # as SQLite compares them
                 continue
             type_ddl = col.type.compile(dialect=conn.dialect)
-            conn.execute(
-                text(
-                    f'ALTER TABLE "{self.table_name}" '
-                    f'ADD COLUMN "{col.name}" {type_ddl}{self._default_sql(col, conn.dialect)}'
-                )
+            # Not through text(): a default with ":name" in it was a missing
+            # parameter, and the table could not be opened (the audit of 0.30.0).
+            conn.exec_driver_sql(
+                f'ALTER TABLE "{self.table_name}" '
+                f'ADD COLUMN "{col.name}" {type_ddl}{self._default_sql(col, conn.dialect)}'
             )
             retrofit_names.add(col.name)
-        # Values of a NewType or alias an older esuls wrote as JSON (the audit
-        # of 0.27.0, V4). In a thread: it reads the column, the whole of it
-        # the first time.
-        aliases = [
-            (c.name, c.info["esuls_was_json"],
-             "datetime" if isinstance(c.type, _UTCDateTimeDecorator)
-             else "time" if isinstance(c.type, _TimeDecorator)
-             else c.info["esuls_was_json"])
-            for c in self._table.columns
-            if c.info.get("esuls_was_json") and c.name not in retrofit_names
-        ]
-        if aliases:
-            rewritten = await _own_thread_to_the_end(
-                _rewrite_json_aliases, conn, self.table_name, aliases)
-            for c, n in rewritten.items():
-                logger.info(
-                    f"{self.table_name}.{c}: {n} values stored as JSON by esuls up "
-                    f"to 0.28 rewritten as {self._table.c[c].type.compile(dialect=conn.dialect)}"
-                )
         # Pick up any index declared since the table was created. NOT
         # `metadata.create_all`: with checkfirst it skips an existing table
         # WHOLESALE, indexes included, so a `metadata={"unique": True}` added to
@@ -5854,6 +6630,8 @@ class AsyncDB(Generic[SchemaType]):
             return ""
         processor = col.type.dialect_impl(dialect).bind_processor(dialect)
         stored = processor(value) if processor else value
+        if isinstance(stored, memoryview):
+            stored = bytes(stored)
         if isinstance(stored, bool):
             return f" DEFAULT {int(stored)}"
         if isinstance(stored, int) or (isinstance(stored, float) and stored == stored
@@ -5889,6 +6667,8 @@ class AsyncDB(Generic[SchemaType]):
         # is no reason for a second one.
         present: set = set()
         for row in conn.execute(text(f'PRAGMA index_list("{self.table_name}")')).fetchall():
+            if row[4]:
+                continue        # partial: it covers some of the rows (the audit of 0.30.0)
             cols = tuple(r[2] for r in conn.execute(
                 text(f'PRAGMA index_info("{row[1]}")')).fetchall())
             present.add((cols, bool(row[2])))
@@ -5897,13 +6677,13 @@ class AsyncDB(Generic[SchemaType]):
         )).fetchall())
 
         skipped: list[str] = []
-        # The declared indexes, and the composite UNIQUE constraints
-        # (`__unique_together__`): made only with a new table, they were never
-        # added to an existing one.
+        # The declared indexes, and the UNIQUE constraints
+        # (`__unique_together__`, `__table_constraints__`): made only with a
+        # new table, they were never added to an existing one.
         wanted = [(index, [c.name for c in index.columns], bool(index.unique))
                   for index in self._table.indexes]
         for constraint in self._table.constraints:
-            if isinstance(constraint, UniqueConstraint) and len(constraint.columns) > 1:
+            if isinstance(constraint, UniqueConstraint) and len(constraint.columns):
                 wanted.append((None, [c.name for c in constraint.columns], True))
         for index, cols, unique in wanted:
             if (tuple(cols), unique) in present:
@@ -5989,7 +6769,7 @@ class AsyncDB(Generic[SchemaType]):
         info = conn.execute(
             text(f'PRAGMA table_info("{self.table_name}")')
         )
-        live_by_name = {row[1]: row for row in info.fetchall()}
+        live_by_name = {row[1].lower(): row for row in info.fetchall()}
         declared_by_name = {c.name: c for c in self._table.columns}
         # Dataclass field metadata is the source of truth for `required` —
         # SQLA Column doesn't carry that flag forward, so we look it up here.
@@ -5999,15 +6779,23 @@ class AsyncDB(Generic[SchemaType]):
 
         for name, col in declared_by_name.items():
             declared_ddl = col.type.compile(dialect=conn.dialect)
-            live_row = live_by_name.get(name)
+            live_row = live_by_name.get(name.lower())
             if live_row is None:
                 continue  # should not happen post-retrofit
             live_type = (live_row[2] or "")
             live_text = _normalise_sql_type(live_type) == "TEXT"
+            if name in retrofit_names and dataclass_field_meta.get(name, {}).get("required", False):
+                issues.append(
+                    f"column {self.table_name}.{name}: retrofitted via "
+                    f"ALTER TABLE ADD COLUMN but declared required=True. "
+                    f"SQLite cannot enforce NOT NULL on retrofitted columns; "
+                    f"pre-existing rows will have NULL in this column."
+                )
             if isinstance(col.type, (_FromJSONText, _EnumDecorator)) and live_text:
                 # Made by esuls when it stored this annotation as JSON (up to
                 # 0.23 for numbers, 0.28 for the rest), or as text. Compared by
                 # number with a CAST, which no index serves; as text 10 < 9.
+                col.type.live_text = True
                 if isinstance(col.type, _EnumDecorator) and not col.type.numbers:
                     continue
                 if isinstance(col.type, _FromJSONText) and isinstance(col.type._impl_type, Boolean):
@@ -6043,14 +6831,15 @@ class AsyncDB(Generic[SchemaType]):
                     f"SQLite is dynamically typed so reads may still work, "
                     f"but writes can store values the schema can't decode."
                 )
-            field_meta = dataclass_field_meta.get(name, {})
-            if name in retrofit_names and field_meta.get("required", False):
-                issues.append(
-                    f"column {self.table_name}.{name}: retrofitted via "
-                    f"ALTER TABLE ADD COLUMN but declared required=True. "
-                    f"SQLite cannot enforce NOT NULL on retrofitted columns; "
-                    f"pre-existing rows will have NULL in this column."
-                )
+
+        live_pk = [r[1].lower() for r in sorted(live_by_name.values(), key=lambda r: r[5]) if r[5]]
+        declared_pk = [c.name.lower() for c in self._table.primary_key]
+        if sorted(live_pk) != sorted(declared_pk):
+            issues.append(
+                f"table {self.table_name}: primary key ({', '.join(declared_pk)}) declared, "
+                f"({', '.join(live_pk) or 'none'}) in the table: save() needs it. SQLite "
+                f"changes it only by rebuilding the table, in a migration."
+            )
 
         # Constraints SQLite adds to an existing table only by rebuilding it:
         # declared since, they were never enforced, and nothing said so, not
@@ -6085,18 +6874,24 @@ class AsyncDB(Generic[SchemaType]):
                 f"dataclass does not declare. {rebuild}."
             )
         for name, col in declared_by_name.items():
-            live_row = live_by_name.get(name)
+            live_row = live_by_name.get(name.lower())
             if live_row is None or col.primary_key or name in retrofit_names:
                 continue
-            if bool(live_row[3]) != (not col.nullable):
+            if live_row[3] and col.info.get("esuls_was_required"):
+                logger.warning(
+                    f"column {self.table_name}.{name}: declared by an alias that allows None; "
+                    f"esuls up to 0.30.0 made it NOT NULL, so None is refused. {rebuild}."
+                )
+            elif bool(live_row[3]) != (not col.nullable):
                 want = "NOT NULL" if not col.nullable else "nullable"
                 issues.append(
                     f"column {self.table_name}.{name}: declared {want}, the table "
                     f"has it {'NOT NULL' if live_row[3] else 'nullable'}. {rebuild}."
                 )
 
-        for name in live_by_name:
-            if name not in declared_by_name:
+        known = {name.lower() for name in declared_by_name}
+        for name in (row[1] for row in live_by_name.values()):
+            if name.lower() not in known:
                 issues.append(
                     f"column {self.table_name}.{name}: present in DB but not "
                     f"on {self.schema_class.__name__}. Either drop it via a "
@@ -6161,13 +6956,6 @@ class AsyncDB(Generic[SchemaType]):
                 f"close() of {key} inside a write transaction() on it, or a task "
                 f"it started, would wait for the transaction to end: close after the block"
             )
-        fixing = self._datetimes_fixed
-        if fixing is not None and not fixing.done():
-            # It reopened the file after its last close() (found re-running
-            # the audit on 0.27.0); it starts again at the next first use.
-            fixing.cancel()
-            await asyncio.wait((fixing,))
-            _dates_checked.discard((key, self.table_name))
         self._engines = None
         self._schema_ready = False
         with _db_state_guard:
@@ -6177,6 +6965,7 @@ class AsyncDB(Generic[SchemaType]):
                 users.discard(self)
                 if users:
                     return              # another AsyncDB still uses the file
+        await _end_date_checks(key)
         queue = state["queues"].get(key)
         if queue is not None and queue.task is not None:
             await asyncio.wait((queue.task,))
@@ -6194,7 +6983,6 @@ class AsyncDB(Generic[SchemaType]):
                     await asyncio.wait((rounds.task,))
                 rounds.thread.stop()
             sync = _wal_syncs.pop(key, None)
-            _fsync_failed.pop(key, None)
             _forget_the_disk(key)
             lock.turn.drop()
             lock.turn.end()
@@ -6203,8 +6991,17 @@ class AsyncDB(Generic[SchemaType]):
             with _db_state_guard:
                 pair = _engines_by_path.pop(key, None)
                 _wal_files.discard(key)
-            if pair is not None:
-                await self._dispose(pair, sync)
+            if pair is not None and await self._dispose(pair, sync):
+                _fsync_failed.pop(key, None)
+            elif pair is not None and key in _fsync_failed:
+                # A reader of another process: what the failed fsync may have
+                # lost is still only in the -wal, and the writes confirmed
+                # after reopening went with it (the audit of 0.30.0).
+                logger.error(
+                    f"{key} closed after an fsync failed, but another process reads it "
+                    f"and its -wal could not be emptied: no write will be confirmed as "
+                    f"durable until a close() that can"
+                )
             lock.turn.close()
             with _db_state_guard:
                 for mark in [m for m in _dates_checked if m[0] == key]:
@@ -6218,7 +7015,8 @@ class AsyncDB(Generic[SchemaType]):
             state["init_locks"].pop(key, None)
         _sweep_files()
 
-    async def _dispose(self, pair: "tuple[Engine, Engine]", sync: "Optional[_WalSync]") -> None:
+    async def _dispose(self, pair: "tuple[Engine, Engine]", sync: "Optional[_WalSync]") -> bool:
+        """Whether the WAL was emptied into the file."""
         writer, reader = pair
         # Mark disposed BEFORE the actual dispose so a finalizer racing
         # against close() (rare but possible if GC kicks in mid-method)
@@ -6229,10 +7027,12 @@ class AsyncDB(Generic[SchemaType]):
                 marker.disposed = True
 
         wal_of = self._path_str
+        here = asyncio.get_running_loop()
 
-        def _teardown() -> None:
+        def _teardown() -> bool:
             if sync is not None and sync.running():
                 sync.thread.join()      # it has the -wal open
+            _let_go_in_other_loops(wal_of, here)
             _drop_wal_fd(wal_of)
             for engine in (reader, writer):
                 try:
@@ -6258,16 +7058,21 @@ class AsyncDB(Generic[SchemaType]):
                 raw = sqlite3.connect(uri, uri=True, timeout=5.0)
             except sqlite3.Error as e:
                 logger.debug(f"close(): {self.db_path} not reopened: {e}")
-                return
+                return not os.path.exists(self._path_str)       # deleted: nothing left in it
             try:
                 try:
+                    # Not a checkpoint of its own after committing the
+                    # statistics: beside other processes' commits it can meet
+                    # the WAL-reset bug. The next line's takes the write lock.
+                    raw.execute("PRAGMA wal_autocheckpoint=0")
                     raw.execute("PRAGMA analysis_limit=400")
                     raw.execute("PRAGMA optimize=0x10002")
                 except sqlite3.Error as e:
                     logger.debug(f"close(): PRAGMA optimize skipped: {e}")
-                raw.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                return raw.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
             except sqlite3.Error as e:
                 logger.debug(f"close(): wal_checkpoint skipped: {e}")
+                return False
             finally:
                 raw.close()
 
@@ -6275,22 +7080,24 @@ class AsyncDB(Generic[SchemaType]):
             fut = asyncio.ensure_future(asyncio.to_thread(_teardown))
             if await _wait_out(fut):
                 raise asyncio.CancelledError()
-            fut.result()
+            return fut.result()
         except RuntimeError:
-            _teardown()                 # interpreter exiting (atexit): no new threads
+            return _teardown()          # interpreter exiting (atexit): no new threads
 
     async def checkpoint(self, mode: str = "PASSIVE") -> tuple[int, int, int]:
         """Run `PRAGMA wal_checkpoint(<mode>)`. Returns (busy, log, checkpointed).
 
-        On a RAW connection, outside any transaction, and that is required
-        rather than tidy. The writer engine begins with `BEGIN IMMEDIATE` (it
-        has to — see `_attach_pragmas`), so the first statement on one of its
-        connections takes a write lock, and a checkpoint inside a write
-        transaction fails with SQLITE_LOCKED: "database table is locked". A
-        checkpoint is a file-level operation, not a query, and has no business
-        being in a transaction in the first place.
+        It queues for the file's write lock like a write, for up to 30 s, and
+        writers wait while it runs. Beside them, a commit at the wrong instant
+        lost committed rows on SQLite up to 3.51.2 (see `_CHECKPOINT_FRAMES`);
+        and one asked for while the background checkpoint ran did nothing
+        (busy=1). Inside a `transaction()` of its own the lock is already held.
 
-        Same reasoning, and the same shape, as the checkpoint in `close()`.
+        On a connection of its own, as SQLite refuses a checkpoint inside a
+        write transaction ("database table is locked"): PASSIVE runs beside an
+        empty one on the writer. The other modes take SQLite's write lock by
+        themselves, before they look at the WAL, so there only this process's
+        writers are kept out here.
         """
         if mode not in ("PASSIVE", "FULL", "RESTART", "TRUNCATE"):
             raise ValueError(f"Invalid checkpoint mode: {mode!r}")
@@ -6304,7 +7111,19 @@ class AsyncDB(Generic[SchemaType]):
             finally:
                 raw.close()
 
-        return await asyncio.to_thread(_run)
+        state = _db_loop_state()
+        key = self._path_str
+        if _inside_its_own_transaction(state, key):
+            return await _own_thread_to_the_end(_run)
+        deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
+        async with self._write_lock_in(state):
+            if mode != "PASSIVE":
+                return await _own_thread_to_the_end(_run)
+            _, dbapi = await _open_write(self.db_path, deadline)
+            try:
+                return await _own_thread_to_the_end(_run)
+            finally:
+                _rollback_quietly(dbapi)
 
     async def list_migrations(self) -> List[Dict[str, Any]]:
         """List all migrations next to this db with their applied status.
@@ -6375,6 +7194,8 @@ class AsyncDB(Generic[SchemaType]):
         try:
             try:
                 yield conn
+                if conn._results:
+                    conn.buffer_results()
                 conn._dbapi = None
                 # Over for the tasks it started: during a durable COMMIT, in a
                 # thread, they made a first use on its connection (found
@@ -6395,6 +7216,7 @@ class AsyncDB(Generic[SchemaType]):
             except BaseException:
                 conn._dbapi = None
                 conn.done = True
+                conn.buffer_results()
                 if conn._sa is not None and conn._trans.is_active:
                     conn._trans.rollback()
                 # Without SQLAlchemy; and after a COMMIT that SQLite refused (a
@@ -6542,6 +7364,13 @@ class AsyncDB(Generic[SchemaType]):
         column = self._table.c[self._validate_column(name)]
         if type(column.type) in (Integer, Float):
             return type_coerce(column, _NumberColumn(column.type))
+        if (isinstance(column.type, _FromJSONText)
+                and not isinstance(column.type._impl_type, Boolean)):
+            # A NewType or alias over a number: as a plain one (the audit of
+            # 0.30.0). In a TEXT column of an older table, by CAST.
+            kind = column.type._impl_type
+            return type_coerce(
+                sa_cast(column, kind) if column.type.text_column else column, _NumberColumn(kind))
         return column
 
     def _split_key(self, key: str) -> "tuple[str, str]":
@@ -6670,7 +7499,9 @@ class AsyncDB(Generic[SchemaType]):
         data = asdict(item)
         if data.get("id") is None and "id" in data:
             id_col = self._table.c.get("id")
-            if id_col is not None and _is_integer_type(id_col.type):
+            if id_col is not None and not id_col.primary_key:
+                pass                    # a field like another: None
+            elif id_col is not None and _is_integer_type(id_col.type):
                 # Let SQLite assign rowid: a NULL does it as well as no value.
                 # A batch keeps the NULL: executemany binds every row with
                 # the columns of the first, and a new row first made the ids
@@ -6702,6 +7533,8 @@ class AsyncDB(Generic[SchemaType]):
         same operator set. The `_key_for_error` argument is used purely
         for error messages on `__between` mis-shapes.
         """
+        if type(value) is bool and op in ("gt", "lt", "gte", "lte"):
+            value = literal(value, type_=lhs.type)      # SQLAlchemy refuses `< True`
         if op == "gt":
             return lhs > value
         if op == "lt":
@@ -6724,6 +7557,16 @@ class AsyncDB(Generic[SchemaType]):
                     many = _many_values(lhs, value)
                     if many is not None:
                         value = many
+                elif (_is_number_type(lhs.type) or isinstance(lhs.type, _FromJSONText)
+                      and not isinstance(lhs.type._impl_type, Boolean)
+                      ) and not any(map(_is_clause, value)):
+                    # SQLAlchemy gives them the type of the first: [True, 5]
+                    # was refused, [2.0, 2**53 + 1] lost the second (the audit
+                    # of 0.30.0).
+                    value = bindparam(None, [
+                        (int(v) if v == v.to_integral_value() else float(v))
+                        if isinstance(v, Decimal) and v.is_finite() else v for v in value
+                    ], type_=lhs.type, expanding=True, unique=True)
             return lhs.in_(value) if op == "in" else lhs.not_in(value)
         if op == "is_null":
             # is_null=True → IS NULL; is_null=False → IS NOT NULL.
@@ -6782,6 +7625,12 @@ class AsyncDB(Generic[SchemaType]):
             for c in self._table.columns
             if c.name != "created_at" and not c.primary_key
         }
+        if not update_cols:
+            # Nothing but the key (and created_at): the row stays as it is.
+            # DO UPDATE wants something to set, and every save failed (the
+            # audit of 0.30.0); DO NOTHING would say no row was written.
+            key = next(iter(self._table.primary_key.columns))
+            update_cols = {key.name: key}
         return stmt.on_conflict_do_update(
             index_elements=list(conflict_target),
             set_=update_cols,
@@ -6862,13 +7711,20 @@ class AsyncDB(Generic[SchemaType]):
             _pre_begun.add(id(dbapi))
 
             def _run():
-                with _guarded(dbapi), writer.begin() as conn:   # takes over the transaction
-                    result = fn(conn)
-                    _still_open(dbapi, writer.dialect)
+                with _guarded(dbapi), writer.connect() as conn:
+                    trans = conn.begin()        # takes over the transaction
+                    try:
+                        result = fn(conn)
+                        _still_open(dbapi, writer.dialect)
+                        _timed(self._path_str, trans.commit)
+                    except BaseException:
+                        if trans.is_active:
+                            trans.rollback()
+                        raise
                     return result
 
             try:
-                if in_thread or _is_durable(writer):
+                if in_thread or _is_durable(writer) or _commits_off_loop(self._path_str):
                     result = await lock.thread.run(_run)
                 else:
                     result = _run()
@@ -6967,7 +7823,8 @@ class AsyncDB(Generic[SchemaType]):
         per-loop registry and SQLAlchemy's properties at every read."""
         loop = asyncio.get_running_loop()
         hot = self._hot_read
-        if hot is not None and hot[0]() is loop and not hot[1].closed:
+        if (hot is not None and hot[0]() is loop and not hot[1].closed
+                and hot[1].engine is reader):
             return hot[2]
         conn = self._loop_read_conn(reader)
         dbapi = conn.connection.dbapi_connection
@@ -7528,6 +8385,7 @@ class AsyncDB(Generic[SchemaType]):
         values — runs a statement compiled once per shape (`_FastRead`);
         anything else takes the SQLAlchemy path below, with the same results.
         """
+        order_by = _ordering(order_by)
         if _FAST_READS:
             done, rows = await self._compiled_read("find", filters, order_by, limit, offset,
                                                    self._make_row)
@@ -7586,6 +8444,7 @@ class AsyncDB(Generic[SchemaType]):
             columns = [columns]         # not its letters, one column each
         if not columns:
             raise ValueError("find_columns() requires at least one column")
+        order_by = _ordering(order_by)
         validated = [self._validate_column(c) for c in columns]
         stmt = select(*(self._table.c[c] for c in validated))
         for clause in self._build_filter_clause(filters):
@@ -7641,6 +8500,7 @@ class AsyncDB(Generic[SchemaType]):
         idiom. `order_by` is supported so "most recent matching row" is
         a one-call operation (`find_one(order_by="-created_at", user=u)`).
         """
+        order_by = _ordering(order_by)
         if _FAST_READS:
             done, rows = await self._compiled_read("find", filters, order_by, 1, None,
                                                    self._make_row)
@@ -7835,6 +8695,13 @@ class AsyncDB(Generic[SchemaType]):
             return getattr(func, kind)(_decimal_ordered(col), type_=col.type)
         if kind in ("sum", "avg"):
             return getattr(func, kind)(col, type_=NullType())
+        if isinstance(col.type, _FromJSONText) and col.type.live_text:
+            # Numbers in a TEXT column: as text 9 was the most of 9 and 10
+            # (the audit of 0.30.0).
+            return getattr(func, kind)(sa_cast(col, col.type._impl_type), type_=col.type)
+        if isinstance(col.type, _EnumDecorator) and col.type.text_column:
+            return getattr(func, kind)(sa_cast(col, Integer()), type_=_EnumDecorator(
+                col.type.enum_cls, impl_cls=Integer))
         return getattr(func, kind)(col)
 
     async def stream(
@@ -7887,7 +8754,12 @@ class AsyncDB(Generic[SchemaType]):
                 rows = await _in_thread_to_the_end(result.mappings().fetchmany, batch_size)
                 if not rows:
                     break
-                for row in rows:
+                for i, row in enumerate(rows):
+                    # A step for the loop: 100,000 rows of a batch held it 480
+                    # ms (the audit of 0.30.0).
+                    if not i & 63 and monotonic() - _yielded.t > _YIELD_EVERY:
+                        await asyncio.sleep(0)
+                        _yielded.t = monotonic()
                     yield self._make(dict(row))
 
     async def delete(

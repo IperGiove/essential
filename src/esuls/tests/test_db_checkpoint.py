@@ -339,6 +339,8 @@ async def test_writes_that_never_yield_are_caught_by_the_backstop(tmp_path, monk
     the backstop stays for writes faster than that, so it is tested without."""
     monkeypatch.setattr(db_cli, "_CHECKPOINT_BACKSTOP", 200)
     monkeypatch.setattr(db_cli, "_YIELD_EVERY", float("inf"))
+    # Nor on a busy disk, whose COMMITs go to a thread: waiting for it yields.
+    monkeypatch.setattr(db_cli, "_commits_off_loop", lambda key: False)
     path = tmp_path / "tight.db"
     db = AsyncDB(path, "rows", _Row)
     await db.count()

@@ -54,7 +54,8 @@ Each task is a coroutine (`fetch_data(1)`) or a function without arguments that
 returns one (`lambda: fetch_data(1)`). A function is called only when its task
 gets a place, so with `limit=20` only 20 coroutines exist at a time, however
 many tasks there are. Results come back in the order of the tasks; an
-exception comes back in its place, unless `return_exceptions=False`.
+exception comes back in its place, unless `return_exceptions=False`: then the
+first one is raised at once, and no other task starts.
 
 ### Database Client (AsyncDB)
 
@@ -156,21 +157,27 @@ use the public `utcnow()` clock (always timezone-aware UTC).
 
 - `Decimal` is stored as its text, so no digit is lost, and compared as a
   number: filters, `order_by`, `group_by`, min/max, `having` and
-  `col("amount") + 1` work on the value (9.5 equals 9.50), and sum/avg are
-  exact. An index on a Decimal column cannot serve those comparisons: a filter
+  `col("amount") + 1` work on the value (9.5 equals 9.50); a sum is exact, and
+  so is an average whose quotient ends (one third is rounded). An index on a Decimal column cannot serve those comparisons: a filter
   on it reads the table, in a thread.
 - `datetime` is stored in UTC, whatever zone the value or the filter is in, and
   read back in UTC. Rows an older version stored with another offset are
   rewritten in UTC once, in the background. A `time` with an offset is stored
-  and read back in UTC too (09:00+02:00 as 07:00+00:00), so that it compares
-  right; a `time` without one stays as it is.
+  as it is, offset included, and compared by what the clock shows: right between
+  times with the same offset, not between different ones.
+- A `UUID` field takes a UUID or the text of one; other text is refused when
+  written (`ValueError`).
 - An `Enum` stores its values; a value the enum does not have is refused when
   written (`ValueError`). One whose values are ints compares as numbers, also
   when it is not an `IntEnum`.
 - `NewType` and `type X = ...` aliases are stored as the type they stand for;
   `int | float` as a number. Up to 0.28 an alias over anything but a number was
   JSON (`Money = NewType("Money", Decimal)` held `"9.50"`, compared as text):
-  the first start of 0.29 rewrites such a column, under the write lock, and a
+  the first use of a table rewrites such columns, under the write lock (~7 s
+  for 300,000 rows of three), in every table declared on the file and in the
+  columns foreign keys tie to them. Which columns may still hold that JSON is
+  kept in the file, in a small table named `_esuls_old_json`, so none is
+  rewritten twice. A value the type cannot read stays, and reads as its text. A
   background check rewrites rows an older process writes afterwards — except
   for an alias over `str`, whose values cannot tell. Upgrade every process of a
   file together.
@@ -225,8 +232,7 @@ longer has. `strict_schema=True` makes those reports errors.
 from esuls import discover_migrations
 print(discover_migrations(Path("my_app/migrations")))
 
-# Inspect with applied/pending status:
-db = AsyncDB(...)
+# Inspect with applied/pending status, in a coroutine:
 print(await db.list_migrations())
 ```
 
@@ -247,12 +253,12 @@ print(await db.list_migrations())
   queued before it.
 - A process that has the turn, or the next place in line, and does not run
   (its loop busy, or the process stopped: Ctrl-Z, a paused container) cannot
-  hand it over; the others wait for it once, then queue without it. Stopped
-  INSIDE a transaction it holds SQLite's own lock, and everybody waits.
+  hand it over; the others find out in 20 ms (0.3 s if two are stopped, one with
+  each), then queue without it. Stopped INSIDE a transaction it holds SQLite's own lock, and everybody waits.
 - On 64-bit Linux the processes writing to a file queue for it in order of
   arrival, asleep in the kernel until their turn (two locks on the `-wal`
-  file). A process with more writes ready goes on for 10 ms, then lets the next
-  one in. Elsewhere, and against programs that do not queue, such as the
+  file). A process that writes one transaction after the other goes on for 10 ms,
+  then lets the next one in. Elsewhere, and against programs that do not queue, such as the
   `sqlite3` shell, a writer tries again after a pause.
 - Point writes — `save`, `update_fields`, `delete` — run a statement
   compiled once per shape on the raw sqlite3 connection (~10x less CPU than
@@ -292,10 +298,11 @@ print(await db.list_migrations())
 - What may read or write many rows runs in a thread, where the rows also
   become objects; the rest on the event loop. On the loop: an equality on a
   unique column or the primary key (`id=`, `email=`, an `__in` of up to 1000
-  values), an equality on another index with a LIMIT of up to 1000, `count`
-  and `exists` on an index, and a LIMIT (plus OFFSET) of up to 1000 with
-  nothing to test row by row nor to sort without an index. In a thread: a
-  range, an unindexed filter or ORDER BY, a long LIMIT or OFFSET, batches,
+  values), an equality on another index, with nothing else, and a LIMIT of up
+  to 1000, `count` and `exists` with that one filter, and a LIMIT (plus OFFSET)
+  of up to 1000 with nothing to test row by row and at most one ORDER BY column,
+  indexed. In a thread: a range, a second filter or ORDER BY column, an
+  unindexed one, a long LIMIT or OFFSET, batches,
   `update_many` / `delete_many` that may touch many rows, and inside
   `transaction()` a `conn=` batch of more than 1000 rows, `save_each` of more
   than 10, and a COMMIT after more than 1000 changed rows. A long run of
@@ -315,11 +322,19 @@ print(await db.list_migrations())
   before forking workers (gunicorn `--preload`, multiprocessing with
   "fork"), or start them with "spawn"; a child that finds a file the parent
   had open raises `RuntimeError` instead of losing what it writes.
+- A write cancelled while its COMMIT runs (`task.cancel()`, `asyncio.timeout`)
+  raises `CancelledError` or `TimeoutError`, and may be in the file all the same:
+  whole, never in part. As with `sqlite3` in a thread, only the file tells;
+  before trying again, look, or make the write one that can be repeated (a key
+  of your own, `on_conflict`).
+- `checkpoint()` waits for the write lock and holds it, as the background ones
+  do.
 - After an fsync of the WAL fails, no write on that file is confirmed as
   durable (`synchronous="FULL"`) until it is closed and opened again: Linux
   may have dropped what the failed fsync was writing. The WAL is fsynced
-  through one descriptor kept open from the first commit, so the error is
-  seen even when another process, or a checkpoint, met it first; an I/O
+  through one descriptor kept open from the first commit (closing is not
+  enough while another process reads the file: `close()` says so in the log),
+  so the error is seen even when another process, or a checkpoint, met it first; an I/O
   error in a checkpoint counts too. Failing to open the WAL (no descriptors
   left) fails that write's confirmation only.
 - Inside `transaction()`: SQL that ends the transaction (`COMMIT`, `END`,
@@ -560,7 +575,7 @@ class User(BaseModel):
     # BaseModel provides: id, created_at, updated_at
 
     # Indexed field
-    email: str = field(metadata={"index": True, "unique": True})
+    email: str = field(default="", metadata={"index": True, "unique": True})
 
     # Simple fields
     name: str = ""

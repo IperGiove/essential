@@ -188,7 +188,7 @@ async def test_a3_rows_stored_in_another_zone_are_rewritten(tmp_path):
                "updated_at = '2020-06-01 08:00:00' WHERE id = 'r1'")
     db = AsyncDB(path, "t", _Event)
     await db.count()
-    assert await db._datetimes_fixed == 1
+    assert await db._datetimes_fixed == 2         # both columns of r1
     assert _raw(path, "SELECT created_at, updated_at FROM t WHERE id = 'r1'") == [
         ("2020-06-01T09:30:00+00:00", "2020-06-01T08:00:00+00:00")]
     cut = datetime(2020, 6, 1, 9, 45, tzinfo=timezone.utc)
