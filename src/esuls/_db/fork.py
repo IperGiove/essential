@@ -7,7 +7,6 @@ import os
 import weakref
 
 from .state import _db_state_by_loop, _db_state_guard, _open_in_the_parent
-from .connections import _writer_dbapis
 from .turns import _TURNS, _detach, _open_turns, _turn_fds, _turn_fds_guard
 from .locks import _Baton
 from .files import _Opened, _files, _kept
@@ -39,10 +38,8 @@ def _forget_the_parents_connections() -> None:
     with _db_state_guard:
         files = list(_files.values())
         _inherited_at_fork.append((
-            [file.opened for file in files], dict(_writer_dbapis),
-            list(_db_state_by_loop.values()),
+            [file.opened for file in files], list(_db_state_by_loop.values()),
         ))
-        _writer_dbapis.clear()
         _db_state_by_loop.clear()
         _kept.clear()
     for file in files:

@@ -10,15 +10,13 @@ import threading
 from time import monotonic
 from typing import Any, Callable, Optional, TYPE_CHECKING
 
-from sqlalchemy.engine import Engine
 import sqlalchemy.exc as sa_exc
 
 from .errors import _is_sqlite_busy, _is_stale_connection, _wrap_db_error
 from .threads import _WriterThread, _own_thread_to_the_end, _wake
 from .state import _db_loop_state, _db_state_by_loop, _db_state_guard, _migrating
 from .connections import (
-    _BUSY_DELAYS, _WRITE_LOCK_TIMEOUT, _begin, _forget_writer_dbapi, _get_engines,
-    _writer_dbapi,
+    _Writer, _WriterConnection, _BUSY_DELAYS, _WRITE_LOCK_TIMEOUT, _begin, _get_engines,
 )
 from .fsync import _timed_fsync
 from .turns import _AGAIN, _Turn, _WAIT
@@ -371,7 +369,7 @@ async def _retry_while_busy(
 
 
 async def _begin_immediate(
-    file: "_File", writer: Engine, dbapi, deadline: float,
+    file: "_File", writer: "_Writer", dbapi, deadline: float,
 ) -> None:
     """`BEGIN IMMEDIATE` on the writer, waiting for the lock ON THE LOOP.
 
@@ -432,7 +430,7 @@ async def _ensure_wal(file: "_File") -> None:
     WAL — a new file — it rewrites the header, so it needs the write lock, and
     it asks for it while already holding a read lock: the one case where
     SQLite answers "database is locked" at once, without waiting, busy_timeout
-    or not (see `_attach_pragmas`). So when several processes created the same
+    or not (see `_listen_on_writer`). So when several processes created the same
     file together, all but the first could fail on open — measured: 15-26 of
     360 opens, with 6 processes starting at once.
 
@@ -478,7 +476,7 @@ async def _ensure_wal(file: "_File") -> None:
     opened.in_wal = True
 
 
-async def _open_write(file: "_File", deadline: float) -> "tuple[Engine, sqlite3.Connection]":
+async def _open_write(file: "_File", deadline: float) -> "tuple[_Writer, _WriterConnection]":
     """Take the file's write lock: the current writer, with its transaction open.
 
     Resolves the writer through `_get_engines` on every call, not through an
@@ -487,7 +485,7 @@ async def _open_write(file: "_File", deadline: float) -> "tuple[Engine, sqlite3.
     """
     for attempt in range(3):
         writer, _ = _get_engines(file)
-        dbapi = _writer_dbapi(writer)
+        dbapi = writer.dbapi()
         try:
             await _begin_immediate(file, writer, dbapi, deadline)
             return writer, dbapi
@@ -497,7 +495,7 @@ async def _open_write(file: "_File", deadline: float) -> "tuple[Engine, sqlite3.
                 and isinstance(e, sqlite3.ProgrammingError)
                 and _is_stale_connection(e)
             ):
-                _forget_writer_dbapi(writer)
+                writer.forget_dbapi()
                 continue
             raise _wrap_db_error(e, "BEGIN IMMEDIATE", None, writer.dialect) from e
     raise AssertionError("unreachable")  # pragma: no cover

@@ -1329,18 +1329,15 @@ def test_migration_import_error_wrapped_with_filename(tmp_path):
 # 31. Audit follow-up — ResourceWarning on undisposed engine (H3)
 # ────────────────────────────────────────────────────────────────────────
 
-async def test_close_flips_engine_markers(temp_db, db):
-    """close() flips the per-engine disposal markers to True *before*
+async def test_close_flips_the_engines_marker(temp_db, db):
+    """close() flips the engines' disposal marker to True *before*
     calling dispose() — so a GC finalizer racing with close() sees the
     flag and skips the leak warning."""
-    from esuls.db_cli import _engine_markers
     await db.save(db.schema_class(name="x", value=1))
-    writer, reader = await db._ensure_engines()
-    assert _engine_markers[writer].disposed is False
-    assert _engine_markers[reader].disposed is False
+    writer, _ = await db._ensure_engines()
+    assert writer.marker.disposed is False
     await db.close()
-    assert _engine_markers[writer].disposed is True
-    assert _engine_markers[reader].disposed is True
+    assert writer.marker.disposed is True
 
 
 def test_maybe_warn_emits_resource_warning_for_undisposed():

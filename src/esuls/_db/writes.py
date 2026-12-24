@@ -8,7 +8,6 @@ import sqlite3
 from time import monotonic
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
-from sqlalchemy.engine import Engine
 from sqlalchemy.sql import operators as sa_operators
 
 from .errors import (
@@ -16,8 +15,7 @@ from .errors import (
 )
 from .threads import _wait_out
 from .connections import (
-    _WRITE_LOCK_TIMEOUT, _begin, _forget_writer_dbapi, _get_engines, _is_durable,
-    _rollback_quietly, _shared_fsync_writers, _writer_dbapi,
+    _WRITE_LOCK_TIMEOUT, _Writer, _begin, _get_engines, _rollback_quietly,
 )
 from .fsync import _commits_off_loop, _durability_ticket, _note_write_time, _timed
 from .locks import _WriteLock, _locked_out, _open_write
@@ -198,9 +196,9 @@ def _try_inline_write(lock: _WriteLock, stmt: _FastStmt, params: tuple):
     """
     file = lock.file
     writer, _ = _get_engines(file)
-    if _is_durable(writer) or _commits_off_loop(file):
+    if writer.durable or _commits_off_loop(file):
         return _NOT_NOW
-    dbapi = _writer_dbapi(writer)
+    dbapi = writer.dbapi()
     if not lock.baton.try_take(lock):  # another event loop is writing
         return _NOT_NOW
     try:
@@ -216,7 +214,7 @@ def _try_inline_write(lock: _WriteLock, stmt: _FastStmt, params: tuple):
         lock.baton.give(lock)
 
 
-def _inline_write(file: "_File", writer: Engine, dbapi, stmt: _FastStmt, params: tuple):
+def _inline_write(file: "_File", writer: "_Writer", dbapi, stmt: _FastStmt, params: tuple):
     what = "BEGIN IMMEDIATE"
     try:
         try:
@@ -234,7 +232,7 @@ def _inline_write(file: "_File", writer: Engine, dbapi, stmt: _FastStmt, params:
             if isinstance(e, sqlite3.OperationalError) and _is_sqlite_busy(e):
                 return _NOT_NOW
             if isinstance(e, sqlite3.ProgrammingError) and _is_stale_connection(e):
-                _forget_writer_dbapi(writer)
+                writer.forget_dbapi()
                 return _NOT_NOW
         _rollback_quietly(dbapi)
         raise _wrap_db_error(
@@ -418,7 +416,7 @@ async def _drain_writes(queue: _WriteQueue, lock: _WriteLock) -> None:
                     continue
                 cancelled = False
                 try:
-                    if (_is_durable(writer) or _commits_off_loop(file)
+                    if (writer.durable or _commits_off_loop(file)
                             or any(item[4] for item in batch)):
                         fut = lock.thread.submit(
                             functools.partial(_timed, file, _run_group, dbapi, batch)
@@ -443,7 +441,7 @@ async def _drain_writes(queue: _WriteQueue, lock: _WriteLock) -> None:
                             if out[1] is not _AGAIN]
                     batch, outcomes = [k[0] for k in kept], [k[1] for k in kept]
                 _after_commit(file, dbapi)
-                if writer in _shared_fsync_writers:
+                if writer.shares_fsync:
                     # Committed, not yet durable: the callers hear back after the
                     # fsync, while this loop already commits the next group.
                     _durability_ticket(file).add_done_callback(

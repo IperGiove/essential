@@ -8,14 +8,13 @@ import threading
 from time import monotonic
 from typing import Optional, TYPE_CHECKING
 
-from sqlalchemy.engine import Engine
 import sqlalchemy.exc as sa_exc
 
 from .threads import _WriterThread, _YIELD_EVERY
 from .state import _db_loop_state
-from .connections import _shared_fsync_writers
 
 if TYPE_CHECKING:
+    from .connections import _Writer
     from .files import _File, _Opened
 
 
@@ -231,7 +230,7 @@ async def _run_fsyncs(rounds: _FsyncRounds, file: "_File") -> None:
         rounds.task = None
 
 
-def _ticket_after_commit(file: "_File", writer: Engine) -> "Optional[asyncio.Future]":
+def _ticket_after_commit(file: "_File", writer: "_Writer") -> "Optional[asyncio.Future]":
     """Right after a commit on `writer`, still holding the write lock: what to
     wait for before telling the caller, or None when the COMMIT itself was
     durable.
@@ -240,7 +239,7 @@ def _ticket_after_commit(file: "_File", writer: Engine) -> "Optional[asyncio.Fut
     those may have been closed or replaced meanwhile, and the answer was then
     "no fsync needed" for a commit that had skipped it (the 0.23.1 audit, B6).
     """
-    return _durability_ticket(file) if writer in _shared_fsync_writers else None
+    return _durability_ticket(file) if writer.shares_fsync else None
 
 
 def _started(loop, coro) -> "Optional[asyncio.Task]":

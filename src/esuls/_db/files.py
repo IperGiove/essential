@@ -15,6 +15,7 @@ from .locks import _Baton
 from .checkpoints import _WalSync
 
 if TYPE_CHECKING:
+    from .connections import _Writer
     from .moves import _Moves
     from .old_json import _Look
     from .turns import _Place
@@ -34,8 +35,8 @@ class _Opened:
 
     def __init__(self, path: str):
         self.path = path
-        # The writer and the readers' (`_get_engines`).
-        self.engines: "Optional[tuple[Engine, Engine]]" = None
+        # The writer and the readers' engine (`_get_engines`).
+        self.engines: "Optional[tuple[_Writer, Engine]]" = None
         # The `AsyncDB._db_key` whose table has been made and checked.
         self.ready: "set[tuple]" = set()
         self.in_wal = False             # seen in WAL mode (`_ensure_wal`)

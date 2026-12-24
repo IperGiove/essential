@@ -405,7 +405,7 @@ async def test_a_table_first_used_in_what_is_undone(db, undone_by):
 @pytest.mark.parametrize("write", ["save", "transaction", "update_many"])
 async def test_a_transaction_ctrl_c_left_open_is_rolled_back(db, write):
     """"cannot start a transaction within a transaction", for good."""
-    db._engines[0].raw_connection().dbapi_connection.execute("BEGIN IMMEDIATE")
+    db._engines[0].dbapi().execute("BEGIN IMMEDIATE")
     async with asyncio.timeout(5):
         if write == "save":
             assert await db.save(_Row(id="a"), skip_errors=False)

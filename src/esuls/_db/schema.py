@@ -32,11 +32,11 @@ from .tables import (
     _unclash_index_names,
 )
 from .connections import (
-    _WRITE_LOCK_TIMEOUT, _get_engines, _pre_begun, _rollback_quietly, _writer_dbapi,
+    _WRITE_LOCK_TIMEOUT, _get_engines, _rollback_quietly,
 )
 from .old_json import (
-    _Look, _OLD_JSON, _aliases_of, _convert_old_json, _from_old_json, _has_old_json_list, _keys_and_triggers_off, _list_old_json,
-    _old_json_where, _settle_old_json,
+    _Look, _OLD_JSON, _aliases_of, _convert_old_json, _from_old_json, _has_old_json_list,
+    _keys_and_triggers_off, _list_old_json, _old_json_where, _settle_old_json,
 )
 from .fsync import _timed_fsync
 from .locks import _open_write, _transaction_here
@@ -309,7 +309,7 @@ class _Schema:
         if not migrations:
             return
         writer, _ = _get_engines(self._file)
-        dbapi = _writer_dbapi(writer)
+        dbapi = writer.dbapi()
         if dbapi.execute("PRAGMA user_version").fetchone()[0] >= migrations[-1].version:
             return
         if dbapi.execute(
@@ -322,9 +322,9 @@ class _Schema:
         try:
             deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
             writer, dbapi = await _open_write(self._file, deadline)
-            _pre_begun.add(id(dbapi))
+            dbapi.begun = True
             try:
-                with _guarded(dbapi), writer.begin() as conn:
+                with _guarded(dbapi), writer.engine.begin() as conn:
                     if conn.execute(text("PRAGMA foreign_keys")).scalar():
                         raise RuntimeError("foreign keys still on: migrations not run")
                     # Broken references already in the file (written with
@@ -382,7 +382,7 @@ class _Schema:
                         )
                     _still_open(dbapi, writer.dialect)
             finally:
-                _pre_begun.discard(id(dbapi))
+                dbapi.begun = False
                 if _in_transaction(dbapi):
                     _rollback_quietly(dbapi)
         finally:
@@ -401,7 +401,7 @@ class _Schema:
     async def _init_schema_in_own_transaction(self) -> None:
         deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
         writer, dbapi = await _open_write(self._file, deadline)
-        _pre_begun.add(id(dbapi))
+        dbapi.begun = True
         try:
             with _guarded(dbapi), writer.connect() as own_conn:
                 trans = own_conn.begin()                # takes over the transaction
@@ -417,7 +417,7 @@ class _Schema:
                         trans.rollback()
                     raise
         finally:
-            _pre_begun.discard(id(dbapi))
+            dbapi.begun = False
             if _in_transaction(dbapi):            # never taken over, or a COMMIT refused
                 _rollback_quietly(dbapi)
 

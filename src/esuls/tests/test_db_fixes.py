@@ -506,7 +506,7 @@ async def test_read_paths_skip_commit(temp_db):
             nonlocal reader_commits
             reader_commits += 1
 
-        @event.listens_for(writer, "commit")
+        @event.listens_for(writer.engine, "commit")
         def _on_writer_commit(_conn):
             nonlocal writer_commits
             writer_commits += 1

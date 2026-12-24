@@ -18,8 +18,7 @@ from .threads import _WriterThread
 from .state import _db_loop_state
 from .values import _INLINE_LIMIT, _changes
 from .connections import (
-    _WRITE_LOCK_TIMEOUT, _in_our_transaction, _is_durable, _pre_begun,
-    _rollback_quietly,
+    _WRITE_LOCK_TIMEOUT, _rollback_quietly,
 )
 from .fsync import (
     _commits_off_loop, _note_write_time, _ticket_after_commit, _timed, _until_durable,
@@ -110,7 +109,7 @@ class _Transactions:
                 # A long one in the thread too, even without fsync: the COMMIT
                 # writes its pages to the WAL, 60 ms for 50,000 rows on the
                 # loop (found re-running the audit on 0.27.0).
-                if (_is_durable(writer) or _changes(dbapi) - changes > _INLINE_LIMIT
+                if (writer.durable or _changes(dbapi) - changes > _INLINE_LIMIT
                         or _commits_off_loop(self._file)):
                     await thread.run(functools.partial(_timed, self._file, _commit))
                 else:
@@ -138,7 +137,7 @@ class _Transactions:
         finally:
             conn.done = True
             if conn._sa is not None:
-                _in_our_transaction.discard(id(dbapi))
+                dbapi.ours = False
                 conn._sa.close()
 
     @contextlib.asynccontextmanager
@@ -316,7 +315,7 @@ class _Transactions:
 
         async def _attempt():
             writer, dbapi = await _open_write(self._file, deadline)
-            _pre_begun.add(id(dbapi))
+            dbapi.begun = True
 
             def _run():
                 with _guarded(dbapi), writer.connect() as conn:
@@ -332,7 +331,7 @@ class _Transactions:
                     return result
 
             try:
-                if in_thread or _is_durable(writer) or _commits_off_loop(self._file):
+                if in_thread or writer.durable or _commits_off_loop(self._file):
                     result = await lock.thread.run(_run)
                 else:
                     result = _run()
@@ -340,7 +339,7 @@ class _Transactions:
                 used.append(writer)
                 return result
             finally:
-                _pre_begun.discard(id(dbapi))
+                dbapi.begun = False
                 if _in_transaction(dbapi):        # never taken over, or a COMMIT refused
                     _rollback_quietly(dbapi)
 

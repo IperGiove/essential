@@ -5,11 +5,11 @@ import re
 import sqlite3
 import warnings
 import weakref
-from typing import Optional, TYPE_CHECKING
+from typing import Callable, Optional, TYPE_CHECKING
 
 from loguru import logger
 from sqlalchemy import create_engine, event
-from sqlalchemy.engine import Engine, URL
+from sqlalchemy.engine import Connection, Engine, URL
 from sqlalchemy.pool import StaticPool
 import sqlalchemy.exc as sa_exc
 
@@ -20,12 +20,6 @@ from .values import _register_decimal_sql
 if TYPE_CHECKING:
     from .files import _File
 
-
-# Writer connections inside one of esuls's own transactions, by id(). SQLite
-# ends a transaction by itself on some errors, a full disk first of all, and a
-# statement run after that would commit on its own: the `before_cursor_execute`
-# listener refuses it (`_attach_pragmas`).
-_in_our_transaction: "set[int]" = set()
 
 # SQL that ends a transaction: COMMIT, END, ROLLBACK but not ROLLBACK TO (a
 # savepoint's), after any comments.
@@ -61,36 +55,113 @@ _BUSY_DELAYS: tuple[float, ...] = (
 
 _SYNCHRONOUS_MODES = ("NORMAL", "FULL")
 
-# Writer connections whose `BEGIN IMMEDIATE` was already taken by
-# `_begin_immediate`, keyed by id() (sqlite3.Connection takes no weakref). The
-# `begin` listener consumes the mark instead of beginning a second time.
-_pre_begun: "set[int]" = set()
+class _WriterConnection(sqlite3.Connection):
+    """The writer's connection, with what `_listen_on_writer` must know of it."""
+    # `_begin_immediate` has already taken the transaction SQLAlchemy is about
+    # to take part in.
+    begun = False
+    # Inside one of esuls's own transactions. SQLite ends a transaction by itself
+    # on some errors, a full disk first of all, and a statement run after that
+    # would commit on its own: it is refused.
+    ours = False
 
 
-def _attach_pragmas(
-    engine: Engine,
-    *,
-    begin: str = "BEGIN",
-    busy_timeout_ms: int = _BUSY_TIMEOUT_MS,
-    synchronous: str = "NORMAL",
-    shared_fsync: bool = False,
+class _Writer:
+    """The one connection of the process that writes to a file.
+
+    SQLAlchemy reaches it through `engine`, whose StaticPool holds exactly that
+    one; the point writes use it directly (`dbapi`). Under the write lock, both.
+    """
+    __slots__ = ("engine", "dialect", "synchronous", "durable", "shares_fsync", "marker",
+                 "_dbapi", "__weakref__")
+
+    def __init__(self, engine: Engine, synchronous: str, marker: "_EngineDisposalMarker"):
+        self.engine = engine
+        self.dialect = engine.dialect
+        self.synchronous = synchronous
+        # Its commits must survive a power cut.
+        self.durable = synchronous != "NORMAL"
+        # And do so by one fsync for many (`_durability_ticket`): the file is in WAL.
+        self.shares_fsync = False
+        self.marker = marker
+        self._dbapi: "Optional[_WriterConnection]" = None
+
+    def connect(self) -> Connection:
+        return self.engine.connect()
+
+    def dbapi(self) -> "_WriterConnection":
+        if self._dbapi is None:
+            try:
+                # Opening it runs the `connect` PRAGMAs. `raw_connection()` does not
+                # wrap their errors the way `connect()` does, so do it here.
+                proxied = self.engine.raw_connection()
+            except sqlite3.Error as e:
+                raise _wrap_db_error(e, None, None, self.dialect) from e
+            try:
+                self._dbapi = proxied.dbapi_connection
+            finally:
+                proxied.close()         # StaticPool keeps the connection open
+        return self._dbapi
+
+    def forget_dbapi(self) -> None:
+        """It turned out closed (the engine was disposed)."""
+        self._dbapi = None
+
+
+def _on_connect(
+    engine: Engine, synchronous: Callable[[bool], str], busy_timeout_ms: int,
     autocheckpoint: Optional[int] = None,
-    writer: bool = False,
 ) -> None:
-    """Install `connect` + `begin` event listeners on the engine.
+    """Have each new SQLite connection of the engine set its PRAGMAs, and leave
+    the transactions to the `begin` listener: `sqlite3` would COMMIT by itself
+    before a DDL, and a failing migration left its tables behind.
 
-    The `connect` listener sets all PRAGMAs on each new physical SQLite
-    connection (reader and writer pools see them independently — both
-    must be set) and disables Python sqlite3's auto-COMMIT-before-DDL
-    so SQLA can wrap CREATE TABLE / ALTER inside real transactions.
+    `synchronous` gives the mode, knowing whether the file is in WAL.
+    """
+    @event.listens_for(engine, "connect")
+    def _set_up(dbapi, _record):
+        _register_decimal_sql(dbapi)
+        cur = dbapi.cursor()
+        try:
+            journal = None
+            for sql in _PRAGMAS:
+                row = cur.execute(sql).fetchone()
+                if sql.startswith("PRAGMA journal_mode"):
+                    journal = row[0] if row else None
+            cur.execute(f"PRAGMA synchronous={synchronous(str(journal).lower() == 'wal')}")
+            if autocheckpoint is not None:
+                cur.execute(f"PRAGMA wal_autocheckpoint={autocheckpoint}")
+            # Last, so the PRAGMAs above still wait like any connection does.
+            cur.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+        except BaseException:
+            cur.close()
+            dbapi.close()               # nobody else would (the audit of 0.30.0)
+            raise
+        cur.close()
+        dbapi.isolation_level = None
 
-    The `begin` listener emits the actual `BEGIN` statement since
-    setting `isolation_level=None` switches us to manual transaction
-    control. Without this, a failing migration that issued DDL would
-    leave the DDL committed even though SQLA "rolled back" the txn —
-    because pysqlite had implicitly committed it first.
 
-    ── Why the writer gets `BEGIN IMMEDIATE` ────────────────────────────
+def _listen_on_reader(engine: Engine, synchronous: str, marker: "_EngineDisposalMarker") -> None:
+    """A deferred `BEGIN`: a read never upgrades its lock, and WAL readers run
+    beside the writer."""
+    _on_connect(engine, lambda in_wal: synchronous, _BUSY_TIMEOUT_MS)
+
+    @event.listens_for(engine, "begin")
+    def _do_begin(conn):
+        conn.exec_driver_sql("BEGIN")
+
+    @event.listens_for(engine, "checkin")
+    def _on_checkin(_dbapi, record):
+        # From a read that was running when `close()` disposed the engine: the
+        # file stayed open until a garbage collection (the audit of 0.30.0).
+        if marker.disposed:
+            record.invalidate()
+
+
+def _listen_on_writer(writer: _Writer) -> None:
+    """`BEGIN IMMEDIATE`, and with `busy_timeout=0`.
+
+    ── Why IMMEDIATE ────────────────────────────────────────────────────
     A plain `BEGIN` is DEFERRED: the transaction takes no lock until its
     first statement, and a read-only one. A transaction that reads and
     then writes — which is nearly every interesting one, `save()` and
@@ -104,19 +175,16 @@ def _attach_pragmas(
     waiting for the other to release one. So the caller gets "database is
     locked" with no waiting and no retry.
 
-    Inside ONE process it never shows: the writer is a StaticPool of one
-    connection, so writers already queue in Python. It appears the moment
+    Inside ONE process it never shows: the writer is one connection, so writers
+    already queue in Python. It appears the moment
     a second PROCESS opens the same file — N uvicorn workers, a cron job,
     a maintenance script running beside the app. Measured on a real site
     with 6 workers: 56% of writes failed and the log took 246.910 lock
     errors in 70 seconds. With `BEGIN IMMEDIATE` the lock is taken at the
-    start, so there is nothing to upgrade and `busy_timeout` does its job:
-    the same run finished with 0 lock errors and 40% more throughput.
+    start, so there is nothing to upgrade: the same run finished with 0 lock
+    errors and 40% more throughput.
 
-    The reader keeps the deferred `BEGIN`: it never upgrades, and a
-    deferred read is what lets WAL readers run beside the writer.
-
-    ── Why the writer has `busy_timeout=0` ──────────────────────────────
+    ── Why `busy_timeout=0` ─────────────────────────────────────────────
     `busy_timeout` makes SQLite wait for the lock INSIDE the call, and on
     this layer that call runs on the event loop: while another process held
     the file, the whole worker — every request it was serving, reads
@@ -124,60 +192,30 @@ def _attach_pragmas(
     elsewhere froze the loop for 3.04 s). So the writer fails fast instead,
     and `_begin_immediate` does the waiting with `asyncio.sleep`, on the
     same schedule SQLite would have used. The writer paths take the lock
-    there first and mark the connection in `_pre_begun`; this listener
-    then has nothing left to begin.
+    there first and mark the connection as `begun`; the `begin` listener
+    then has nothing left to do.
 
-    A writer path that did NOT take the lock first (`close()`, or a caller
-    who commits inside `transaction()` and keeps going) still works: it
-    falls back to the old blocking wait for that one BEGIN, rather than
-    failing on the first contention.
+    A writer path that did NOT take the lock first (a caller who commits inside
+    `transaction()` and keeps going) still works: it falls back to the old
+    blocking wait for that one BEGIN, rather than failing on the first
+    contention.
     """
+    def _synchronous(in_wal: bool) -> str:
+        # A durable writer on a WAL file commits without the fsync: the caller
+        # waits for one fsync shared with other commits instead
+        # (`_durability_ticket`). Not in WAL, SQLite keeps doing it.
+        writer.shares_fsync = in_wal and writer.synchronous == "FULL"
+        return "NORMAL" if writer.shares_fsync else writer.synchronous
 
-    @event.listens_for(engine, "connect")
-    def _on_connect(dbapi_conn, _record):
-        _register_decimal_sql(dbapi_conn)
-        cur = dbapi_conn.cursor()
-        try:
-            journal = None
-            for sql in _PRAGMAS:
-                row = cur.execute(sql).fetchone()
-                if sql.startswith("PRAGMA journal_mode"):
-                    journal = row[0] if row else None
-            mode = synchronous
-            # A durable writer on a WAL file commits without the fsync: the
-            # caller waits for one fsync shared with other commits instead
-            # (`_durability_ticket`). Not in WAL, SQLite keeps doing it.
-            if shared_fsync and str(journal).lower() == "wal":
-                mode = "NORMAL"
-                _shared_fsync_writers.add(engine)
-            elif shared_fsync:
-                _shared_fsync_writers.discard(engine)
-            cur.execute(f"PRAGMA synchronous={mode}")
-            if autocheckpoint is not None:
-                cur.execute(f"PRAGMA wal_autocheckpoint={autocheckpoint}")
-            # Last, so the PRAGMAs above still wait like any connection does.
-            cur.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
-        except BaseException:
-            cur.close()
-            dbapi_conn.close()          # nobody else would (the audit of 0.30.0)
-            raise
-        cur.close()
-        # Make DDL transactional. See SQLA "Serializable isolation /
-        # Savepoints / Transactional DDL" recipe for pysqlite.
-        try:
-            dbapi_conn.isolation_level = None
-        except AttributeError:
-            pass
+    _on_connect(writer.engine, _synchronous, 0, _CHECKPOINT_BACKSTOP)
 
-    @event.listens_for(engine, "begin")
+    @event.listens_for(writer.engine, "begin")
     def _do_begin(conn):
-        # With isolation_level=None we issue BEGIN ourselves so SQLA's
-        # transactional semantics work for DDL too.
         dbapi = conn.connection.dbapi_connection
-        if id(dbapi) in _pre_begun:
-            _pre_begun.discard(id(dbapi))      # `_begin_immediate` already did it
+        if dbapi.begun:
+            dbapi.begun = False
             return
-        if id(dbapi) in _in_our_transaction:
+        if dbapi.ours:
             # A transaction() block whose transaction the caller ended with
             # conn.commit() or conn.rollback(): what it writes next would be
             # thrown away when the block ends (the 0.23.1 audit, C7).
@@ -186,33 +224,18 @@ def _attach_pragmas(
                 "conn.commit() or conn.rollback(): a write after it would never "
                 "be committed; end the block instead"
             )
-        if busy_timeout_ms:
-            conn.exec_driver_sql(begin)
-            return
         dbapi.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
         try:
-            conn.exec_driver_sql(begin)
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
         finally:
-            dbapi.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+            dbapi.execute("PRAGMA busy_timeout=0")
 
-    if not writer:
-        @event.listens_for(engine, "checkin")
-        def _on_checkin(_dbapi_conn, record):
-            # From a read that was running when `close()` disposed the engine:
-            # the file stayed open until a garbage collection (the audit of
-            # 0.30.0).
-            marker = _engine_markers.get(engine)
-            if marker is not None and marker.disposed:
-                record.invalidate()
-
-        return
-
-    @event.listens_for(engine, "before_cursor_execute")
+    @event.listens_for(writer.engine, "before_cursor_execute")
     def _refuse_outside_the_transaction(conn, cursor, statement, *_):
         # Only in one of esuls's transactions (`_guarded`), and not a BEGIN:
         # a caller who commits inside `transaction()` and goes on starts one.
         dbapi = conn.connection.dbapi_connection
-        if id(dbapi) not in _in_our_transaction:
+        if not dbapi.ours:
             return
         if not dbapi.in_transaction and statement.lstrip()[:5].upper() != "BEGIN":
             # As SQLAlchemy's own errors: raised here, before its execute,
@@ -232,9 +255,7 @@ def _attach_pragmas(
 class _EngineDisposalMarker:
     """Mutable token shared between `close()` and the GC finalizer.
 
-    Stored in `_engine_markers` (a WeakKeyDictionary keyed on the engine,
-    because SQLA's Engine does not accept arbitrary attributes, so we can't
-    private attribute). `close()` flips `disposed=True` BEFORE actually
+    `close()` flips `disposed=True` BEFORE actually
     disposing; the GC finalizer, when it later fires, checks the flag:
     still False ⇒ the user dropped the engine without calling `close()`,
     and we emit a `ResourceWarning` so the leak doesn't go silent.
@@ -243,14 +264,6 @@ class _EngineDisposalMarker:
 
     def __init__(self):
         self.disposed = False
-
-
-# Engine → marker map. WeakKeyDictionary auto-drops entries when the
-# engine is GC'd; the marker survives until the finalizer also runs
-# (the finalizer closes over the marker via its arg list).
-_engine_markers: "weakref.WeakKeyDictionary[Engine, _EngineDisposalMarker]" = (
-    weakref.WeakKeyDictionary()
-)
 
 
 def _maybe_warn_undisposed_engine(db_path: str, marker: _EngineDisposalMarker) -> None:
@@ -273,8 +286,8 @@ def _maybe_warn_undisposed_engine(db_path: str, marker: _EngineDisposalMarker) -
     )
 
 
-def _get_engines(file: "_File") -> tuple[Engine, Engine]:
-    """Return the process-wide (writer, reader) engines of the file.
+def _get_engines(file: "_File") -> "tuple[_Writer, Engine]":
+    """The process-wide writer and readers' engine of the file.
 
     No active disposal happens from a finalizer — a finalizer triggered at GC
     may run at an arbitrary point. Instead we register a `ResourceWarning`
@@ -292,11 +305,13 @@ def _get_engines(file: "_File") -> tuple[Engine, Engine]:
     # audit, C12).
     url = URL.create("sqlite", database=key)
     synchronous = _synchronous_by_path.get(key, "NORMAL")
-    writer = create_engine(
+    marker = _EngineDisposalMarker()
+    writer = _Writer(create_engine(
         url,
         poolclass=StaticPool,           # one underlying conn; write lock serialises
-        connect_args={"timeout": 30.0, "check_same_thread": False},
-    )
+        connect_args={"timeout": 30.0, "check_same_thread": False,
+                      "factory": _WriterConnection},
+    ), synchronous, marker)
     # No limit on the reader connections: a checkout happens on the event loop,
     # and an empty pool made it wait there. A ninth `stream()` or read-only
     # transaction at once froze every task of the process for 30 s, then
@@ -309,21 +324,10 @@ def _get_engines(file: "_File") -> tuple[Engine, Engine]:
         pool_recycle=3600,
         connect_args={"timeout": 30.0, "check_same_thread": False},
     )
-    # The writer takes its lock up front and waits for it on the event loop,
-    # not inside SQLite (see `_attach_pragmas`); the reader stays deferred so
-    # WAL readers keep running beside it.
-    _attach_pragmas(writer, begin="BEGIN IMMEDIATE", busy_timeout_ms=0,
-                    synchronous=synchronous, shared_fsync=synchronous == "FULL",
-                    autocheckpoint=_CHECKPOINT_BACKSTOP, writer=True)
-    _attach_pragmas(reader, synchronous=synchronous)
-    _writer_synchronous[writer] = synchronous
-
-    # Attach a disposal marker per engine via a WeakKeyDictionary. The
-    # finalizer captures the marker in its arg list so it survives even
-    # after the WKD entry is auto-cleaned on engine GC.
-    for engine in (writer, reader):
-        marker = _EngineDisposalMarker()
-        _engine_markers[engine] = marker
+    _listen_on_writer(writer)
+    _listen_on_reader(reader, synchronous, marker)
+    # They take the marker, not what holds it, so that it survives until then.
+    for engine in (writer.engine, reader):
         weakref.finalize(engine, _maybe_warn_undisposed_engine, key, marker)
 
     with _db_state_guard:
@@ -331,7 +335,7 @@ def _get_engines(file: "_File") -> tuple[Engine, Engine]:
         # drop ours, so the process never holds two engines for one file.
         existing = file.opened.engines
         if existing is not None:
-            writer.dispose()
+            writer.engine.dispose()
             reader.dispose()
             return existing
         file.opened.engines = (writer, reader)
@@ -343,8 +347,6 @@ def _get_engines(file: "_File") -> tuple[Engine, Engine]:
 # Never forgotten: an AsyncDB made later without a mode takes the file's, and a
 # FULL forgotten with the last one would make it NORMAL.
 _synchronous_by_path: "dict[str, str]" = {}
-# What each writer engine was actually built with.
-_writer_synchronous: "weakref.WeakKeyDictionary[Engine, str]" = weakref.WeakKeyDictionary()
 
 
 def _declare_synchronous(file: "_File", mode: str) -> None:
@@ -364,58 +366,19 @@ def _declare_synchronous(file: "_File", mode: str) -> None:
                 f"{declared!r} declared by another AsyncDB on the same file"
             )
         pair = file.opened.engines
-        if pair is not None and _writer_synchronous.get(pair[0], "NORMAL") != mode:
+        if pair is not None and pair[0].synchronous != mode:
             raise ValueError(
                 f"{key}: already open with synchronous="
-                f"{_writer_synchronous.get(pair[0], 'NORMAL')!r}; declare "
+                f"{pair[0].synchronous!r}; declare "
                 f"synchronous={mode!r} on the AsyncDB instances before first use"
             )
         _synchronous_by_path[key] = mode
 
 
-def _is_durable(writer: Engine) -> bool:
-    """True when this writer's commits must survive a power cut (synchronous=FULL)."""
-    return _writer_synchronous.get(writer, "NORMAL") != "NORMAL"
-
-
-# Durable writers whose file is in WAL: their commits skip the fsync.
-_shared_fsync_writers: "weakref.WeakSet[Engine]" = weakref.WeakSet()
-
-
 def _needs_shared_fsync(file: "_File") -> bool:
     """True when a commit on this file is durable only once `_durability_ticket` completes."""
     pair = file.opened.engines
-    return pair is not None and pair[0] in _shared_fsync_writers
-
-
-# The writer's sqlite3 connection, per engine. A StaticPool holds exactly one,
-# and every SQLAlchemy Connection on the writer wraps that same object, so the
-# point-write path can use it directly — under the write lock, like everyone.
-_writer_dbapis: "weakref.WeakKeyDictionary[Engine, sqlite3.Connection]" = (
-    weakref.WeakKeyDictionary()
-)
-
-
-def _writer_dbapi(writer: Engine) -> sqlite3.Connection:
-    dbapi = _writer_dbapis.get(writer)
-    if dbapi is None:
-        try:
-            # Opening it runs the `connect` PRAGMAs. `raw_connection()` does not
-            # wrap their errors the way `writer.connect()` does, so do it here.
-            proxied = writer.raw_connection()
-        except sqlite3.Error as e:
-            raise _wrap_db_error(e, None, None, writer.dialect) from e
-        try:
-            dbapi = proxied.dbapi_connection
-        finally:
-            proxied.close()            # StaticPool keeps the connection open
-        _writer_dbapis[writer] = dbapi
-    return dbapi
-
-
-def _forget_writer_dbapi(writer: Engine) -> None:
-    """Drop a cached connection that turned out closed (the engine was disposed)."""
-    _writer_dbapis.pop(writer, None)
+    return pair is not None and pair[0].shares_fsync
 
 
 def _rollback_quietly(dbapi) -> None:

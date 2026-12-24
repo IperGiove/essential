@@ -7,7 +7,7 @@ import threading
 import weakref
 from typing import Optional, TYPE_CHECKING, Union
 
-from sqlalchemy.engine import Connection, Engine
+from sqlalchemy.engine import Connection
 from sqlalchemy.engine.cursor import (
     BufferedRowCursorFetchStrategy, CursorFetchStrategy,
     FullyBufferedCursorFetchStrategy,
@@ -15,7 +15,7 @@ from sqlalchemy.engine.cursor import (
 import sqlalchemy.exc as sa_exc
 
 from .errors import _LOST, _in_transaction, _wrap_db_error
-from .connections import _in_our_transaction, _pre_begun
+from .connections import _Writer, _WriterConnection
 
 if TYPE_CHECKING:
     from .threads import _WriterThread
@@ -122,7 +122,7 @@ class _TransactionConn(_AwaitableConn):
         "_results", "_thread", "_keeping", "_user",
     )
 
-    def __init__(self, writer: Engine, dbapi: sqlite3.Connection, path: str,
+    def __init__(self, writer: _Writer, dbapi: _WriterConnection, path: str,
                  thread: "_WriterThread"):
         self._writer = writer
         self._thread = thread           # free: the block holds the write lock
@@ -243,7 +243,7 @@ class _TransactionConn(_AwaitableConn):
             if self._dbapi is None:
                 raise sa_exc.ResourceClosedError("This Connection is closed")
             dbapi, self._dbapi = self._dbapi, None
-            _pre_begun.add(id(dbapi))
+            dbapi.begun = True
             try:
                 conn = self._writer.connect()
                 try:
@@ -262,21 +262,21 @@ class _TransactionConn(_AwaitableConn):
                 self._lost = True       # closing it rolls the transaction back
                 raise
             finally:
-                _pre_begun.discard(id(dbapi))
+                dbapi.begun = False
             self._sa = conn
             # SQLAlchemy's statements are checked from here on, the point
-            # writes' own by `_run_on` (see `_in_our_transaction`).
-            _in_our_transaction.add(id(dbapi))
+            # writes' own by `_run_on` (see `_WriterConnection.ours`).
+            dbapi.ours = True
         return self._sa
 
 
 @contextlib.contextmanager
 def _guarded(dbapi):
-    _in_our_transaction.add(id(dbapi))
+    dbapi.ours = True
     try:
         yield
     finally:
-        _in_our_transaction.discard(id(dbapi))
+        dbapi.ours = False
 
 
 def _still_open(dbapi, dialect) -> None:

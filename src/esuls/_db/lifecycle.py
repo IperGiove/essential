@@ -15,7 +15,7 @@ from .state import (
     _db_loop_state, _db_state_guard, _refuse_if_open_in_the_parent,
 )
 from .connections import (
-    _WRITE_LOCK_TIMEOUT, _engine_markers, _get_engines, _has_wal_reset_bug,
+    _WRITE_LOCK_TIMEOUT, _Writer, _get_engines, _has_wal_reset_bug,
     _rollback_quietly,
 )
 from .old_json import _end_date_checks
@@ -70,7 +70,7 @@ class _Lifecycle:
     def _write_lock_in(self, state: dict) -> _WriteLock:
         return _write_lock(state, self._file)
 
-    async def _ensure_engines(self) -> tuple[Engine, Engine]:
+    async def _ensure_engines(self) -> "tuple[_Writer, Engine]":
         """Get/create the (writer, reader) pair; run schema init if needed.
 
         Every call starts here, and here the loop gets a step every
@@ -204,10 +204,7 @@ class _Lifecycle:
         # Mark disposed BEFORE the actual dispose so a finalizer racing
         # against close() (rare but possible if GC kicks in mid-method)
         # sees the flag set and skips the warning.
-        for engine in (writer, reader):
-            marker = _engine_markers.get(engine)
-            if marker is not None:
-                marker.disposed = True
+        writer.marker.disposed = True
 
         here = asyncio.get_running_loop()
 
@@ -216,7 +213,7 @@ class _Lifecycle:
                 was.wal_sync.thread.join()      # it has the -wal open
             _let_go_in_other_loops(was.path, here)
             _drop_wal_fd(was)
-            for engine in (reader, writer):
+            for engine in (reader, writer.engine):
                 try:
                     engine.dispose()
                 except Exception:

@@ -10,6 +10,7 @@ from sqlalchemy import bindparam, select
 from sqlalchemy.engine import Engine
 
 from .common import _validate_identifier
+from .connections import _Writer
 from .files import _file_at
 from .values import (
     _DecimalDecorator, _EnumDecorator, _UTCDateTimeDecorator, _UUIDDecorator,
@@ -153,7 +154,7 @@ class AsyncDB(
         # a WeakKeyDictionary keyed on the running loop and a dict keyed on the
         # path just to reach them, and at 4 microseconds of actual query that
         # bookkeeping is not a rounding error.
-        self._engines: Optional[tuple[Engine, Engine]] = None
+        self._engines: Optional[tuple[_Writer, Engine]] = None
         self._schema_ready = False
         # The background rewrite of dates stored in another zone, if started.
         self._datetimes_fixed: "Optional[asyncio.Task]" = None

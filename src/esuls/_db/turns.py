@@ -12,11 +12,11 @@ from time import monotonic
 from typing import Callable, Optional, TYPE_CHECKING
 
 from loguru import logger
-from sqlalchemy.engine import Engine
 
 from .threads import _wake
 
 if TYPE_CHECKING:
+    from .connections import _Writer
     from .files import _File
     from .locks import _WriteLock
 
@@ -344,7 +344,7 @@ class _Turn:
         self.place: Optional[_Place] = None     # while waiting for the turn
         self.missed = False             # it came while the loop was busy, and went on
         self.passed = 0                 # `got_past()` in a row
-        self._writer: Callable[[], Optional[Engine]] = lambda: None
+        self._writer: Callable[[], Optional[_Writer]] = lambda: None
         self._close = None
 
     @property
@@ -353,7 +353,7 @@ class _Turn:
         place = self.place
         return None if place is None else place.future
 
-    def _open(self, writer: Engine) -> None:
+    def _open(self, writer: "_Writer") -> None:
         """(Re)open the -wal. It lives as long as the writer's connection does."""
         self.close()
         fd = _open_turn_fd(self.file.path)
@@ -372,7 +372,7 @@ class _Turn:
             self._close()
         self.fd = self._close = None
 
-    def take(self, writer: Engine) -> bool:
+    def take(self, writer: "_Writer") -> bool:
         """Take the turn if nobody is ahead; False means `queue()` for it."""
         if self.held or not _TURNS:
             return True

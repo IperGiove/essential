@@ -492,7 +492,7 @@ class _TimeDecorator(TypeDecorator):
 # changes is what esuls asks SQLite: comparisons, ORDER BY, GROUP BY, MIN and
 # MAX on a Decimal column use the collation `esuls_decimal`, which compares the
 # numbers; + - * / and SUM/AVG call functions that compute in Decimal. Both are
-# registered on every connection esuls opens (`_attach_pragmas`). An index on
+# registered on every connection esuls opens (`_on_connect`). An index on
 # the column is BINARY and cannot serve these comparisons: a filter on a
 # Decimal column scans, and runs in a thread like any scan (`_bounded`).
 

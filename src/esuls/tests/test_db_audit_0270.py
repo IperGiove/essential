@@ -502,7 +502,7 @@ async def test_a_full_disk_fails_only_the_write_that_did_not_fit(tmp_path):
     """The whole group was told "no such savepoint", the disk's error hidden."""
     db = AsyncDB(tmp_path / "x.db", "rows", _Row)
     await db.save(_Row(id="seed"), skip_errors=False)
-    dbapi = db_cli._writer_dbapi(db_cli._get_engines(db._file)[0])
+    dbapi = db_cli._get_engines(db._file)[0].dbapi()
     pages = dbapi.execute("PRAGMA page_count").fetchone()[0]
     dbapi.execute(f"PRAGMA max_page_count={pages + 2}")
     release = asyncio.Event()

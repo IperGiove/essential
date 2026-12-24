@@ -14,7 +14,6 @@ from .threads import _in_own_thread, _wait_out
 from .state import _db_loop_state
 from .connections import (
     _CHECKPOINT_FRAMES, _WRITE_LOCK_TIMEOUT, _needs_shared_fsync, _rollback_quietly,
-    _writer_dbapi,
 )
 from .fsync import (
     _SLOW_DISK, _fsync_wal, _note_fsync_time,
@@ -293,7 +292,7 @@ async def _run_checkpoint(cp: _Checkpoints, file: "_File") -> None:
             pair = file.opened.engines
             if pair is None:
                 return                  # closed meanwhile, and `close()` checkpoints
-            dbapi = _writer_dbapi(pair[0])
+            dbapi = pair[0].dbapi()
             await _begin_immediate(
                 file, pair[0], dbapi, loop.time() + _WRITE_LOCK_TIMEOUT
             )

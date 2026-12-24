@@ -388,7 +388,7 @@ async def test_point_writes_inside_a_transaction_use_the_compiled_statements(db)
 @contextlib.contextmanager
 def _traced_writer(db):
     """Record every statement the writer's sqlite3 connection runs."""
-    dbapi = db_cli._writer_dbapi(db._engines[0])
+    dbapi = db._engines[0].dbapi()
     seen: list[str] = []
     dbapi.set_trace_callback(seen.append)
     try:

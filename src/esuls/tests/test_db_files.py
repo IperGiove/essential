@@ -2,6 +2,8 @@
 import gc
 from dataclasses import dataclass
 
+from sqlalchemy import text
+
 import esuls.db_cli as db_cli
 from esuls.db_cli import AsyncDB, IdModel
 
@@ -65,7 +67,7 @@ async def test_a_declared_full_outlives_the_file(tmp_path):
     assert path not in db_cli._files
     async with AsyncDB(path, "rows", _Row) as db:
         await db.count()
-        assert db_cli._is_durable(db._file.opened.engines[0])
+        assert db._file.opened.engines[0].durable
 
 
 async def test_a_file_to_distrust_is_remembered_without_an_asyncdb(tmp_path):
@@ -79,3 +81,31 @@ async def test_a_file_to_distrust_is_remembered_without_an_asyncdb(tmp_path):
     await again.close()                                 # empties the WAL
     assert await again.save(_Row(id="1"), skip_errors=False)
     await again.close()
+
+
+async def test_the_writer_knows_how_its_file_is_synced(tmp_path):
+    async with AsyncDB(tmp_path / "n.db", "rows", _Row) as normal, \
+            AsyncDB(tmp_path / "f.db", "rows", _Row, synchronous="FULL") as full:
+        for db, durable in ((normal, False), (full, True)):
+            await db.save(_Row(id="1"), skip_errors=False)
+            writer, _ = db._file.opened.engines
+            assert (writer.durable, writer.shares_fsync) == (durable, durable)      # in WAL
+
+
+async def test_the_writer_s_marks_do_not_outlive_a_transaction(tmp_path):
+    async with AsyncDB(tmp_path / "x.db", "rows", _Row) as db:
+        dbapi = (await db._ensure_engines())[0].dbapi()
+        for how in ("block", "failed", "batch"):
+            if how == "batch":
+                assert await db.save_batch([_Row(id=str(i)) for i in range(5)]) == 5
+            else:
+                try:
+                    async with db.transaction() as conn:
+                        await db.save(_Row(id="a"), conn=conn)
+                        await conn.execute(text("SELECT 1"))    # SQLAlchemy takes part
+                        assert dbapi.ours and not dbapi.begun
+                        if how == "failed":
+                            raise ValueError
+                except ValueError:
+                    pass
+            assert not dbapi.ours and not dbapi.begun, how

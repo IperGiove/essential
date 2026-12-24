@@ -159,7 +159,7 @@ async def test_a1_a_transaction_never_moves_to_another_connection(tmp_path):
     with pytest.raises(sa_exc.SQLAlchemyError):
         async with db.transaction() as conn:
             await db.save(_Acc(id="debit"), conn=conn, skip_errors=False)
-            db_cli._get_engines(db._file)[0].dispose()
+            db_cli._get_engines(db._file)[0].engine.dispose()
             with pytest.raises(sa_exc.ResourceClosedError):
                 await conn.execute(
                     text("INSERT INTO acc (id, email, balance) VALUES ('credit', '', 0)")
@@ -264,7 +264,7 @@ async def test_a5_first_read_in_a_task_of_the_transaction(tmp_path):
 
 def _fill_the_disk(db, room: int):
     """SQLITE_FULL after `room` more pages: PRAGMA max_page_count stands for the disk."""
-    dbapi = db_cli._writer_dbapi(db_cli._get_engines(db._file)[0])
+    dbapi = db_cli._get_engines(db._file)[0].dbapi()
     pages = dbapi.execute("PRAGMA page_count").fetchone()[0]
     dbapi.execute(f"PRAGMA max_page_count={pages + room}")
     return lambda: dbapi.execute("PRAGMA max_page_count=1073741823")
