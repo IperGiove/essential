@@ -9,8 +9,7 @@ from typing import Optional, TYPE_CHECKING, Union
 
 from sqlalchemy.engine import Connection
 from sqlalchemy.engine.cursor import (
-    BufferedRowCursorFetchStrategy, CursorFetchStrategy,
-    FullyBufferedCursorFetchStrategy,
+    BufferedRowCursorFetchStrategy, CursorFetchStrategy, FullyBufferedCursorFetchStrategy,
 )
 import sqlalchemy.exc as sa_exc
 

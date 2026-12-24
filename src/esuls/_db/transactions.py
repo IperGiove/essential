@@ -14,11 +14,8 @@ from sqlalchemy.engine import Connection
 import sqlalchemy.exc as sa_exc
 
 from .errors import _LOST, _db_closed, _in_transaction, _is_sqlite_busy, _wrap_db_error
-from .threads import _WriterThread
-from .values import _INLINE_LIMIT, _changes
-from .connections import (
-    _WRITE_LOCK_TIMEOUT, _rollback_quietly,
-)
+from .threads import _INLINE_LIMIT, _WriterThread
+from .connections import _WRITE_LOCK_TIMEOUT, _changes, _rollback_quietly
 from .fsync import (
     _commits_off_loop, _note_write_time, _ticket_after_commit, _timed, _until_durable,
 )

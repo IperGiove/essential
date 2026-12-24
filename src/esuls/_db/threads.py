@@ -12,6 +12,7 @@ import threading
 from time import monotonic
 from typing import Any, Callable, Optional, TYPE_CHECKING
 
+
 if TYPE_CHECKING:
     from .block import _TransactionConn
 
@@ -26,6 +27,8 @@ async def _a_step(conn: "Optional[_TransactionConn]" = None) -> None:
 # How long inline work may keep the event loop before giving it a step
 # (`AsyncDB._ensure_engines`), and when it last did.
 _YIELD_EVERY = 0.010
+
+
 class _YieldClock(threading.local):
     """When this thread's loop last got a step from `_ensure_engines`. One per
     process let a loop in another thread reset it: this one then stopped
@@ -216,3 +219,7 @@ def _in_own_thread(fn, *args) -> "asyncio.Future":
 
     threading.Thread(target=_run, name="esuls-checkpoint").start()
     return asyncio.wrap_future(done)
+
+
+# The largest LIMIT a read may run with on the event loop (`AsyncDB._bounded`).
+_INLINE_LIMIT = 1000

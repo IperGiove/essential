@@ -1,6 +1,7 @@
 """`AsyncDB`, put together.
 """
 import asyncio
+import inspect
 from dataclasses import fields, is_dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Generic, Optional, Type, Union
@@ -10,28 +11,41 @@ from sqlalchemy import bindparam, select
 from sqlalchemy.engine import Engine
 
 from .common import _validate_identifier
-from .connections import _Writer
-from .files import _file_at
-from .values import (
-    _DecimalDecorator, _EnumDecorator, _UTCDateTimeDecorator, _UUIDDecorator,
-    _init_takes,
-)
+from .values import _EnumDecorator, _UTCDateTimeDecorator, _UUIDDecorator
+from .decimals import _DecimalDecorator
 from .tables import _class_number, _shared_table
-from .connections import _SYNCHRONOUS_MODES, _declare_synchronous
+from .connections import _SYNCHRONOUS_MODES, _Writer, _declare_synchronous
 from .block import _READ_KEYWORDS
 from .moves import _UNKNOWN_MOVES
 from .writes import _FastRead, _FastStmt
+from .files import _file_at
 from .models import SchemaType
 from .filters import _Filters
-from .lifecycle import _Lifecycle
-from .reading import _Reading
+from .stored import _StoredValues
+from .drift import _Drift
 from .schema import _Schema
+from .lifecycle import _Lifecycle
 from .transactions import _Transactions
+from .reading import _Reading
 from .writing import _Writing
 
 
+def _init_takes(cls) -> Optional[tuple]:
+    """The names `cls(...)` takes positionally, in order, or None if it takes
+    anything else. Rows are made positionally only when these are exactly the
+    table's columns: an `InitVar` or an `__init__` of its own shifted every
+    value after it (found re-running the audit on 0.27.0)."""
+    try:
+        params = list(inspect.signature(cls).parameters.values())
+    except (TypeError, ValueError):
+        return None
+    if any(p.kind is not inspect.Parameter.POSITIONAL_OR_KEYWORD for p in params):
+        return None
+    return tuple(p.name for p in params)
+
+
 class AsyncDB(
-    _Filters, _Schema, _Lifecycle, _Transactions, _Reading, _Writing,
+    _Filters, _StoredValues, _Drift, _Schema, _Lifecycle, _Transactions, _Reading, _Writing,
     Generic[SchemaType],
 ):
     """Async SQLite layer with dataclass schemas, built on SQLAlchemy Core.

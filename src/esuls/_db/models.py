@@ -9,7 +9,7 @@ from decimal import Decimal
 from typing import Any, Dict, Optional, Type, TypeVar, get_type_hints
 
 from .common import _B64_PREFIX, _is_bytes_field, utcnow
-from .values import _json_reader, _stringify_dict_key
+from .json_values import _json_reader, _stringify_dict_key
 
 
 T = TypeVar("T")

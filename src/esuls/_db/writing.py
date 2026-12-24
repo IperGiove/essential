@@ -17,15 +17,14 @@ import sqlalchemy.exc as sa_exc
 
 from .common import _UNSET, utcnow
 from .errors import _in_transaction
-from .values import _INLINE_LIMIT, _is_integer_type
+from .threads import _INLINE_LIMIT
+from .values import _is_integer_type
 from .connections import _WRITE_LOCK_TIMEOUT, _get_engines
 from .fsync import _started
 from .locks import _refuse_to_wait_for_itself
 from .block import _raw_conn
 from .moves import _Moves, _moves
-from .writes import (
-    _FastStmt, _NOT_NOW, _PK_BIND, _drain_writes, _try_inline_write,
-)
+from .writes import _FastStmt, _NOT_NOW, _PK_BIND, _drain_writes, _try_inline_write
 from .models import SchemaType
 
 if TYPE_CHECKING:

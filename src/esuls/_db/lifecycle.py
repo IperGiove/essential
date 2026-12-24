@@ -11,19 +11,16 @@ from loguru import logger
 from sqlalchemy.engine import Engine
 
 from .threads import _YIELD_EVERY, _own_thread_to_the_end, _wait_out, _yielded
-from .state import (
-    _db_state_guard, _refuse_if_open_in_the_parent, _this_loop,
-)
+from .state import _db_state_guard, _refuse_if_open_in_the_parent, _this_loop
 from .connections import (
-    _WRITE_LOCK_TIMEOUT, _Writer, _get_engines, _has_wal_reset_bug,
-    _rollback_quietly,
+    _WRITE_LOCK_TIMEOUT, _Writer, _get_engines, _has_wal_reset_bug, _rollback_quietly,
 )
-from .checkpoints import _Checkpoints
 from .old_json import _end_date_checks
 from .fsync import _FsyncRounds, _drop_wal_fd
 from .locks import (
     _WriteLock, _ensure_wal, _inside_its_own_transaction, _open_write, _transaction_here,
 )
+from .checkpoints import _Checkpoints
 from .moves import _forget_moves
 
 if TYPE_CHECKING:

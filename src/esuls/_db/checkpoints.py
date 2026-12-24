@@ -14,9 +14,7 @@ from .threads import _in_own_thread, _wait_out
 from .connections import (
     _CHECKPOINT_FRAMES, _WRITE_LOCK_TIMEOUT, _needs_shared_fsync, _rollback_quietly,
 )
-from .fsync import (
-    _SLOW_DISK, _fsync_wal, _note_fsync_time,
-)
+from .fsync import _SLOW_DISK, _fsync_wal, _note_fsync_time
 from .locks import _begin_immediate
 
 if TYPE_CHECKING:

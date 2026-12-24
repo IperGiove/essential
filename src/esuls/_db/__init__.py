@@ -6,7 +6,9 @@ Lowest first: a part uses only the ones above it.
   errors        which of SQLite's errors are transient, and how they are wrapped
   threads       the writer thread, waiting for a thread to its end, steps for the loop
   state         the event loops, and what the running code is part of
-  values        column types: Decimal, dates, Enum, UUID, JSON
+  values        column types: dates, Enum, UUID, bytes
+  decimals      Decimal: stored as text, compared and computed as numbers
+  json_values   lists, dicts and dataclasses, stored as JSON
   tables        a dataclass as a table; the CHECKs and defaults of an existing one
   connections   the two engines of a file, their PRAGMAs, BEGIN and ROLLBACK
   old_json      values written by older versions, and their conversion
@@ -24,16 +26,26 @@ Lowest first: a part uses only the ones above it.
 
 and `AsyncDB`, by what its methods are for:
 
-  filters, schema, lifecycle, transactions, reading, writing, asyncdb
+  filters       column names, operators, WHERE
+  stored        values written by older versions, rewritten in the background
+  drift         CHECKs, indexes, defaults and columns of an existing table
+  schema        the table made and migrated before its first use
+  lifecycle     opening and closing the file, checkpoints asked for
+  transactions  `transaction()`, and a write in a transaction of its own
+  reading       get, find, count, aggregate, stream
+  writing       save, update, delete, one row or many
+  asyncdb       the constructor, and all of them together
 """
 from . import (
-    common, errors, threads, state, values, tables, connections, old_json, fsync, turns,
-    locks, checkpoints, block, moves, writes, files, fork, migrations, models,
-    filters, schema, lifecycle, transactions, reading, writing, asyncdb,
+    common, errors, threads, state, values, decimals, json_values, tables, connections,
+    old_json, fsync, turns, locks, checkpoints, block, moves, writes, files, fork,
+    migrations, models, filters, stored, drift, schema, lifecycle, transactions, reading,
+    writing, asyncdb,
 )
 
 PARTS = (
-    common, errors, threads, state, values, tables, connections, old_json, fsync, turns,
-    locks, checkpoints, block, moves, writes, files, fork, migrations, models,
-    filters, schema, lifecycle, transactions, reading, writing, asyncdb,
+    common, errors, threads, state, values, decimals, json_values, tables, connections,
+    old_json, fsync, turns, locks, checkpoints, block, moves, writes, files, fork,
+    migrations, models, filters, stored, drift, schema, lifecycle, transactions, reading,
+    writing, asyncdb,
 )

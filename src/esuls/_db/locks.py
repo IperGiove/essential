@@ -16,7 +16,7 @@ from .errors import _is_sqlite_busy, _is_stale_connection, _wrap_db_error
 from .threads import _WriterThread, _own_thread_to_the_end, _wake
 from .state import _migrating
 from .connections import (
-    _Writer, _WriterConnection, _BUSY_DELAYS, _WRITE_LOCK_TIMEOUT, _begin, _get_engines,
+    _BUSY_DELAYS, _WRITE_LOCK_TIMEOUT, _Writer, _WriterConnection, _begin, _get_engines,
 )
 from .fsync import _timed_fsync
 from .turns import _AGAIN, _Turn, _WAIT

@@ -14,23 +14,36 @@ from typing import Literal, Optional, get_args, get_origin, get_type_hints, TYPE
 
 from loguru import logger
 from sqlalchemy import (
-    Boolean, CheckConstraint, Column, Date, Float, ForeignKey, Index, Integer,
-    LargeBinary, MetaData, Numeric, Table, Text, UniqueConstraint, text,
+    Boolean, CheckConstraint, Column, Date, Float, ForeignKey, Index, Integer, LargeBinary,
+    MetaData, Numeric, Table, Text, UniqueConstraint, text,
 )
 from sqlalchemy.engine import Connection
 
-from .common import (
-    _get_union_origin, _resolve_alias, _unwrap_optional, _validate_identifier,
-)
+from .common import _get_union_origin, _resolve_alias, _unwrap_optional, _validate_identifier
 from .state import _db_state_guard
 from .values import (
-    _BytesFromJSON, _DateText, _DecimalDecorator, _EnumDecorator, _FromJSONText,
-    _JSONDecorator, _NUMBERS, _TimeDecorator, _UTCDateTimeDecorator, _UUIDDecorator,
-    _coercion_for_key_type, _json_reader, _literal_type,
+    _BytesFromJSON, _DateText, _EnumDecorator, _FromJSONText, _TimeDecorator,
+    _UTCDateTimeDecorator, _UUIDDecorator,
 )
+from .decimals import _DecimalDecorator
+from .json_values import _JSONDecorator, _coercion_for_key_type, _json_reader
 
 if TYPE_CHECKING:
     from .files import _File
+
+
+_NUMBERS = frozenset({int, float})
+
+
+def _literal_type(tp):
+    """The type of a `Literal`'s values when they share one: str or int."""
+    values = get_args(tp)
+    kinds = {type(v) for v in values}
+    if kinds == {str}:
+        return str
+    if kinds == {int}:
+        return int
+    return None
 
 
 def _shared_table(file: "_File", table_name: str, schema_class: type) -> tuple[MetaData, Table]:
@@ -180,8 +193,8 @@ def _python_to_sa_type(ftype):
 
 
 _CHECK_TEXT = re.compile(r"^\s*CHECK\s*\((.*)\)\s*$", re.IGNORECASE | re.DOTALL)
-_UNIQUE_TEXT = re.compile(r"^\s*UNIQUE\s*\((.*)\)\s*$", re.IGNORECASE | re.DOTALL)
 
+_UNIQUE_TEXT = re.compile(r"^\s*UNIQUE\s*\((.*)\)\s*$", re.IGNORECASE | re.DOTALL)
 
 _SQL_TOKEN = re.compile(
     r"--[^\n]*|/\*.*?\*/|('(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|`[^`]*`|\[[^\]]*\]"

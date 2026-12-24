@@ -15,7 +15,8 @@ import sqlalchemy.exc as sa_exc
 
 from .errors import _LOST, _wrap_db_error
 from .state import _db_state_guard, _refuse_if_open_in_the_parent
-from .values import _register_decimal_sql
+from .decimals import _register_decimal_sql
+from .json_values import _json_text
 
 if TYPE_CHECKING:
     from .files import _File
@@ -54,6 +55,7 @@ _BUSY_DELAYS: tuple[float, ...] = (
 )
 
 _SYNCHRONOUS_MODES = ("NORMAL", "FULL")
+
 
 class _WriterConnection(sqlite3.Connection):
     """The writer's connection, with what `_listen_on_writer` must know of it."""
@@ -121,6 +123,7 @@ def _on_connect(
     @event.listens_for(engine, "connect")
     def _set_up(dbapi, _record):
         _register_decimal_sql(dbapi)
+        dbapi.create_function("esuls_json_text", 1, _json_text, deterministic=True)
         cur = dbapi.cursor()
         try:
             journal = None
@@ -425,3 +428,12 @@ def _has_wal_reset_bug(version: "tuple[int, int, int]") -> bool:
 
 
 _CHECKPOINT_BACKSTOP = 0 if _has_wal_reset_bug(sqlite3.sqlite_version_info) else 10_000
+
+
+def _changes(dbapi) -> int:
+    """`total_changes`, or 0 on a connection closed under the transaction (its
+    COMMIT then says so)."""
+    try:
+        return dbapi.total_changes
+    except sqlite3.Error:
+        return 0

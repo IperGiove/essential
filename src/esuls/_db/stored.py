@@ -1,0 +1,134 @@
+"""`AsyncDB`: values an older esuls, or a process of one, stored otherwise.
+"""
+import asyncio
+import contextvars
+import weakref
+
+from loguru import logger
+
+from .values import _UTCDateTimeDecorator, _UTC_TEXT_GLOB, _in_utc_text
+from .old_json import (
+    _Look, _aliases_of, _convert_old_json, _keys_and_triggers_off, _old_json_where,
+)
+
+
+class _StoredValues:
+    """A table's values, looked at once per process and rewritten if need be."""
+
+    def _check_dates_once(self) -> None:
+        """Start `_fix_stored_values`, once per process and table, from
+        whichever path made the table ready: started only on the normal one,
+        it never ran where a table's first use was inside a transaction
+        (found re-running the audit on 0.27.0)."""
+        opened, table = self._file.opened, self.table_name
+        if self._engines is None or table in opened.dates_checked or not self._fixable_columns():
+            return              # without engines: `_ensure_engines` calls again
+        loop = asyncio.get_running_loop()
+        ref = opened.dates_tasks.get(table)
+        task = None if ref is None else ref()
+        if task is not None and not task.done() and (
+                task.get_loop() is loop or task.get_loop().is_running()):
+            if task.get_loop() is loop:
+                self._datetimes_fixed = task
+            return                      # another AsyncDB of the table did
+        # In a context of its own: started inside a transaction() block, it is
+        # no part of it, and its write waits for the block to end. Not through
+        # an eager task factory, which would run it here.
+        self._datetimes_fixed = asyncio.Task(
+            self._fix_stored_values(), loop=loop, context=contextvars.Context(),
+        )
+        opened.dates_tasks[table] = weakref.ref(self._datetimes_fixed)
+
+    def _fixable_columns(self) -> "list[tuple[str, str]]":
+        """The columns `_fix_stored_values` looks at, and how: "datetime" for
+        values with an offset other than UTC, or else the kind of JSON an
+        older esuls wrote (`_was_json_until_0_28`; not "str", whose values
+        cannot tell)."""
+        out = []
+        for c in self._table.columns:
+            if isinstance(c.type, _UTCDateTimeDecorator):
+                out.append((c.name, "datetime"))
+            elif c.info.get("esuls_was_json") not in (None, "str"):
+                out.append((c.name, c.info["esuls_was_json"]))
+        return out
+
+    async def _fix_stored_values(self) -> int:
+        """Rewrite the values an older esuls, or a process of one, stored
+        otherwise: dates with an offset other than UTC, the JSON text of a
+        NewType or alias (the audit of 0.27.0, V4).
+
+        In the background, once per process and table: looking costs ~150 ms
+        per million rows and column, too much to hold the write lock for at
+        every start. The look is a read, in a thread; only values to rewrite,
+        if any, take the lock. Returns how many were rewritten.
+        """
+        opened, table = self._file.opened, self.table_name
+        look = None
+        try:
+            fixable = self._fixable_columns()
+
+            def _wrong(c: str, kind: str) -> str:
+                if kind == "datetime":
+                    return f"(typeof(\"{c}\") = 'text' AND \"{c}\" NOT GLOB '{_UTC_TEXT_GLOB}')"
+                return f"({_old_json_where(c, kind)})"
+
+            look = opened.dates_looks.get(table)
+            if look is None:
+                look = opened.dates_looks[table] = _Look(self._path_str, [
+                    ((c, kind), f'SELECT 1 FROM "{table}" WHERE {_wrong(c, kind)} LIMIT 1')
+                    for c, kind in fixable
+                ])
+            # Without a wait if it is over: in a loop about to end there is
+            # one step for this task, and the rewrite below finishes once begun.
+            found = (look.found.result() if look.found.done()
+                     else await asyncio.wrap_future(look.found))
+            if look.stopped:            # closed: a rewrite would open it again
+                return 0
+            if not found:
+                opened.dates_checked.add(table)
+                opened.dates_looks.pop(table, None)
+                return 0
+
+            def _rewrite(conn) -> int:
+                # In SQL, a row at a time: a value a UNIQUE index holds already
+                # stopped the whole table at every start, and a column of the
+                # user's named rowid got every row the same date (the audit of
+                # 0.30.0).
+                dbapi = conn.connection.dbapi_connection
+                dbapi.create_function("esuls_utc", 1, lambda v: _in_utc_text(v) or v)
+                done = 0
+                with _keys_and_triggers_off(dbapi):
+                    for c, kind in found:
+                        if kind == "datetime":
+                            done += conn.exec_driver_sql(
+                                f'UPDATE OR IGNORE "{table}" SET "{c}" = esuls_utc("{c}") '
+                                f'WHERE {_wrong(c, kind)} AND esuls_utc("{c}") IS NOT "{c}"'
+                            ).rowcount
+                    aliases = _aliases_of(self._table)
+                    done += _convert_old_json(
+                        conn, {(table.lower(), c.lower()): aliases[c]
+                               for c, kind in found if kind != "datetime"})
+                return done
+
+            done = await self._locked_write(_rewrite, in_thread=True)
+            if not look.stopped:
+                opened.dates_checked.add(table)
+            opened.dates_looks.pop(table, None)
+            if done:
+                logger.info(
+                    f"{table}: {done} values were dates with an offset other than "
+                    f"UTC, or stored as JSON by esuls up to 0.28, compared wrongly "
+                    f"as text; rewritten"
+                )
+            return done
+        except Exception as e:
+            if look is not None and look.stopped:
+                return 0
+            opened.dates_checked.add(table)            # not at every call
+            opened.dates_looks.pop(table, None)
+            logger.warning(f"{self.table_name}: stored values not checked: {e}")
+            return 0
+        except BaseException:
+            # Its loop ends: the next use, in another one, goes on from here.
+            self._schema_ready = False
+            raise

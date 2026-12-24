@@ -13,13 +13,35 @@ from sqlalchemy.sql.elements import ClauseElement, ColumnElement
 from sqlalchemy.types import NullType
 import sqlalchemy.exc as sa_exc
 
-from .threads import _YIELD_EVERY, _in_thread_to_the_end, _yielded
-from .values import (
-    _DecimalDecorator, _EnumDecorator, _FromJSONText, _INLINE_LIMIT, _decimal_ordered,
-    _first, _ordering, _value_shape,
-)
+from .threads import _INLINE_LIMIT, _YIELD_EVERY, _in_thread_to_the_end, _yielded
+from .values import _EnumDecorator, _FromJSONText
+from .decimals import _DecimalDecorator, _decimal_ordered
 from .writes import _FAST_FILTER_OPS, _FAST_READS, _FastRead, _NOT_NOW
 from .models import SchemaType
+
+
+def _first(value, *_):
+    return value
+
+
+def _value_shape(value):
+    """What of a filter value decides how `find()` compiles it: its type, and
+    for a bool (a null test's flag) or a pair (`between`) the value's own."""
+    kind = type(value)
+    if kind is bool:
+        return value
+    if (kind is tuple or kind is list) and len(value) == 2:
+        return kind, type(value[0]), type(value[1])
+    return kind             # a long one's types were 48 MB of keys (the audit of 0.30.0)
+
+
+def _ordering(order_by):
+    """`order_by`, once for all the places that go through it: an iterator was
+    empty at the second, the rows came unsorted, and so did those of every
+    later call of the same shape (the audit of 0.30.0)."""
+    if order_by is None or isinstance(order_by, (str, list, tuple)):
+        return order_by
+    return list(order_by)
 
 
 class _Reading:

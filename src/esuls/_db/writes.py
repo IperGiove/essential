@@ -10,13 +10,9 @@ from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 from sqlalchemy.sql import operators as sa_operators
 
-from .errors import (
-    _in_transaction, _is_sqlite_busy, _is_stale_connection, _wrap_db_error,
-)
+from .errors import _in_transaction, _is_sqlite_busy, _is_stale_connection, _wrap_db_error
 from .threads import _wait_out
-from .connections import (
-    _WRITE_LOCK_TIMEOUT, _Writer, _begin, _get_engines, _rollback_quietly,
-)
+from .connections import _WRITE_LOCK_TIMEOUT, _Writer, _begin, _get_engines, _rollback_quietly
 from .fsync import _commits_off_loop, _durability_ticket, _note_write_time, _timed
 from .locks import _WriteLock, _locked_out, _open_write
 from .checkpoints import _after_commit
@@ -304,8 +300,8 @@ def _run_group(dbapi, batch: list) -> list:
                     # again; every one was told "no such savepoint", the
                     # disk's error hidden (found re-running the audit on 0.27.0).
                     done = len(outcomes)
-                    return [*[(None, _AGAIN)] * done, (None, own),
-                            *[(None, _AGAIN)] * (len(batch) - done - 1)]
+                    return [*[(None, _REQUEUED)] * done, (None, own),
+                            *[(None, _REQUEUED)] * (len(batch) - done - 1)]
                 dbapi.execute("ROLLBACK TO esuls_write")
                 outcomes.append((None, own))
             else:
@@ -324,7 +320,7 @@ def _run_group(dbapi, batch: list) -> list:
 
 
 # A member of a group whose transaction SQLite ended: queued again.
-_AGAIN = object()
+_REQUEUED = object()
 
 
 def _settle_when_durable(batch: list, outcomes: list, ticket: "asyncio.Future") -> None:
@@ -432,11 +428,11 @@ async def _drain_writes(queue: _WriteQueue, lock: _WriteLock) -> None:
                 except BaseException:   # Ctrl-C
                     _rollback_quietly(dbapi)
                     raise
-                if any(out[1] is _AGAIN for out in outcomes):
+                if any(out[1] is _REQUEUED for out in outcomes):
                     queue.pending.extendleft(reversed(
-                        [item for item, out in zip(batch, outcomes) if out[1] is _AGAIN]))
+                        [item for item, out in zip(batch, outcomes) if out[1] is _REQUEUED]))
                     kept = [(item, out) for item, out in zip(batch, outcomes)
-                            if out[1] is not _AGAIN]
+                            if out[1] is not _REQUEUED]
                     batch, outcomes = [k[0] for k in kept], [k[1] for k in kept]
                 _after_commit(file, dbapi)
                 if writer.shares_fsync:

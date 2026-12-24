@@ -1,18 +1,69 @@
 """`AsyncDB`: columns, operators and filters.
 """
+import json
+import math
 from decimal import Decimal
 from typing import Any, Dict
 
 from sqlalchemy import (
-    Boolean, Column, Float, Integer, bindparam, literal, cast as sa_cast, type_coerce,
+    bindparam, Boolean, cast as sa_cast, Column, Float, func, Integer, literal, Numeric,
+    select, Text, type_coerce,
 )
 from sqlalchemy.sql.elements import ColumnElement
+from sqlalchemy.types import NullType
 
-from .common import _UNSET
-from .values import (
-    _FromJSONText, _MANY_IN, _NumberColumn, _is_clause, _is_number_type, _many_values,
-)
+from .common import _SQLITE, _UNSET
+from .values import _FromJSONText, _is_clause
+from .decimals import _NumberColumn, _is_number_type
 from .block import _is_connection
+
+
+def _many_values(lhs, values: list):
+    """A long IN list as `SELECT CAST(value AS TEXT) FROM json_each(?)`, or None.
+
+    Each value is first converted as the column converts it (a Decimal, a
+    UUID, a date, an enum, a JSON-stored string become what is stored), and
+    compared as text: `json_each` gives a number no affinity, so a TEXT column
+    never equalled it, and a JSON column holds '"abc"' where json_each gave
+    abc. Unconverted, `__in` found nothing and `__not_in` everything (found
+    re-running the audit on 0.27.0). A column whose stored values are no
+    JSON scalars (bytes) keeps the ordinary IN. A column of numbers takes them
+    as they are: as text 0.1 + 0.2 lost its last digits (up to 3.51) and inf
+    was 'Inf', so `delete_many(score__not_in=keep)` deleted what it had to
+    keep; and a count compared with '3' came back as it (the audit of 0.30.0).
+    """
+    try:
+        process = lhs.type.dialect_impl(_SQLITE).bind_processor(_SQLITE)
+        stored = [v if v is None or process is None else process(v) for v in values]
+    except Exception:
+        return None
+    if not all(v is None or type(v) in (int, str, float) for v in stored):
+        return None
+    if any(type(v) is float and v != v for v in stored):
+        return None                     # NaN is no JSON
+    if any(type(v) is float and abs(v) == math.inf for v in stored):
+        # json.dumps writes it as a word; 9e999 is how JSON has it.
+        array = "[" + ",".join(
+            ("9e999" if v > 0 else "-9e999") if type(v) is float and abs(v) == math.inf
+            else json.dumps(v) for v in stored) + "]"
+    else:
+        array = json.dumps(stored)
+    rows = func.json_each(literal(array, type_=Text())).table_valued("value")
+    if _holds_numbers(lhs.type):
+        return select(rows.c.value).scalar_subquery()
+    return select(sa_cast(rows.c.value, Text())).scalar_subquery()
+
+
+def _holds_numbers(sa_type) -> bool:
+    """Whether what has this type is stored, or computed, as a number."""
+    if getattr(sa_type, "live_text", False):
+        return False                    # a TEXT column of an older table
+    impl = sa_type.dialect_impl(_SQLITE)
+    impl = getattr(impl, "impl_instance", impl)
+    return isinstance(impl, (Integer, Numeric, Float, Boolean, NullType))
+
+
+_MANY_IN = 1000
 
 
 class _Filters:
