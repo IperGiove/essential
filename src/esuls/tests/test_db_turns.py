@@ -108,7 +108,7 @@ async def _until(condition, seconds=3.0):
 
 
 def _lock(db):
-    return db_cli._write_lock(db_cli._db_loop_state(), db._file)
+    return db._file.here().lock
 
 
 async def _lingered():
@@ -123,7 +123,14 @@ def _turn(db):
 
 # ─── waiting ─────────────────────────────────────────────────────────────
 
-async def test_waiting_sleeps_and_ends_with_the_other_ones_turn(db, other):
+@pytest.fixture
+def no_disk(monkeypatch):
+    """What is timed is the queue: with synchronous=FULL a write waits for an
+    fsync too, 20-100 ms on a busy disk, and these tests failed one time in three."""
+    monkeypatch.setattr(db_cli, "_fsync_wal", lambda opened, sync_dir: None)
+
+
+async def test_waiting_sleeps_and_ends_with_the_other_ones_turn(db, other, no_disk):
     holder = sqlite3.connect(db.db_path, isolation_level=None)
     holder.execute("BEGIN IMMEDIATE")
     assert other.take_turn()
@@ -317,8 +324,8 @@ async def test_the_turn_ends_when_whoever_it_was_kept_for_is_cancelled(db, monke
         # A few steps: save() may give the loop one first (`_YIELD_EVERY`).
         for _ in range(10):
             await asyncio.sleep(0)
-            queue = db_cli._db_loop_state()["queues"].get(str(db.db_path))
-            if queue is not None and queue.task is not None:
+            queue = db._file.here().queue
+            if queue.task is not None:
                 return queue.task
         raise AssertionError("the save never queued")
 
@@ -401,7 +408,7 @@ class _Noise:
         self.conn.close()
 
 
-async def test_a_next_in_line_that_does_not_run_is_left_behind(db, other):
+async def test_a_next_in_line_that_does_not_run_is_left_behind(db, other, no_disk):
     """It holds NEXT and never takes the free turn. Before, every write
     elsewhere that met another at BEGIN waited 0.1 s for that turn."""
     other._lock(db_cli._OFD_SETLK, db_cli._TAKE_NEXT)
@@ -427,7 +434,7 @@ def _blocked_on(offset: int) -> bool:
         return any("->" in line and f" {offset} " in f"{line.rstrip()} " for line in f)
 
 
-async def test_a_process_stopped_in_the_queue_holds_up_nobody_behind_it(db, other):
+async def test_a_process_stopped_in_the_queue_holds_up_nobody_behind_it(db, other, no_disk):
     """Another process lined up for NEXT, then was stopped. Linux wakes the
     requests behind one through it, but takes the request of a stopped process
     out of the queue: only what it holds stays held. `_Turn` counts on that."""

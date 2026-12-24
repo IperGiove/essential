@@ -14,7 +14,6 @@ from sqlalchemy import event, text
 from esuls.db_cli import (
     AsyncDB,
     BaseModel,
-    _db_state_by_loop,
     _file_at,
     _is_sqlite_busy,
     _is_stale_connection,
@@ -323,18 +322,14 @@ async def test_identifier_validation_in_constructor(temp_db):
 
 
 async def test_connection_pooling(temp_db):
-    """Engines are cached per (loop, db_path) and reused across operations.
-
-    Replaces the old `db._connection` identity check. The SQLA writer/reader
-    engine pair lives in the per-loop registry; it must persist across
-    operations and be reset after `close()`.
+    """The engines are one pair per file, reused across operations and reset
+    after `close()`.
     """
     db = AsyncDB(temp_db, "items", TestItem)
     key = str(temp_db.resolve())
 
     # First operation creates the engine pair
     await db.save(TestItem(name="first", value=1))
-    state = _db_state_by_loop[asyncio.get_running_loop()]
     pair1 = _file_at(key).opened.engines
     assert pair1 is not None
 
@@ -473,7 +468,6 @@ async def test_context_manager(temp_db):
         assert items[0].name == "ctx"
 
     # After __aexit__, the engine pair is no longer in the registry.
-    state = _db_state_by_loop[asyncio.get_running_loop()]
     assert _file_at(key).opened.engines is None
 
     # Should still work when reopened

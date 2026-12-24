@@ -253,10 +253,8 @@ class _WriteQueue:
     """Point writes waiting for one database file, in one event loop."""
     __slots__ = ("pending", "task", "timer")
 
-    def __init__(self):
-        self.pending: "collections.deque[tuple[_FastStmt, tuple, asyncio.Future]]" = (
-            collections.deque()
-        )
+    def __init__(self, pending: "collections.deque[tuple[_FastStmt, tuple, asyncio.Future]]"):
+        self.pending = pending          # the `_WriteLock`'s, which looks at it
         self.task: "Optional[asyncio.Task]" = None
         self.timer: "Optional[asyncio.TimerHandle]" = None
 

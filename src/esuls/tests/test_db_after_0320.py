@@ -311,7 +311,7 @@ async def test_a_default_that_is_a_bare_word(tmp_path):
 async def test_a_writer_that_finds_the_file_locked_goes_on_looking_at_the_queue(db):
     """The others may move to a newer generation at any time meanwhile."""
     path = db._path_str
-    lock = db_cli._write_lock(db_cli._db_loop_state(), db._file)
+    lock = db._file.here().lock
     raw = sqlite3.connect(path, isolation_level=None)
     raw.execute("BEGIN IMMEDIATE")
     task = asyncio.create_task(db.save(_Row(id="a"), skip_errors=False))

@@ -246,14 +246,13 @@ async def test_loops_keep_excluding_each_other_when_the_file_is_forgotten(tmp_pa
     lock kept the old one: both wrote on one connection."""
     db = AsyncDB(tmp_path / "a.db", "rows", _Row)
     await db.save(_Row(id="a"), skip_errors=False)
-    key = str(db.db_path)
     elsewhere = db_cli._WriteLock(db._file)          # another loop's, still referred to
     await db.close()
     del db
     gc.collect()
     db = AsyncDB(tmp_path / "a.db", "rows", _Row)
     await db.save(_Row(id="b"), skip_errors=False)
-    assert db_cli._db_loop_state()["locks"][key].baton is elsewhere.baton
+    assert db._file.here().lock.baton is elsewhere.baton
     await db.close()
 
 

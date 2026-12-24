@@ -14,7 +14,7 @@ import sqlalchemy.exc as sa_exc
 
 from .errors import _is_sqlite_busy, _is_stale_connection, _wrap_db_error
 from .threads import _WriterThread, _own_thread_to_the_end, _wake
-from .state import _db_loop_state, _db_state_by_loop, _db_state_guard, _migrating
+from .state import _migrating
 from .connections import (
     _Writer, _WriterConnection, _BUSY_DELAYS, _WRITE_LOCK_TIMEOUT, _begin, _get_engines,
 )
@@ -38,36 +38,6 @@ if TYPE_CHECKING:
 # for it in order of arrival, each asleep on a future of its own until the one
 # before hands it over: no polling. With a single loop it is always free, and
 # taking it costs a lock of the threading module.
-
-
-def _let_go_in_other_loops(key: str, here) -> None:
-    """In a thread, while `close()` holds the write lock: have the other loops
-    close what they keep of the file, each in its own thread if it runs."""
-    with _db_state_guard:
-        others = [(loop, state) for loop, state in _db_state_by_loop.items() if loop is not here]
-    def _drop(state: dict, done: threading.Event) -> None:
-        conn = state["read_conns"].pop(key, None)
-        if conn is not None:
-            with contextlib.suppress(Exception):
-                conn.close()
-        lock = state["locks"].get(key)
-        if lock is not None and not lock.locked():
-            lock.turn.close()
-        done.set()
-
-    asked = []
-    for loop, state in others:
-        if key not in state["read_conns"] and key not in state["locks"]:
-            continue
-        done = threading.Event()
-        if loop.is_running():
-            with contextlib.suppress(RuntimeError):         # closed meanwhile
-                loop.call_soon_threadsafe(_drop, state, done)
-                asked.append(done)
-        elif not loop.is_closed():
-            _drop(state, done)
-    for done in asked:
-        done.wait(0.5)                  # a busy loop does it later
 
 
 # The write transaction the running code is in: set by `transaction()` for its
@@ -305,13 +275,6 @@ class _WriteLock(asyncio.Lock):
             self.turn.end()
 
 
-def _write_lock(state: dict, file: "_File") -> _WriteLock:
-    lock = state["locks"].get(file.path)
-    if lock is None:
-        lock = state["locks"][file.path] = _WriteLock(file)
-    return lock
-
-
 def _locked_out() -> sa_exc.OperationalError:
     return sa_exc.OperationalError(
         "waiting for the file's write lock", None,
@@ -319,22 +282,22 @@ def _locked_out() -> sa_exc.OperationalError:
     )
 
 
-def _inside_its_own_transaction(state: dict, key: str) -> bool:
+def _inside_its_own_transaction(file: "_File") -> bool:
     """Whether the running code is part of a write transaction on the file."""
-    return (state["lock_owners"].get(key) is asyncio.current_task()
-            or _migrating.get() == key or _transaction_here(key) is not None)
+    return (file.here().owner is asyncio.current_task()
+            or _migrating.get() == file.path or _transaction_here(file.path) is not None)
 
 
-def _refuse_to_wait_for_itself(state: dict, key: str, what: str) -> None:
+def _refuse_to_wait_for_itself(file: "_File", what: str) -> None:
     """A write that takes the lock, from inside this task's own `transaction()`
     on the file, would wait for the block it is part of: forever, with the file
     locked for every other process too (the 0.23.1 audit, B9)."""
-    if _inside_its_own_transaction(state, key):
+    if _inside_its_own_transaction(file):
         # A task the block started counts as the block: `gather(db.save(a),
         # db.save(b))` in there waited forever (found re-running the audit on
         # 0.27.0).
         raise RuntimeError(
-            f"{what} without conn= inside a write transaction() on {key}, or a "
+            f"{what} without conn= inside a write transaction() on {file.path}, or a "
             f"task it started, would wait for that transaction to end, i.e. "
             f"forever if the block waits for it: pass conn=conn to write inside it"
         )
@@ -381,7 +344,7 @@ async def _begin_immediate(
     The caller holds the file's `_WriteLock`, whose release ends the turn.
     """
     loop = asyncio.get_running_loop()
-    lock = _write_lock(_db_loop_state(), file)
+    lock = file.here().lock
     turn = lock.turn
     step = 0
     while True:

@@ -1267,8 +1267,6 @@ async def test_discover_migrations_public_function(tmp_path):
 
 
 async def test_list_migrations_reports_applied_status(tmp_path):
-    from esuls.db_cli import _db_state_by_loop as _state
-
     db_path = tmp_path / "app.db"
     mdir = tmp_path / "migrations"
 

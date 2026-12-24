@@ -11,14 +11,13 @@ from loguru import logger
 
 from .errors import _io_error
 from .threads import _in_own_thread, _wait_out
-from .state import _db_loop_state
 from .connections import (
     _CHECKPOINT_FRAMES, _WRITE_LOCK_TIMEOUT, _needs_shared_fsync, _rollback_quietly,
 )
 from .fsync import (
     _SLOW_DISK, _fsync_wal, _note_fsync_time,
 )
-from .locks import _begin_immediate, _write_lock
+from .locks import _begin_immediate
 
 if TYPE_CHECKING:
     from .files import _File, _Opened
@@ -179,11 +178,7 @@ def _after_commit(file: "_File", dbapi) -> None:
         rows = dbapi.total_changes
     except sqlite3.Error:
         return                          # closed under us by another AsyncDB's `close()`
-    checkpoints = _db_loop_state()["checkpoints"]
-    key, opened = file.path, file.opened
-    cp = checkpoints.get(key)
-    if cp is None:
-        cp = checkpoints[key] = _Checkpoints()
+    key, opened, cp = file.path, file.opened, file.here().checkpoints
     if cp.rows is not None and 0 <= rows - cp.rows < _LOOK_EVERY and not opened.wrote_much:
         return
     cp.rows = rows
@@ -283,10 +278,8 @@ async def _run_checkpoint(cp: _Checkpoints, file: "_File") -> None:
     itself needs a second connection, as SQLite refuses one inside a write
     transaction. Best effort: whatever goes wrong, the next commits try again.
     """
-    state = _db_loop_state()
-    key = file.path
+    key, lock = file.path, file.here().lock
     loop = asyncio.get_running_loop()
-    lock = _write_lock(state, file)
     try:
         async with lock:
             pair = file.opened.engines

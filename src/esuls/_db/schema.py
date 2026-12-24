@@ -21,7 +21,7 @@ from .common import _DONE, _normalise_sql_type, _quoted, _types_equivalent
 from .errors import _in_transaction
 from .threads import _YIELD_EVERY, _a_step, _own_thread_to_the_end, _yielded
 from .state import (
-    _db_loop_state, _db_state_guard, _migrating,
+    _db_state_guard, _migrating,
 )
 from .values import (
     _DecimalDecorator, _EnumDecorator, _FromJSONText, _UTCDateTimeDecorator,
@@ -109,9 +109,8 @@ class _Schema:
             conn.on_commit.append(functools.partial(
                 self._ready_after, dbapi, self._schema_now(dbapi)))
             return
-        state = _db_loop_state()
-        key = self._path_str
-        if (state.get("init_owner", {}).get(key) is asyncio.current_task()
+        here, key = self._file.here(), self._path_str
+        if (here.init_owner is asyncio.current_task()
                 or _migrating.get() == key):
             # From inside a migration: it would wait for the migration it is
             # part of, forever (the 0.23.1 audit, C12).
@@ -123,24 +122,19 @@ class _Schema:
         # One per file: with one per loop, a first use on another file inside
         # a transaction() waited for an init that waited for that transaction,
         # for good (found re-running the audit on 0.27.0).
-        init_lock = state["init_locks"].get(key)
-        if init_lock is None:
-            init_lock = state["init_locks"][key] = asyncio.Lock()
-        async with init_lock:
+        async with here.init_lock:
             if self._db_key in self._file.opened.ready:
                 self._schema_ready = True
                 return
             # The write lock too: the writer connection may be in use by a
             # thread that holds it (a batch, a durable COMMIT).
-            owners = state.setdefault("init_owner", {})
-            async with self._write_lock_in(state):
-                owners[key] = state["lock_owners"][key] = asyncio.current_task()
+            async with here.lock:
+                here.init_owner = here.owner = asyncio.current_task()
                 try:
                     await self._run_migrations()
                     await self._init_schema_in_own_transaction()
                 finally:
-                    owners.pop(key, None)
-                    state["lock_owners"].pop(key, None)
+                    here.init_owner = here.owner = None
             self._file.opened.ready.add(self._db_key)
             self._schema_ready = True
             _forget_moves(self._file)

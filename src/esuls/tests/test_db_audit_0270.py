@@ -732,12 +732,12 @@ def test_a_loop_closed_by_hand_gives_back_what_it_held(tmp_path):
     200 such loops kept 600 descriptors."""
     path = tmp_path / "x.db"
     db = AsyncDB(path, "rows", _Row)
-    before = len(db_cli._db_state_by_loop)
+    before = len(db_cli._loops)
     for _ in range(20):
         loop = asyncio.new_event_loop()
         loop.run_until_complete(db.get_by_id("x"))
         loop.close()
-    assert len(db_cli._db_state_by_loop) <= before + 1
+    assert len(db_cli._loops) <= before + 1
     asyncio.run(db.close())
 
 

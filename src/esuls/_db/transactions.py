@@ -15,7 +15,6 @@ import sqlalchemy.exc as sa_exc
 
 from .errors import _LOST, _db_closed, _in_transaction, _is_sqlite_busy, _wrap_db_error
 from .threads import _WriterThread
-from .state import _db_loop_state
 from .values import _INLINE_LIMIT, _changes
 from .connections import (
     _WRITE_LOCK_TIMEOUT, _rollback_quietly,
@@ -208,18 +207,17 @@ class _Transactions:
                         with contextlib.suppress(sqlite3.Error):
                             dbapi.execute("PRAGMA query_only=0")
             else:
-                state = _db_loop_state()
-                key = self._path_str
-                lock = self._write_lock_in(state)
+                here = self._file.here()
+                lock = here.lock
                 if lock.locked():
-                    _refuse_to_wait_for_itself(state, key, "transaction()")
+                    _refuse_to_wait_for_itself(self._file, "transaction()")
                 # From the call: ten transactions queued here behind another
                 # process's lock each waited the whole 30 s after the one
                 # before, the tenth 300 s (the 0.23.1 audit, C3).
                 deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
                 await lock.acquire()
                 try:
-                    state["lock_owners"][key] = asyncio.current_task()
+                    here.owner = asyncio.current_task()
                     try:
                         async with self._write_transaction(deadline, lock.thread) as conn:
                             token = _open_transaction.set(conn)
@@ -232,7 +230,7 @@ class _Transactions:
                                     pass
                         ticket = _ticket_after_commit(self._file, conn._writer)
                     finally:
-                        state["lock_owners"].pop(key, None)
+                        here.owner = None
                 finally:
                     lock.release()
                 # Committed and the lock released: the next transaction runs
@@ -306,10 +304,9 @@ class _Transactions:
         The 30 s wait for another process is a deadline for the whole call,
         retries included, not a budget per attempt.
         """
-        state = _db_loop_state()
-        lock = self._write_lock_in(state)
+        lock = self._file.here().lock
         if lock.locked():
-            _refuse_to_wait_for_itself(state, self._path_str, "a write")
+            _refuse_to_wait_for_itself(self._file, "a write")
         deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
         used: list = []
 

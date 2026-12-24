@@ -321,7 +321,7 @@ def test_writes_given_up_share_a_thread(tmp_path):
 
 
 def _turn_of(db):
-    return db_cli._write_lock(db_cli._db_loop_state(), db._file)
+    return db._file.here().lock
 
 
 async def test_a_queued_save_that_fails_leaves_no_noise(db, monkeypatch):

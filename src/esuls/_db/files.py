@@ -3,16 +3,20 @@
 SQLite has one writer per file, so every `AsyncDB`, event loop and thread of the
 process that uses a file must meet at one object: its `_File`.
 """
+import asyncio
+import contextlib
+import threading
 import weakref
 from typing import Optional, TYPE_CHECKING
 
 from sqlalchemy import MetaData
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
 
-from .state import _db_state_guard
-from .fsync import _WalFd
-from .locks import _Baton
-from .checkpoints import _WalSync
+from .state import _Loop, _db_state_guard, _loops, _this_loop
+from .fsync import _FsyncRounds, _WalFd
+from .locks import _Baton, _WriteLock
+from .checkpoints import _Checkpoints, _WalSync
+from .writes import _WriteQueue
 
 if TYPE_CHECKING:
     from .connections import _Writer
@@ -62,6 +66,45 @@ class _Opened:
         self.wrote_much = False         # look at the WAL at the next commit
 
 
+class _InLoop:
+    """What one event loop keeps of a file: asyncio's locks, tasks and futures
+    belong to a loop, and so does the connection its short reads share."""
+    __slots__ = ("lock", "owner", "queue", "init_lock", "init_owner", "read_conn",
+                 "fsyncs", "checkpoints")
+
+    def __init__(self, file: "_File"):
+        self.lock = _WriteLock(file)
+        # The task inside a `transaction()`, or making a table: it holds the lock.
+        self.owner: "Optional[asyncio.Task]" = None
+        self.queue = _WriteQueue(self.lock.pending)
+        # Held, before the write lock, to make a table (`_ensure_schema_initialized`).
+        self.init_lock = asyncio.Lock()
+        self.init_owner: "Optional[asyncio.Task]" = None
+        self.read_conn: Optional[Connection] = None     # `AsyncDB._loop_read_conn`
+        self.fsyncs = _FsyncRounds()
+        self.checkpoints = _Checkpoints()
+
+    def in_use(self) -> bool:
+        return (self.lock.locked() or self.lock.waiting > 0 or self.init_lock.locked()
+                or self.queue.task is not None)
+
+    def drop_read_conn(self) -> None:
+        conn, self.read_conn = self.read_conn, None
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+    def end(self) -> None:
+        """The loop ends, or has nothing to do with the file any more."""
+        self.drop_read_conn()
+        lock = self.lock
+        lock.baton.give(lock)           # left with it, it would block the others
+        lock.turn.drop()
+        lock.turn.end()
+        lock.turn.close()
+        lock.thread.stop()
+
+
 class _File:
     """One database file, for as long as something in the process refers to it.
 
@@ -109,6 +152,44 @@ class _File:
         # process stopped inside a transaction every `asyncio.run(db.save())` that
         # timed out left one more thread and descriptor (the audit of 0.30.0).
         self.given_up: "list[_Place]" = []
+
+    def here(self) -> _InLoop:
+        """What the running event loop keeps of it."""
+        files = _this_loop().files
+        here = files.get(self)
+        if here is None:
+            here = files[self] = _InLoop(self)
+        return here
+
+    def let_go_in_other_loops(self, loop) -> None:
+        """In a thread, while `close()` holds the write lock in `loop`: have the
+        others close what they keep of the file, each in its own thread if it runs."""
+        with _db_state_guard:
+            others = [(other, kept) for other, kept in _loops.items()
+                      if other is not loop and self in kept.files]
+
+        def _let_go(kept: _Loop, done: threading.Event) -> None:
+            there = kept.files.get(self)
+            if there is not None and not there.in_use():
+                del kept.files[self]
+                there.end()
+            elif there is not None:
+                there.drop_read_conn()
+                if not there.lock.locked():
+                    there.lock.turn.close()
+            done.set()
+
+        asked = []
+        for other, kept in others:
+            done = threading.Event()
+            if other.is_running():
+                with contextlib.suppress(RuntimeError):         # closed meanwhile
+                    other.call_soon_threadsafe(_let_go, kept, done)
+                    asked.append(done)
+            elif not other.is_closed():
+                _let_go(kept, done)
+        for done in asked:
+            done.wait(0.5)              # a busy loop does it later
 
     def keep(self) -> None:
         """Open: it stays, though no AsyncDB may be left to close it."""

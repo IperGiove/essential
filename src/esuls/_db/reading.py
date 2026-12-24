@@ -14,7 +14,6 @@ from sqlalchemy.types import NullType
 import sqlalchemy.exc as sa_exc
 
 from .threads import _YIELD_EVERY, _in_thread_to_the_end, _yielded
-from .state import _db_loop_state
 from .values import (
     _DecimalDecorator, _EnumDecorator, _FromJSONText, _INLINE_LIMIT, _decimal_ordered,
     _first, _ordering, _value_shape,
@@ -113,7 +112,7 @@ class _Reading:
             # either path, saw that snapshot and nothing written since. An int
             # past 64 bits or a lone surrogate in a filter was enough, and
             # neither is a database error (the 0.23.1 audit, A4).
-            self._drop_loop_read_conn()
+            self._file.here().drop_read_conn()
             raise
         # END THE READ TRANSACTION — not optional, and not obvious. SQLAlchemy
         # opens one on first execute and holds it until told otherwise, so a
@@ -136,18 +135,16 @@ class _Reading:
         there, because the option alone does NOT stop this module's own `begin`
         listener from opening a transaction.
         """
-        state = _db_loop_state()
-        conns = state.setdefault("read_conns", {})
-        key = self._path_str
-        conn = conns.get(key)
+        here = self._file.here()
+        conn = here.read_conn
         if conn is not None and conn.engine is not reader:
             # Closed in another loop, and opened again: this one read the old
             # file for good (the audit of 0.30.0).
-            self._drop_loop_read_conn()
+            here.drop_read_conn()
             conn = None
         if conn is None or conn.closed:
             conn = reader.connect().execution_options(isolation_level="AUTOCOMMIT")
-            conns[key] = conn
+            here.read_conn = conn
         return conn
 
     def _fast_read(self, key: tuple, build, dialect) -> _FastRead:
@@ -192,7 +189,7 @@ class _Reading:
         try:
             return query.rows(dbapi, values) if make is None else query.objects(dbapi, values, make)
         except sa_exc.SQLAlchemyError:
-            self._drop_loop_read_conn()
+            self._file.here().drop_read_conn()
             raise
 
     def _find_spec(self, filters: Dict[str, Any], order_by, limit, offset):

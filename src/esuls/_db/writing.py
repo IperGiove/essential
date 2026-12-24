@@ -17,7 +17,6 @@ import sqlalchemy.exc as sa_exc
 
 from .common import _UNSET, utcnow
 from .errors import _in_transaction
-from .state import _db_loop_state
 from .values import _INLINE_LIMIT, _is_integer_type
 from .connections import _WRITE_LOCK_TIMEOUT, _get_engines
 from .fsync import _started
@@ -25,7 +24,7 @@ from .locks import _refuse_to_wait_for_itself
 from .block import _raw_conn
 from .moves import _Moves, _moves
 from .writes import (
-    _FastStmt, _NOT_NOW, _PK_BIND, _WriteQueue, _drain_writes, _try_inline_write,
+    _FastStmt, _NOT_NOW, _PK_BIND, _drain_writes, _try_inline_write,
 )
 from .models import SchemaType
 
@@ -198,19 +197,14 @@ class _Writing:
         whatever else arrived meanwhile (`_drain_writes`). So does a `long`
         one, whose group runs in the writer thread.
         """
-        state = _db_loop_state()
-        key = self._path_str
-        lock = self._write_lock_in(state)
-        queue = state["queues"].get(key)
-        if queue is None:
-            queue = state["queues"][key] = _WriteQueue()
-            lock.pending = queue.pending
+        here = self._file.here()
+        lock, queue = here.lock, here.queue
         if queue.task is None and not queue.pending and not lock.locked() and not long:
             result = _try_inline_write(lock, stmt, params)
             if result is not _NOT_NOW:
                 return result
         elif lock.locked():
-            _refuse_to_wait_for_itself(state, key, "a write")
+            _refuse_to_wait_for_itself(self._file, "a write")
         loop = asyncio.get_running_loop()
         fut = loop.create_future()
         queue.pending.append((stmt, params, fut, loop.time() + _WRITE_LOCK_TIMEOUT, long))

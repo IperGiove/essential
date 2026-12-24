@@ -304,9 +304,7 @@ async def test_a_broken_shared_connection_is_replaced(db):
     await db.save(_Row(id="y", name="a"), skip_errors=False)
     assert await db.get_by_id("y") is not None
 
-    from esuls.db_cli import _db_loop_state
-    conns = _db_loop_state()["read_conns"]
-    conns[str(db.db_path)].close()
+    db._file.here().read_conn.close()
 
     assert (await db.get_by_id("y")).name == "a"
 
@@ -319,8 +317,7 @@ async def test_threaded_reads_do_not_borrow_the_loop_connection(db):
     await db.save(_Row(name="a", other="scan-me"), skip_errors=False)
     await db.get_by_id("nope")                              # opens the shared one
 
-    from esuls.db_cli import _db_loop_state
-    shared = _db_loop_state()["read_conns"][str(db.db_path)]
+    shared = db._file.here().read_conn
 
     seen = {}
 

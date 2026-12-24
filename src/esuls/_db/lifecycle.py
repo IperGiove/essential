@@ -12,17 +12,17 @@ from sqlalchemy.engine import Engine
 
 from .threads import _YIELD_EVERY, _own_thread_to_the_end, _wait_out, _yielded
 from .state import (
-    _db_loop_state, _db_state_guard, _refuse_if_open_in_the_parent,
+    _db_state_guard, _refuse_if_open_in_the_parent, _this_loop,
 )
 from .connections import (
     _WRITE_LOCK_TIMEOUT, _Writer, _get_engines, _has_wal_reset_bug,
     _rollback_quietly,
 )
+from .checkpoints import _Checkpoints
 from .old_json import _end_date_checks
-from .fsync import _drop_wal_fd
+from .fsync import _FsyncRounds, _drop_wal_fd
 from .locks import (
-    _WriteLock, _ensure_wal, _inside_its_own_transaction, _let_go_in_other_loops,
-    _open_write, _transaction_here, _write_lock,
+    _WriteLock, _ensure_wal, _inside_its_own_transaction, _open_write, _transaction_here,
 )
 from .moves import _forget_moves
 
@@ -39,22 +39,9 @@ class _Lifecycle:
         The instance's own cache only. The engines are shared by the file's
         other instances, possibly in the middle of a write.
         """
-        self._drop_loop_read_conn()
+        self._file.here().drop_read_conn()
         self._engines = None
         self._schema_ready = False
-
-    def _drop_loop_read_conn(self) -> None:
-        """Close and forget the shared read connection (error recovery, close())."""
-        try:
-            state = _db_loop_state()
-        except RuntimeError:
-            return
-        conn = state.get("read_conns", {}).pop(self._path_str, None)
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
 
     async def _get_write_lock(self) -> _WriteLock:
         """Return the per-loop, per-db-path write lock.
@@ -65,10 +52,7 @@ class _Lifecycle:
         the loop cannot interleave two of them — but `transaction()` yields to
         caller code that awaits, and that is where writers must queue.
         """
-        return self._write_lock_in(_db_loop_state())
-
-    def _write_lock_in(self, state: dict) -> _WriteLock:
-        return _write_lock(state, self._file)
+        return self._file.here().lock
 
     async def _ensure_engines(self) -> "tuple[_Writer, Engine]":
         """Get/create the (writer, reader) pair; run schema init if needed.
@@ -135,11 +119,11 @@ class _Lifecycle:
         "engine GC'd without close" `ResourceWarning`.
         """
         file, key = self._file, self._path_str
-        state = _db_loop_state()
+        here = file.here()
         with _db_state_guard:
             others = [db for db in file.users if db is not self]
         if not others and (
-            state["lock_owners"].get(key) is asyncio.current_task() or _transaction_here(key)
+            here.owner is asyncio.current_task() or _transaction_here(key)
         ):
             # The last user, which would wait for the lock. Before anything
             # changes: it took the instance off the file's users, then refused
@@ -156,26 +140,24 @@ class _Lifecycle:
             if file.users:
                 return                  # another AsyncDB still uses the file
         await _end_date_checks(file.opened)
-        queue = state["queues"].get(key)
-        if queue is not None and queue.task is not None:
-            await asyncio.wait((queue.task,))
-        cp = state["checkpoints"].pop(key, None)
-        if cp is not None and cp.task is not None:
+        if here.queue.task is not None:
+            await asyncio.wait((here.queue.task,))
+        cp, here.checkpoints = here.checkpoints, _Checkpoints()
+        if cp.task is not None:
             await asyncio.wait((cp.task,))
-        lock = self._write_lock_in(state)
+        lock = here.lock
         async with lock:
             if file.users:
                 return                  # an AsyncDB started using it meanwhile
-            rounds = state["fsyncs"].pop(key, None)
-            if rounds is not None:
-                if rounds.task is not None:
-                    await asyncio.wait((rounds.task,))
-                rounds.thread.stop()
+            rounds, here.fsyncs = here.fsyncs, _FsyncRounds()
+            if rounds.task is not None:
+                await asyncio.wait((rounds.task,))
+            rounds.thread.stop()
             _forget_moves(file)
             lock.turn.drop()
             lock.turn.end()
             lock.thread.stop()          # idle: its jobs run under this lock
-            self._drop_loop_read_conn()
+            here.drop_read_conn()
             was = file.shut()
             if was.engines is not None and await self._dispose(was):
                 file.fsync_failed = None
@@ -190,13 +172,8 @@ class _Lifecycle:
                 )
             lock.turn.close()
             file.let_go()
-        if not lock.locked() and not lock.waiting:
-            # Nothing of this loop for the file is left to keep.
-            state["locks"].pop(key, None)
-            state["queues"].pop(key, None)
-        init_lock = state["init_locks"].get(key)
-        if init_lock is not None and not init_lock.locked():
-            state["init_locks"].pop(key, None)
+        if not here.in_use():
+            _this_loop().files.pop(file, None)
 
     async def _dispose(self, was: "_Opened") -> bool:
         """Whether the WAL was emptied into the file."""
@@ -206,12 +183,12 @@ class _Lifecycle:
         # sees the flag set and skips the warning.
         writer.marker.disposed = True
 
-        here = asyncio.get_running_loop()
+        loop = asyncio.get_running_loop()
 
         def _teardown() -> bool:
             if was.wal_sync.running():
                 was.wal_sync.thread.join()      # it has the -wal open
-            _let_go_in_other_loops(was.path, here)
+            self._file.let_go_in_other_loops(loop)
             _drop_wal_fd(was)
             for engine in (reader, writer.engine):
                 try:
@@ -306,12 +283,10 @@ class _Lifecycle:
             finally:
                 raw.close()
 
-        state = _db_loop_state()
-        key = self._path_str
-        if _inside_its_own_transaction(state, key):
+        if _inside_its_own_transaction(self._file):
             return await _own_thread_to_the_end(_run)
         deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
-        async with self._write_lock_in(state):
+        async with self._file.here().lock:
             if mode != "PASSIVE":
                 return await _own_thread_to_the_end(_run)
             _, dbapi = await _open_write(self._file, deadline)

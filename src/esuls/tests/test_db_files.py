@@ -1,5 +1,7 @@
 """`_File`: one object per database file, and how long each thing in it lasts."""
+import asyncio
 import gc
+import threading
 from dataclasses import dataclass
 
 from sqlalchemy import text
@@ -109,3 +111,42 @@ async def test_the_writer_s_marks_do_not_outlive_a_transaction(tmp_path):
                 except ValueError:
                     pass
             assert not dbapi.ours and not dbapi.begun, how
+
+
+def test_a_loop_keeps_nothing_of_a_file_closed_in_another(tmp_path):
+    """Its lock and its read connection stayed, and with them the file."""
+    db = AsyncDB(tmp_path / "x.db", "rows", _Row)
+    loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=loop.run_forever)
+    thread.start()
+
+    def _there(coro):
+        return asyncio.run_coroutine_threadsafe(coro, loop).result(10)
+
+    async def _kept():
+        return list(db_cli._this_loop().files)
+
+    try:
+        assert _there(db.save(_Row(id="1"), skip_errors=False))
+        assert _there(db.get_by_id("1")) and _there(_kept()) == [db._file]
+        asyncio.run(db.close())
+        assert _there(_kept()) == []
+        assert _there(db.get_by_id("1")).id == "1"          # and it opens again
+        _there(db.close())
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join()
+        loop.close()
+
+
+async def test_what_a_loop_keeps_goes_with_the_last_close(tmp_path):
+    a = AsyncDB(tmp_path / "x.db", "rows", _Row, synchronous="FULL")
+    b = AsyncDB(tmp_path / "x.db", "others", _Row)
+    await a.save(_Row(id="1"), skip_errors=False)
+    await b.save(_Row(id="1"), skip_errors=False)
+    here = a._file.here()
+    assert here is b._file.here() and here.queue.pending is here.lock.pending
+    await a.close()
+    assert b._file in db_cli._this_loop().files
+    await b.close()
+    assert not db_cli._this_loop().files

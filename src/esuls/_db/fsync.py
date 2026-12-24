@@ -11,7 +11,6 @@ from typing import Optional, TYPE_CHECKING
 import sqlalchemy.exc as sa_exc
 
 from .threads import _WriterThread, _YIELD_EVERY
-from .state import _db_loop_state
 
 if TYPE_CHECKING:
     from .connections import _Writer
@@ -161,11 +160,7 @@ def _durability_ticket(file: "_File") -> "asyncio.Future":
     await it through `asyncio.shield`, or a cancelled caller would cancel it
     for everyone.
     """
-    state = _db_loop_state()
-    key = file.path
-    rounds = state["fsyncs"].get(key)
-    if rounds is None:
-        rounds = state["fsyncs"][key] = _FsyncRounds()
+    rounds = file.here().fsyncs
     loop = asyncio.get_running_loop()
     if rounds.next is None:
         rounds.next = loop.create_future()

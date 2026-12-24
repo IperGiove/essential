@@ -104,7 +104,7 @@ async def test_checkpoint_waits_for_the_one_in_the_background(tmp_path, monkeypa
     while not running.is_set():
         await asyncio.sleep(0.001)
     await asyncio.sleep(0.05)
-    cp = db_cli._db_loop_state()["checkpoints"][db._path_str].task
+    cp = db._file.here().checkpoints.task
     assert not cp.done()
     busy, log, done = await db.checkpoint("TRUNCATE")
     assert cp.done()

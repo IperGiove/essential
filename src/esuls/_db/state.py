@@ -6,9 +6,12 @@ import contextvars
 import functools
 import threading
 import weakref
-from typing import Optional
+from typing import AsyncGenerator, Optional, TYPE_CHECKING
 
 from .threads import _when_the_loop_ends
+
+if TYPE_CHECKING:
+    from .files import _File, _InLoop
 
 
 # ─── engines (process-global, SYNCHRONOUS) + per-loop locks ──────────────
@@ -39,54 +42,46 @@ from .threads import _when_the_loop_ends
 
 _db_state_guard = threading.Lock()
 
-_db_state_by_loop: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict]" = (
+
+class _Loop:
+    """What the process keeps of an event loop, until it ends (`_forget_loop`)."""
+    __slots__ = ("files", "end")
+
+    def __init__(self):
+        self.files: "dict[_File, _InLoop]" = {}         # `_File.here`
+        self.end: Optional[AsyncGenerator] = None       # runs when the loop ends
+
+
+_loops: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _Loop]" = (
     weakref.WeakKeyDictionary()
 )
 
-def _db_loop_state() -> dict:
-    """Return per-loop lock state.
 
-    Keys:
-      - "locks"            dict[str, _WriteLock]     per-db-path write lock
-      - "lock_owners"      dict[str, asyncio.Task]   task inside `transaction()`
-      - "queues"           dict[str, _WriteQueue]    per-db-path point writes
-      - "init_locks"       dict[str, asyncio.Lock]   serialise schema init, per file
-      - "read_conns"       dict[str, Connection]     shared read connection
-      - "fsyncs"           dict[str, _FsyncRounds]   fsyncs of durable commits
-      - "checkpoints"      dict[str, _Checkpoints]   background WAL checkpoints
-
-    The state goes when the loop ends (`_forget_loop`).
-    """
+def _this_loop() -> _Loop:
+    """Of the running event loop."""
     loop = asyncio.get_running_loop()
     with _db_state_guard:
-        state = _db_state_by_loop.get(loop)
-        if state is not None:
-            return state
-        state = {
-            "locks": {}, "lock_owners": {}, "queues": {},
-            "init_locks": {}, "read_conns": {}, "fsyncs": {},
-            "checkpoints": {},
-        }
-        _db_state_by_loop[loop] = state
+        this = _loops.get(loop)
+        if this is not None:
+            return this
+        this = _loops[loop] = _Loop()
         # Loops closed without `shutdown_asyncgens()` (`run_until_complete`
         # then `close()`) never ran `_forget_loop`: 200 of them kept 600
         # descriptors (found re-running the audit on 0.27.0).
-        closed = [old for old in _db_state_by_loop if old is not loop and old.is_closed()]
+        closed = [old for old in _loops if old is not loop and old.is_closed()]
     for old in closed:
         _forget_loop(weakref.ref(old))
     # Outside the guard: starting the generator calls the loop's hook.
-    state["end"] = end = _when_the_loop_ends(
-        functools.partial(_forget_loop, weakref.ref(loop))
-    )
+    this.end = _when_the_loop_ends(functools.partial(_forget_loop, weakref.ref(loop)))
     with contextlib.suppress(StopIteration):
-        end.asend(None).send(None)          # up to its `yield`
-    return state
+        this.end.asend(None).send(None)         # up to its `yield`
+    return this
 
 
 def _forget_loop(ref: "weakref.ref") -> None:
-    """When a loop ends: give back what its state holds.
+    """When a loop ends: give back what it keeps of each file.
 
-    Its shared read connection above all. The state refers to the loop through
+    Its shared read connection above all. What is kept refers to the loop through
     its locks and futures, so the weak key never let go of it: every
     `asyncio.run()` that read through an instance never closed kept a reader
     connection for good, and the ninth froze 30 s on an empty pool, then
@@ -96,18 +91,10 @@ def _forget_loop(ref: "weakref.ref") -> None:
     if loop is None:
         return
     with _db_state_guard:
-        state = _db_state_by_loop.pop(loop, None)
-    if state is None:
-        return
-    for conn in state["read_conns"].values():
-        with contextlib.suppress(Exception):
-            conn.close()
-    for lock in state["locks"].values():
-        lock.baton.give(lock)           # a loop left with it would block the others
-        lock.turn.drop()
-        lock.turn.end()
-        lock.turn.close()
-        lock.thread.stop()
+        this = _loops.pop(loop, None)
+    if this is not None:
+        for here in list(this.files.values()):
+            here.end()
 
 
 # Files the parent had open when this process was forked from it.

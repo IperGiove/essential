@@ -108,8 +108,7 @@ async def _heartbeat():
 
 
 def _task(db):
-    cp = db_cli._db_loop_state()["checkpoints"].get(str(db.db_path))
-    return cp.task if cp else None
+    return db._file.here().checkpoints.task
 
 
 async def _write_until_checkpoint(db, spy, writes=400):
