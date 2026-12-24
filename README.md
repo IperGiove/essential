@@ -245,8 +245,9 @@ print(await db.list_migrations())
 
 - Writes serialise through a per-loop, per-db-path `asyncio.Lock` + a
   single physical writer connection. Event loops of one process running in
-  different threads take turns on it too, in order of arrival, and share the
-  process's turn on the file.
+  different threads take turns on it too, in order of arrival. Each of them
+  queues for the file as a process does: beside another process that writes all
+  the time, one loop per process writes more than several.
 - Inside `transaction()` every write to the same file goes through `conn=conn`.
   A write without it, from the block's own task, would wait for the block
   forever: it raises `RuntimeError` at once. A table used for the first time
@@ -255,7 +256,9 @@ print(await db.list_migrations())
 - The tasks of a block (`gather`, `create_task`) take turns on its connection, a
   statement at a time: beside a batch that runs in the thread, the others wait.
   `conn.commit()` meanwhile raises. The block's end waits for a statement under
-  way; what a task has not started by then is refused.
+  way; what a task has not started by then is refused. A savepoint
+  (`conn.begin_nested()`) is of the connection, not of the task: what other tasks
+  write before its rollback goes with it.
 - Waiting for ANOTHER process's write lock (more uvicorn workers, a cron
   job) happens on the event loop, not inside SQLite: the worker keeps
   serving everything else meanwhile. The wait gives up 30 s after the call
@@ -268,7 +271,8 @@ print(await db.list_migrations())
 - On 64-bit Linux the processes writing to a file queue for it in order of
   arrival, asleep in the kernel until their turn (two locks on the `-wal`
   file). A process that writes one transaction after the other goes on for 10 ms,
-  then lets the next one in. Elsewhere, and against programs that do not queue, such as the
+  then lets the next one in; one that saves row by row (`for x in xs: await
+  db.save(x)`) lets it in after a few rows: use `save_batch`. Elsewhere, and against programs that do not queue, such as the
   `sqlite3` shell, a writer tries again after a pause.
 - Point writes — `save`, `update_fields`, `delete` — run a statement
   compiled once per shape on the raw sqlite3 connection (~10x less CPU than
@@ -316,10 +320,9 @@ print(await db.list_migrations())
   `update_many` / `delete_many` that may touch many rows, and inside
   `transaction()` a `conn=` batch of more than 1000 rows, `save_each` of more
   than 10, and a COMMIT after more than 1000 changed rows. Also a `delete` that
-  takes more than 100 rows of other tables with it (`on_delete="CASCADE"`), and
-  `conn.execute(...)`, in a block of either kind, unless SQLite plans to answer
-  it from single rows (`EXPLAIN QUERY PLAN`, once per SQL text): in the thread it
-  also reads the first 100,000 rows, or ~32 MB; for more, `stream()`. A long run of
+  takes more than 100 rows of other tables with it (`on_delete="CASCADE"`).
+  `await conn.execute(...)` runs on the loop, whatever it reads, and does not
+  suspend: for a long scan use `find`, `update_many` or `stream()`. A long run of
   inline calls (`for x in xs: await db.save(x)`, with or without `conn=`)
   gives the loop a step every 10 ms.
 - `get_by_id`, `find`, `find_one`, `count` and `exists` with plain

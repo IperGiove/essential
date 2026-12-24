@@ -1,5 +1,50 @@
 # Changelog
 
+## Unreleased
+
+### Wrong results in 0.32.0: `await conn.execute()` in a `transaction()`
+
+0.32.0 moved it to a thread. A review of that version found that it
+
+- **lost rows**: the first of a `select()` with `yield_per` or `stream_results`,
+  and all those of an `insert().returning()` of more than 1000 rows;
+- **wrote wrong data after `changes()`**: `INSERT ... WHERE changes() = 0` after an
+  UPDATE inserted although rows had been updated, the first time each SQL ran;
+- **undid saves told True**: 5-13 of 600, when another task of the block rolled
+  back a `begin_nested()` around its own `execute()`.
+
+It runs on the loop again, as up to 0.31.0, and does not suspend. A long scan
+holds the loop as it did then: `find`, `update_many` and `stream()` do not.
+
+### Also new in 0.32.0, and fixed
+
+- Every `delete()` on a table failed ("no such table") once a table that referred
+  to it had been dropped or renamed, until the process restarted; and always, if
+  the name of that table had a `"` in it.
+- A cancellation or a timeout that came while a failed block waited for another
+  task's statement was swallowed.
+- The tasks of a block did not take turns: a `save` could wait behind any number of
+  later batches. In order of arrival now.
+- A second `AsyncDB` of a table, first used beside a running batch, raised.
+- A CHECK with a string in double quotes (`status IN ("in progress")`) was added
+  again at every start. One that is NULL for some rows (`age >= 0`, of no age) was
+  never added.
+- A column with a bare word for a default (`DEFAULT EUR`) made the table unusable.
+- A write could wait 4-7 s when the turn on the file came to it from another event
+  loop of its process. That is gone, as is what it was for: a process with several
+  loops beside one that writes all the time gets few turns again, as in 0.31.0.
+
+### Older
+
+- **Four processes writing transactions of 20 ms or more one after the other**: one
+  of them could wait 10-30 s, up to "database is locked", with nobody stopped. Now
+  0.12 s at most.
+- `close()` beside a long read of another process (a `stream()`, a report) held the
+  write lock while it waited for it: the others' writes waited up to 5 s, now 2 ms,
+  and `close()` itself 0.1 s. With SQLite 3.51.2 or older it is as before.
+- The rows of an `insert().returning()` of many, first read after the block, were
+  lost.
+
 ## 0.32.0 — 2026-12-24
 
 ### Data loss since 0.28.0: tasks of one `transaction()` beside a long batch
