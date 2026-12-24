@@ -414,6 +414,16 @@ class _Schema:
             return _a_step(conn)
         return self._ensure_schema_initialized(conn)
 
+    async def _before_sql(self, conn: "Optional[ConnLike]" = None) -> None:
+        """The table made ready, before a filter or an ordering is written: how a
+        column compares depends on what the file has (`_drift_of_types`). As the
+        first use of a table with its numbers in TEXT, `delete_many(c__lt=50)`
+        compared text: of 9, 10 and 100 it deleted 10 and 100."""
+        if conn is None:
+            await self._ensure_engines()
+        else:
+            await self._ready_on(conn)
+
     def _check_same_file(self, conn: "ConnLike") -> None:
         """`conn=` must be a connection to this AsyncDB's file. One of another
         file wrote this table, and its schema and migrations, into that file:

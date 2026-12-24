@@ -65,10 +65,10 @@ def _row_makers(cls, names: tuple) -> "tuple[Callable, Callable]":
     return make, lambda *values: make(dict(zip(names, values)))
 
 
-def _columns_with_index(table) -> "tuple[set[str], set[str], set[str]]":
+def _columns_with_index(table) -> "tuple[set[str], set[str]]":
     """The columns a query can be bounded by, the primary key and those declared
-    `index` or `unique`; among them, those where a value is in one row at most;
-    and those whose index gives the order."""
+    `index` or `unique`; and among them, those where a value is in one row at
+    most."""
     # Not a Decimal one: it is compared by number, and its index by text cannot
     # serve that (see `_DEC_COLLATION`).
     served = {c.name for c in table.columns if not isinstance(c.type, _DecimalDecorator)}
@@ -78,9 +78,7 @@ def _columns_with_index(table) -> "tuple[set[str], set[str], set[str]]":
     indexed = pk | unique | {c.name for ix in table.indexes for c in ix.columns}
     if len(pk) == 1:
         unique |= pk
-    # Not the numbers of an Enum kept as text, sorted by CAST.
-    by_cast = {c.name for c in table.columns if getattr(c.type, "text_column", False)}
-    return indexed & served, unique & served, (indexed & served) - by_cast
+    return indexed & served, unique & served
 
 
 def _database_path(db_path: Union[str, Path]) -> Path:
@@ -250,8 +248,7 @@ class AsyncDB(
         }
         # What `_bounded()` reads to decide whether a read runs inline or goes to
         # a thread.
-        self._indexed_columns, self._unique_columns, self._sorted_columns = (
-            _columns_with_index(self._table))
+        self._indexed_columns, self._unique_columns = _columns_with_index(self._table)
 
     # ──────────────── engines + write lock ────────────────
 

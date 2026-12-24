@@ -102,8 +102,14 @@ class _Reading:
         if not small or filters:
             return False
         orders = [order_by] if isinstance(order_by, str) else list(order_by or ())
-        return not orders or (
-            len(orders) == 1 and str(orders[0]).removeprefix("-") in self._sorted_columns)
+        return not orders or (len(orders) == 1 and self._index_sorts(str(orders[0])))
+
+    def _index_sorts(self, order: str) -> bool:
+        """Whether an index gives this order. Not that of numbers kept as text,
+        sorted by CAST (known once the table is ready)."""
+        name = order.removeprefix("-")
+        return name in self._indexed_columns and not getattr(
+            self._table.c[name].type, "text_column", False)
 
     async def _read(self, fn, *, bounded: bool):
         """Execute a read: inline when bounded, in a worker thread otherwise."""
@@ -510,6 +516,7 @@ class _Reading:
             raise ValueError("find_columns() requires at least one column")
         order_by = _ordering(order_by)
         validated = [self._validate_column(c) for c in columns]
+        await self._before_sql()
         stmt = select(*(self._table.c[c] for c in validated))
         for clause in self._build_filter_clause(filters):
             stmt = stmt.where(clause)
@@ -641,6 +648,7 @@ class _Reading:
         for c in (*group_cols, *(c for cols in wanted.values() for c in cols)):
             self._validate_column(c)
 
+        await self._before_sql()
         aggregates: Dict[str, Any] = {"count": func.count()} if count else {}
         for kind, cols in wanted.items():
             for c in cols:
@@ -747,6 +755,7 @@ class _Reading:
             # 0 or less read nothing and ended the stream as if the table were
             # empty.
             raise ValueError(f"stream(batch_size={batch_size!r}): must be at least 1")
+        await self._before_sql()
         stmt = select(self._table)
         for clause in self._build_filter_clause(filters):
             stmt = stmt.where(clause)

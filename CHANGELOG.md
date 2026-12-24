@@ -16,6 +16,19 @@
 It runs on the loop again, as up to 0.31.0, and does not suspend. A long scan
 holds the loop as it did then: `find`, `update_many` and `stream()` do not.
 
+### Wrong rows deleted or updated, by the first call on an old table
+
+A column of numbers under a `NewType`, a `type X = ...` alias or an `IntEnum` is TEXT
+in a table made by an older esuls (up to 0.23 for the aliases). Since 0.29.0 it is
+compared as numbers, but not when the process had not used the table yet: then
+`delete_many(c__lt=50)` of 9, 10 and 100 deleted 10 and 100. The same for
+`update_many`, `aggregate`, `stream` and `find_columns`, and for an `__in` of more than
+1000 values. Up to 0.28 every call compared them as text. Tables made since, and
+`find`, `count`, `get_by_id` and the writes of single rows, were never touched by it.
+
+On such a column `find(order_by="c", limit=10)` sorted the table on the event loop,
+46 ms for 300,000 rows; now in a thread.
+
 ### Also new in 0.32.0, and fixed
 
 - Every `delete()` on a table failed ("no such table") once a table that referred
@@ -44,6 +57,9 @@ holds the loop as it did then: `find`, `update_many` and `stream()` do not.
   and `close()` itself 0.1 s. With SQLite 3.51.2 or older it is as before.
 - The rows of an `insert().returning()` of many, first read after the block, were
   lost.
+- `aggregate()` with a `group_by` column that has the name of an aggregate (`count`)
+  says so, in place of SQLAlchemy's "Ambiguous column name"; a column given twice is
+  taken once.
 
 ## 0.32.0 — 2026-12-24
 

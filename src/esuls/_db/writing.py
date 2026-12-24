@@ -560,18 +560,17 @@ class _Writing:
                 "delete_many() requires at least one filter to prevent "
                 "accidental full table delete"
             )
+        await self._before_sql(conn)
         stmt = delete(self._table)
         for clause in self._build_filter_clause(filters):
             stmt = stmt.where(clause)
 
         if conn is not None:
-            await self._ready_on(conn)
             raw = _raw_conn(conn)
             return await self._on_conn(
                 conn, lambda: raw.execute(stmt).rowcount,
                 not self._bounded(filters, None) or self._moves().deleting)
 
-        await self._ensure_engines()
         # Same rule as reads: a filter the schema cannot bound may scan the
         # table, and a scan does not run on the event loop.
         return await self._locked_write(
@@ -672,19 +671,18 @@ class _Writing:
         ):
             values = {**values, "updated_at": utcnow()}
 
+        await self._before_sql(conn)
         stmt = update(self._table)
         for clause in self._build_filter_clause(filters):
             stmt = stmt.where(clause)
         stmt = stmt.values(**values)
 
         if conn is not None:
-            await self._ready_on(conn)
             raw = _raw_conn(conn)
             return await self._on_conn(
                 conn, lambda: raw.execute(stmt).rowcount,
                 not self._bounded(filters, None) or self._is_long_update(values))
 
-        await self._ensure_engines()
         # Same rule as reads: a filter the schema cannot bound may scan the
         # table, and a scan does not run on the event loop.
         return await self._locked_write(
