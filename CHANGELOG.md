@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.32.0 — 2026-12-24
 
 ### Data loss since 0.28.0: tasks of one `transaction()` beside a long batch
 
