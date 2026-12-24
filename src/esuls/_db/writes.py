@@ -258,7 +258,7 @@ class _WriteQueue:
 def _expire_at_deadline(queue: _WriteQueue, loop) -> None:
     """While the drain waits for the write lock: fail each write queued at its
     own deadline. Behind transactions that came later, a `save()` waited up to
-    twice its 30 s (the audit of 0.30.0)."""
+    twice its 30 s."""
     now = loop.time()
     at = now + _WRITE_LOCK_TIMEOUT      # nothing queued later ends before
     for item in queue.pending:
@@ -297,8 +297,8 @@ def _run_group(dbapi, batch: list) -> list:
                 if not _in_transaction(dbapi):
                     # SQLite rolled it all back (a full disk): the writes before
                     # this one went with it, the rest have not run. They go
-                    # again; every one was told "no such savepoint", the
-                    # disk's error hidden (found re-running the audit on 0.27.0).
+                    # again; every one was told "no such savepoint", the disk's
+                    # error hidden.
                     done = len(outcomes)
                     return [*[(None, _REQUEUED)] * done, (None, own),
                             *[(None, _REQUEUED)] * (len(batch) - done - 1)]
@@ -379,8 +379,8 @@ async def _drain_writes(queue: _WriteQueue, lock: _WriteLock) -> None:
                     continue
                 try:
                     # Until the first deadline: with the last, the oldest write
-                    # waited up to twice its 30 s (found re-running the audit
-                    # on 0.27.0). The others go back in the queue.
+                    # waited up to twice its 30 s. The others go back in the
+                    # queue.
                     writer, dbapi = await _open_write(
                         file, min(item[3] for item in batch)
                     )

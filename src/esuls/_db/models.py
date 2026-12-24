@@ -41,9 +41,9 @@ class _ModelBase:
         Each field is read back by its annotation, as a JSON column is: dates,
         times, Decimals, UUIDs, enums, nested dataclasses, dict keys. Only
         bytes were, and `from_dict(json.loads(json.dumps(x.to_dict())))` gave
-        strings where `x` had dates (found re-running the audit on 0.27.0).
-        A `str` field that happens to hold the literal text `"b64:..."` is
-        preserved as-is; a value of another shape is kept as it came.
+        strings where `x` had dates. A `str` field that happens to hold the
+        literal text `"b64:..."` is preserved as-is; a value of another shape
+        is kept as it came.
         """
         type_hints, readers = _transport_readers(cls)
         converted: Dict[str, Any] = {}
@@ -62,7 +62,7 @@ class _ModelBase:
             else:
                 converted[k] = v
         # A field with init=False is in `to_dict()` too, and the constructor
-        # refused it (the audit of 0.30.0).
+        # refused it.
         after = {f.name: converted.pop(f.name) for f in fields(cls)
                  if not f.init and f.name in converted}
         obj = cls(**converted)
@@ -102,8 +102,7 @@ class _ModelBase:
 
 def _transport_readers(cls) -> tuple:
     """(type hints, field -> reader) for `from_dict`, once per class. Kept on
-    the class: a cache of them kept every class ever made alive (the audit of
-    0.30.0)."""
+    the class: a cache of them kept every class ever made alive."""
     if (known := cls.__dict__.get("_esuls_readers")) is None:
         hints = get_type_hints(cls)
         readers = {f.name: read for f in fields(cls)

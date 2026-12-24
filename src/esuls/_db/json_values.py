@@ -82,9 +82,9 @@ def _coercion_for_key_type(key_type) -> Optional[Callable[[Any], Any]]:
 
     def _key(k):
         # Only text is read: `from_dict(to_dict())` without JSON between has
-        # the keys as they were, and True became False. And a key the type
-        # does not have stays text: one None in a Dict[int, X] made every
-        # find() of the table raise (the audit of 0.30.0).
+        # the keys as they were, and True became False. And a key the type does
+        # not have stays text: one None in a Dict[int, X] made every find() of
+        # the table raise.
         if not isinstance(k, str):
             return k
         try:
@@ -151,8 +151,7 @@ class _JSONDecorator(TypeDecorator):
                 # Text that is not JSON (written by another program) as it is:
                 # json_extract failed the whole query on it. A JSON string by
                 # its value. A list or an object as written, its escapes
-                # (\\u00e9) written out: '%café%' found nothing (found
-                # re-running the audit on 0.27.0).
+                # (\\u00e9) written out: '%café%' found nothing.
                 x = self.expr
                 plain = type_coerce(case(
                     # A NaN, which Python writes and SQLite does not take for
@@ -198,8 +197,7 @@ class _JSONDecorator(TypeDecorator):
             decoded = json.loads(value)
         except ValueError:
             # Not JSON: written by another program. As it is, rather than
-            # failing every read of the table (found re-running the audit on
-            # 0.27.0).
+            # failing every read of the table.
             return value
         if self._reader is not None:
             try:
@@ -216,13 +214,13 @@ def _json_reader(tp, _open: Optional[dict] = None) -> Optional[Callable[[Any], A
     annotation says, or None when the JSON is it already.
 
     JSON has strings for Decimal, dates and UUIDs, objects for dataclasses:
-    `List[Decimal]` came back as strings, an `Optional[Point]` as a dict (the
-    0.23.1 audit, C6). Containers stay lists, as documented for sets and tuples.
+    `List[Decimal]` came back as strings, an `Optional[Point]` as a dict.
+    Containers stay lists, as documented for sets and tuples.
 
-    `_open`: the dataclasses and aliases this call is inside of, each with
-    its reader once made. One that refers to itself, `children: List["Node"]`
-    or `type Tree = dict[str, Tree]`, was followed for ever, and the AsyncDB
-    could not be constructed (the audit of 0.30.0).
+    `_open`: the dataclasses and aliases this call is inside of, each with its
+    reader once made. One that refers to itself, `children: List["Node"]` or
+    `type Tree = dict[str, Tree]`, was followed for ever, and the AsyncDB could
+    not be constructed.
     """
     _open = {} if _open is None else _open
     alias, tp = tp, _resolve_alias(_unwrap_optional(_resolve_alias(tp)))
@@ -253,7 +251,7 @@ def _reader_of(tp, _open: dict) -> Optional[Callable[[Any], Any]]:
     if tp is uuid.UUID:
         return lambda v: uuid.UUID(v) if isinstance(v, str) else v
     if tp is bytes:
-        # Came back as "b64:..." (the audit of 0.30.0).
+        # Came back as "b64:...".
         return lambda v: (base64.b64decode(v[len(_B64_PREFIX):])
                           if isinstance(v, str) and v.startswith(_B64_PREFIX) else v)
     if isinstance(tp, type) and issubclass(tp, enum.Enum):
@@ -273,7 +271,7 @@ def _reader_of(tp, _open: dict) -> Optional[Callable[[Any], Any]]:
                       for k, x in v.items()}
             obj = tp(**{k: x for k, x in values.items() if k in init})
             # A field with init=False was written too, and made the row come
-            # back as a dict (the audit of 0.27.0).
+            # back as a dict.
             for k, x in values.items():
                 if k not in init:
                     object.__setattr__(obj, k, x)
@@ -287,7 +285,7 @@ def _reader_of(tp, _open: dict) -> Optional[Callable[[Any], Any]]:
         return lambda v: [x if x is None else elem(x) for x in v] if isinstance(v, list) else v
     if origin is tuple and args and args != ((),):
         # A tuple of fixed length, `Tuple[Decimal, Decimal]`: came back as
-        # strings (the audit of 0.27.0). A list, as other tuples.
+        # strings. A list, as other tuples.
         each = [_json_reader(a, _open) for a in args]
         if all(r is None for r in each):
             return None
@@ -313,5 +311,5 @@ def _json_text(stored):
     except (ValueError, TypeError):
         return stored
     # Half a surrogate pair is no text to SQLite: one such row failed every
-    # LIKE on the column (the audit of 0.30.0).
+    # LIKE on the column.
     return out.encode("utf-8", "replace").decode()

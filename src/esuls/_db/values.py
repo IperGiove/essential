@@ -31,8 +31,8 @@ from .common import _B64_PREFIX
 def _unquoted(value):
     """A value an older esuls stored as JSON text ('"9.50"'), as the text in
     it; anything else as it is. A NewType or `type X = ...` alias over a
-    Decimal, a date, a UUID, a str... was a JSON column up to 0.28 (the audit
-    of 0.27.0, V4); a row a process of then writes still comes that way."""
+    Decimal, a date, a UUID, a str... was a JSON column up to 0.28; a row a
+    process of then writes still comes that way."""
     if isinstance(value, str) and value[:1] == '"':
         try:
             out = json.loads(value)
@@ -47,7 +47,7 @@ def _read_old_json(value, parse):
     """`parse` of the text in a value an older esuls stored as JSON; that text
     itself if the type cannot read it. Up to 0.28 a "" or an "N/A" under
     `NewType("Money", Decimal)` came back as it was; from 0.29 it made every
-    find() of the table raise (the audit of 0.30.0)."""
+    find() of the table raise."""
     plain = _unquoted(value)
     if plain is value:
         return parse(value)
@@ -63,8 +63,8 @@ def _enum_member(enum_cls, value):
     as '2', and `Level('2')` is no member.
 
     The class itself is asked last: a `_missing_` that returns a default took
-    '2' for unknown, every member read back as that default, and the next
-    save wrote it (the audit of 0.30.0)."""
+    '2' for unknown, every member read back as that default, and the next save
+    wrote it."""
     try:
         member = enum_cls._value2member_map_.get(value)
     except TypeError:                   # not hashable
@@ -98,12 +98,11 @@ class _UTCDateTimeDecorator(TypeDecorator):
     `isoformat()` / `fromisoformat()` ourselves.
 
     Always written in UTC, filters included: SQLite compares the text, and
-    "10:30+01:00" sorts after "10:00+00:00" though it is half an hour
-    before it. A datetime in another zone was stored with its own offset and
-    compared as text, so "the last 30 minutes, Rome time" counted nothing
-    and `delete_many(created_at__lt=...)` deleted what it should have kept
-    (the 0.23.1 audit, A3). Rows stored that way before are rewritten in UTC
-    (`AsyncDB._fix_stored_values`).
+    "10:30+01:00" sorts after "10:00+00:00" though it is half an hour before
+    it. A datetime in another zone was stored with its own offset and compared
+    as text, so "the last 30 minutes, Rome time" counted nothing and
+    `delete_many(created_at__lt=...)` deleted what it should have kept. Rows
+    stored that way before are rewritten in UTC (`AsyncDB._fix_stored_values`).
 
     Naive datetimes on the bind path are assumed UTC (legacy data from
     before the UTC switch). The result path always returns tz-aware UTC.
@@ -164,10 +163,10 @@ class _TimeDecorator(TypeDecorator):
     colons in an ISO time string.
 
     An offset is kept as written, and compared as text: right between times
-    with the same one, not between different ones. 0.29.0 and 0.30.0 stored
-    the time in UTC, where 01:00+02:00 is 23:00 of the day before: it came
-    back as another time, after 08:00+02:00 instead of before it, and the
-    offsets of the rows already there were lost (the audit of 0.30.0).
+    with the same one, not between different ones. 0.29.0 and 0.30.0 stored the
+    time in UTC, where 01:00+02:00 is 23:00 of the day before: it came back as
+    another time, after 08:00+02:00 instead of before it, and the offsets of
+    the rows already there were lost.
     """
     impl = Text
     cache_ok = True
@@ -198,8 +197,7 @@ class _UUIDDecorator(TypeDecorator):
 
     def coerce(self, value):
         """The value to be written, if it is a UUID or the text of one: any
-        other text was saved, and every find() of the table then failed on it
-        (the audit of 0.30.0)."""
+        other text was saved, and every find() of the table then failed on it."""
         if not isinstance(value, uuid.UUID):
             try:
                 uuid.UUID(value)
@@ -235,7 +233,7 @@ class _EnumDecorator(TypeDecorator):
             t = self.expr.type
             if t.text_column and op in _ORDERING:
                 # Ints in a TEXT column: as text 10 < 5, and `prio >= MID`
-                # missed HIGH (the audit of 0.27.0, V7). Equality needs none.
+                # missed HIGH. Equality needs none.
                 other = tuple(o if _is_clause(o) else literal(o, type_=t) for o in other)
                 return op(sa_cast(self.expr, Integer()), *other, **kwargs)
             return super().operate(op, *other, **kwargs)
@@ -261,10 +259,10 @@ class _EnumDecorator(TypeDecorator):
         return dialect.type_descriptor(self._impl_cls())
 
     def coerce(self, value):
-        """The member for a value about to be written; ValueError for one
-        the enum does not have. Written as they were, values outside the enum
-        made every later read of the row fail (the 0.23.1 audit, B3). Only
-        writes check: a filter value may be a LIKE pattern."""
+        """The member for a value about to be written; ValueError for one the
+        enum does not have. Written as they were, values outside the enum made
+        every later read of the row fail. Only writes check: a filter value may
+        be a LIKE pattern."""
         return value if isinstance(value, self.enum_cls) else self.enum_cls(value)
 
     def process_bind_param(self, value, dialect):
@@ -370,8 +368,7 @@ class _BytesFromJSON(TypeDecorator):
 
 def _is_integer_type(t) -> bool:
     """INTEGER storage: also a NewType or alias over int (`_FromJSONText`),
-    whose autoincrement key got a UUID and "datatype mismatch" (found
-    re-running the audit on 0.27.0)."""
+    whose autoincrement key got a UUID and "datatype mismatch"."""
     return isinstance(t, Integer) or (
         isinstance(t, _FromJSONText) and isinstance(t._impl_type, Integer)
     )

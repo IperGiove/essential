@@ -59,8 +59,7 @@ class _WalFd:
     and to one opened afterwards only if nobody has seen it yet. A descriptor
     opened for each fsync missed an error another process, or the background
     checkpoint, had seen first: the fsync succeeded, and the commits it
-    confirmed as durable were lost in a power cut (found re-running the audit
-    on 0.27.0).
+    confirmed as durable were lost in a power cut.
     """
     __slots__ = ("fd", "ino", "guard")
 
@@ -131,18 +130,17 @@ def _fsync_wal(opened: "_Opened", sync_dir: bool) -> None:
 
 
 class _FsyncFailed(OSError):
-    """The fsync itself failed, not opening the file for it: only this makes
-    a file distrusted (`_File.fsync_failed`). Running out of descriptors once (a
+    """The fsync itself failed, not opening the file for it: only this makes a
+    file distrusted (`_File.fsync_failed`). Running out of descriptors once (a
     burst of readers) did, and every durable write failed afterwards, while
-    committing (found re-running the audit on 0.27.0)."""
+    committing."""
 
 
 class _FsyncRounds:
     """The fsyncs of one file's WAL, in one event loop.
 
     On a thread of their own: in the loop's default pool a durable save()
-    waited behind long reads, 15 s behind 24 unindexed finds (found
-    re-running the audit on 0.27.0)."""
+    waited behind long reads, 15 s behind 24 unindexed finds."""
     __slots__ = ("next", "task", "dir_synced", "thread")
 
     def __init__(self):
@@ -170,7 +168,7 @@ def _durability_ticket(file: "_File") -> "asyncio.Future":
         # Under `asyncio.eager_task_factory` the task runs at once, up to its
         # first await, and takes `rounds.next` with it: returning that, None,
         # made a durable commit return before its fsync, and a queued `save()`
-        # fail after writing (the 0.23.1 audit, B8).
+        # fail after writing.
         rounds.task = _started(loop, _run_fsyncs(rounds, file))
     return ticket
 
@@ -232,7 +230,7 @@ def _ticket_after_commit(file: "_File", writer: "_Writer") -> "Optional[asyncio.
 
     Asked of the writer that committed, not of the file's current engines:
     those may have been closed or replaced meanwhile, and the answer was then
-    "no fsync needed" for a commit that had skipped it (the 0.23.1 audit, B6).
+    "no fsync needed" for a commit that had skipped it.
     """
     return _durability_ticket(file) if writer.shares_fsync else None
 
@@ -268,9 +266,9 @@ _SLOW_DISK = 0.050
 _DISK_CALM = 10.0
 
 # A write that takes this long, ten times the usual one, may have been of many
-# pages, and the next one looks at the WAL (`_after_commit`) however few rows
-# it adds. 32 rows of 1.2 MB made it 40 MB long between two looks, and the
-# writer checkpointed it inside a COMMIT, 91 ms on the loop (the audit of 0.30.0).
+# pages, and the next one looks at the WAL (`_after_commit`) however few rows it
+# adds. 32 rows of 1.2 MB made it 40 MB long between two looks, and the writer
+# checkpointed it inside a COMMIT, 91 ms on the loop.
 _BIG_WRITE = 0.0003
 
 

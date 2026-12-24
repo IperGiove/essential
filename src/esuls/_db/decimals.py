@@ -21,7 +21,7 @@ from .values import _FromJSONText, _is_clause, _read_old_json, _unquoted
 # also how SQLite compared it, though: "9.50" > "50", "-5" < "-20", an ORDER BY
 # that put 1E+3 between 2 and 100.25, `delete_many(amount__lt=5)` that deleted
 # 7 rows of 8. `col("amount") + 5` was a concatenation (100 + 5 = 1005) and
-# SUM/AVG went through floating point (the 0.23.1 audit, A2).
+# SUM/AVG went through floating point.
 #
 # The stored text stays as it is, readable and writable by anything. What
 # changes is what esuls asks SQLite: comparisons, ORDER BY, GROUP BY, MIN and
@@ -35,8 +35,8 @@ _DEC_COLLATION = "esuls_decimal"
 
 
 # Wide enough for + - * of any real amount to be exact. Not unlimited: one
-# stored 1e-20000000 made a sum of twenty million digits (found re-running the
-# audit on 0.27.0); past 1000 digits a result is rounded.
+# stored 1e-20000000 made a sum of twenty million digits; past 1000 digits a
+# result is rounded.
 _EXACT = decimal.Context(prec=1000, Emax=decimal.MAX_EMAX, Emin=decimal.MIN_EMIN)
 
 
@@ -104,9 +104,9 @@ class _DecimalAvg(_DecimalSum):
     def finalize(self):
         if self.total is None:
             return None
-        # Exact where the quotient ends; a third is rounded, at 28 digits or
-        # at as many as the sum has: the average of one 36-digit row was not
-        # that row (the audit of 0.30.0).
+        # Exact where the quotient ends; a third is rounded, at 28 digits or at
+        # as many as the sum has: the average of one 36-digit row was not that
+        # row.
         digits = len(self.total.as_tuple().digits) if self.total.is_finite() else 0
         return str(decimal.Context(prec=max(28, digits + len(str(self.n)) + 1)).divide(
             self.total, Decimal(self.n)))
@@ -156,7 +156,7 @@ class _NumberColumn(TypeDecorator):
     """What `AsyncDB.col()` gives for a column of plain numbers: the same
     column, whose arithmetic and comparisons with a Decimal column are the
     Decimal's. `col("qty") * col("price")` multiplied as REAL and stored 15
-    digits of a total (found re-running the audit on 0.27.0)."""
+    digits of a total."""
     impl = Integer
     cache_ok = True
 
@@ -171,8 +171,8 @@ class _NumberColumn(TypeDecorator):
         def operate(self, op, *other, **kwargs):
             right = other[0] if other else None
             if isinstance(right, Decimal):
-                # A plain Decimal, as a parameter of the column's own type,
-                # was refused by sqlite3 (the audit of 0.30.0).
+                # A plain Decimal, as a parameter of the column's own type, was
+                # refused by sqlite3.
                 right = literal(right, type_=_DecimalDecorator())
                 other = (right, *other[1:])
             if _is_clause(right) and isinstance(getattr(right, "type", None), _DecimalDecorator):
@@ -206,8 +206,7 @@ class _DecimalDecorator(TypeDecorator):
         def _compared(self, value):
             # A column of numbers as text, for the collation to compare it by
             # number: with an INTEGER column on the other side SQLite turned
-            # the Decimal into a REAL first (found re-running the audit on
-            # 0.27.0).
+            # the Decimal into a REAL first.
             if _is_clause(value) and _is_number_type(getattr(value, "type", None)):
                 return sa_cast(value, Text())
             return self._value(value)
@@ -228,7 +227,7 @@ class _DecimalDecorator(TypeDecorator):
                     else:
                         # One parameter that takes a list: with one each,
                         # SQLAlchemy kept a statement for every length, 600 MB
-                        # after 400 of them (the audit of 0.30.0).
+                        # after 400 of them.
                         values = bindparam(None, list(values), type_=self.expr.type,
                                            expanding=True, unique=True)
                 left = _decimal_ordered(self.expr)

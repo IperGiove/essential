@@ -110,7 +110,7 @@ class _File:
 
     An `AsyncDB` does, open or closed, and the write lock of each event loop. It
     is one object for all of them: with two, two loops wrote on the one writer
-    connection together (the audit of 0.30.0).
+    connection together.
     """
     __slots__ = ("path", "opened", "users", "metadata", "owners", "baton", "fsync_failed",
                  "generation", "given_up", "__weakref__")
@@ -124,8 +124,8 @@ class _File:
         # dispose the writer under every other instance's transaction or batch.
         # Up to 0.22.0 that failed the transaction, from 0.23.0 it committed half
         # of it; a batch in its thread could also commit in part, or crash the
-        # process (the 0.23.1 audit, A1). An instance that is garbage collected
-        # without `close()` leaves the set by itself.
+        # process. An instance that is garbage collected without `close()` leaves
+        # the set by itself.
         self.users: "weakref.WeakSet" = weakref.WeakSet()
         # One MetaData for all of them, and the reason is foreign keys.
         # SQLAlchemy resolves `ForeignKey("parent.id")` by looking `parent` up in
@@ -141,16 +141,16 @@ class _File:
         # The error of an fsync of the WAL that failed. Linux may drop the pages a
         # failed fsync was writing and report success on the next one: every
         # commit after it was confirmed as durable, and a power cut lost them all,
-        # the WAL being unreadable past the hole (the 0.23.1 audit, B7). So no
-        # durable commit is confirmed on the file any more, until the last AsyncDB
-        # on it closes and the next open reads what the disk has. SQLite does the
-        # same for its own fsyncs: after an I/O error it gives up on the file.
+        # the WAL being unreadable past the hole. So no durable commit is
+        # confirmed on the file any more, until the last AsyncDB on it closes and
+        # the next open reads what the disk has. SQLite does the same for its own
+        # fsyncs: after an I/O error it gives up on the file.
         self.fsync_failed: Optional[BaseException] = None
         # The newest generation this process has queued in (`_Turn`).
         self.generation = 0
         # Places in the queue given up whose thread was still asleep. Behind a
         # process stopped inside a transaction every `asyncio.run(db.save())` that
-        # timed out left one more thread and descriptor (the audit of 0.30.0).
+        # timed out left one more thread and descriptor.
         self.given_up: "list[_Place]" = []
 
     def here(self) -> _InLoop:

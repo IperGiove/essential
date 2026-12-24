@@ -32,8 +32,8 @@ class _Look:
 
     Of its own so that it outlives the loop that asked: in a program with one
     `asyncio.run()` per operation each one cancelled the look the last had
-    begun, and dates with an offset were never rewritten (the audit of
-    0.30.0). And so that `close()` can end it: SQLite interrupts a query.
+    begun, and dates with an offset were never rewritten. And so that `close()`
+    can end it: SQLite interrupts a query.
     """
 
     def __init__(self, path: str, queries: "list[tuple[Any, str]]"):
@@ -94,7 +94,7 @@ async def _end_date_checks(opened: "_Opened") -> None:
     for task in tasks:
         if task.get_loop() is not here:
             # Not waited for: its loop may never run again, and one that is
-            # closed refused, with the file left open (the audit of 0.30.0).
+            # closed refused, with the file left open.
             with contextlib.suppress(RuntimeError):
                 task.get_loop().call_soon_threadsafe(task.cancel)
     for task in mine:
@@ -149,8 +149,8 @@ def _from_old_json(kind: str, sa_type, dialect) -> Callable[[Any], Any]:
 # of the file itself: every column there was when the table was made, less those
 # looked at since. A str column cannot tell by its values, '"abc"' is JSON and
 # text too. 0.29.0 and 0.30.0 judged by the oldest and newest value, at every
-# start: a column of quoted text (an ETag) lost its quotes, one pair per start
-# (the audit of 0.30.0). A column that is not in it is never rewritten.
+# start: a column of quoted text (an ETag) lost its quotes, one pair per start.
+# A column that is not in it is never rewritten.
 #
 # Made only in files where some class has such an alias.
 _OLD_JSON = "_esuls_old_json"
@@ -191,8 +191,8 @@ def _keeps_text(declared: str) -> bool:
 def _keys_and_triggers_off(dbapi):
     """For rewriting a value as itself, in a transaction. A key and the rows
     that refer to it change one after the other, which SQLite refused at every
-    start (the audit of 0.30.0), or answered with ON UPDATE SET NULL; and a
-    trigger would count it as a change of the user's."""
+    start, or answered with ON UPDATE SET NULL; and a trigger would count it as
+    a change of the user's."""
     flags = (sqlite3.SQLITE_DBCONFIG_ENABLE_FKEY, sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER)
     were = [dbapi.getconfig(flag) for flag in flags]
     try:

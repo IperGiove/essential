@@ -23,8 +23,7 @@ def _is_sqlite_busy(exc: BaseException) -> bool:
     if code in _RETRYABLE_SQLITE_CODES:
         return True
     # Its own text: SQLAlchemy's has the SQL and the values as well, and a
-    # value saying "database is locked" ran a failed batch three times (the
-    # audit of 0.30.0).
+    # value saying "database is locked" ran a failed batch three times.
     msg = str(inner).lower()
     return "database is locked" in msg or "database is busy" in msg
 
@@ -59,9 +58,8 @@ def _db_closed(exc: BaseException) -> bool:
     `_is_stale_connection` alone matches any exception whose text says
     "closed": a `ValueError("market closed")` raised by the caller's own code
     inside `transaction()` used to throw away the file's engines under every
-    other task, and a durable commit running meanwhile skipped its fsync (the
-    0.23.1 audit, B6). A transaction SQLite rolled back by itself is not a
-    closed connection either.
+    other task, and a durable commit running meanwhile skipped its fsync. A
+    transaction SQLite rolled back by itself is not a closed connection either.
     """
     return (
         isinstance(exc, (sa_exc.SQLAlchemyError, sqlite3.Error))

@@ -35,12 +35,11 @@ class _Transactions:
     def _pending_tx(self) -> Optional[Connection]:
         """The open transaction this table's schema was just made in, if any.
 
-        A table first used inside another table's `transaction()` is created
-        or altered in that transaction (`_ensure_schema_initialized`), and
-        until it commits no other connection sees it: a read of it from a
-        reader connection failed with "no such table" or "no such column"
-        (found re-running the audit on 0.27.0). Its reads run on the
-        transaction's connection meanwhile.
+        A table first used inside another table's `transaction()` is created or
+        altered in that transaction (`_ensure_schema_initialized`), and until
+        it commits no other connection sees it: a read of it from a reader
+        connection failed with "no such table" or "no such column". Its reads
+        run on the transaction's connection meanwhile.
         """
         if self._db_key in self._file.opened.ready:
             return None
@@ -50,8 +49,8 @@ class _Transactions:
     async def _on_conn(self, conn: "ConnLike", fn, long: bool):
         """`fn()` for a `conn=` write: in the writer thread if `long`, as the
         same write without `conn=` runs. Inline, a batch of 50,000 held the
-        loop 959 ms, `save_each` of 20,000 5.7 s (found re-running the audit
-        on 0.27.0). The transaction holds the lock, so the thread is free."""
+        loop 959 ms, `save_each` of 20,000 5.7 s. The transaction holds the
+        lock, so the thread is free."""
         if long and conn.__class__ is _TransactionConn:
             return await conn.off_loop(fn)
         return fn()
@@ -93,9 +92,8 @@ class _Transactions:
             try:
                 yield conn
                 # Over for the tasks it started: during a durable COMMIT, in a
-                # thread, they made a first use on its connection (found
-                # re-running the audit on 0.27.0). Not for what one of them has
-                # under way in the thread.
+                # thread, they made a first use on its connection. Not for what
+                # one of them has under way in the thread.
                 conn.done = True
                 if conn.busy:
                     await conn.free()
@@ -104,7 +102,7 @@ class _Transactions:
                 conn._dbapi = None
                 # A long one in the thread too, even without fsync: the COMMIT
                 # writes its pages to the WAL, 60 ms for 50,000 rows on the
-                # loop (found re-running the audit on 0.27.0).
+                # loop.
                 if (writer.durable or _changes(dbapi) - changes > _INLINE_LIMIT
                         or _commits_off_loop(self._file)):
                     await thread.run(functools.partial(_timed, self._file, _commit))
@@ -122,7 +120,7 @@ class _Transactions:
                 # Without SQLAlchemy; and after a COMMIT that SQLite refused (a
                 # deferred foreign key), which leaves the transaction open while
                 # SQLAlchemy considers it over: every later write on the file
-                # failed (the 0.23.1 audit, B5).
+                # failed.
                 _rollback_quietly(dbapi)
                 if cancelled and not isinstance(e, asyncio.CancelledError):
                     raise asyncio.CancelledError() from e
@@ -194,7 +192,7 @@ class _Transactions:
             if read_only:
                 # Readers never conflict under WAL: no lock. A write fails:
                 # accepted and thrown away at the end of the block, it looked
-                # like it had worked (the 0.23.1 audit, C4).
+                # like it had worked.
                 with reader.connect() as conn:
                     dbapi = conn.connection.dbapi_connection
                     dbapi.execute("PRAGMA query_only=1")
@@ -210,7 +208,7 @@ class _Transactions:
                     _refuse_to_wait_for_itself(self._file, "transaction()")
                 # From the call: ten transactions queued here behind another
                 # process's lock each waited the whole 30 s after the one
-                # before, the tenth 300 s (the 0.23.1 audit, C3).
+                # before, the tenth 300 s.
                 deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
                 await lock.acquire()
                 try:

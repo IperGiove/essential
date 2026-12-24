@@ -47,3 +47,10 @@ async def db(temp_db: Path):
         yield instance
     finally:
         await instance.close()
+
+
+@pytest.fixture
+def no_disk(monkeypatch):
+    """For tests that time esuls: an fsync takes 15 ms on this disk or 250 ms on a
+    busy one, and a write waits for it. What a slow disk does has its own tests."""
+    monkeypatch.setattr(db_cli, "_fsync_wal", lambda opened, sync_dir: None)

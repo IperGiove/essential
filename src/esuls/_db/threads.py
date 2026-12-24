@@ -32,7 +32,7 @@ _YIELD_EVERY = 0.010
 class _YieldClock(threading.local):
     """When this thread's loop last got a step from `_ensure_engines`. One per
     process let a loop in another thread reset it: this one then stopped
-    yielding, 140 ms stalls (found re-running the audit on 0.27.0)."""
+    yielding, 140 ms stalls."""
     t = 0.0
 
 
@@ -58,10 +58,9 @@ async def _own_thread_to_the_end(fn, *args):
 async def _in_thread_to_the_end(fn, *args):
     """`asyncio.to_thread`, where a cancellation waits for the thread first.
 
-    For work on a connection that goes back to the pool afterwards: a
-    cancelled `stream()` gave it back while the thread still read on it, and
-    the next readers got its old snapshot (found re-running the audit on
-    0.27.0)."""
+    For work on a connection that goes back to the pool afterwards: a cancelled
+    `stream()` gave it back while the thread still read on it, and the next
+    readers got its old snapshot."""
     fut = asyncio.get_running_loop().run_in_executor(None, functools.partial(fn, *args))
     if await _wait_out(fut):
         if not fut.cancelled():

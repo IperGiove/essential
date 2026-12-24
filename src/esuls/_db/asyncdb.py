@@ -34,7 +34,7 @@ def _init_takes(cls) -> Optional[tuple]:
     """The names `cls(...)` takes positionally, in order, or None if it takes
     anything else. Rows are made positionally only when these are exactly the
     table's columns: an `InitVar` or an `__init__` of its own shifted every
-    value after it (found re-running the audit on 0.27.0)."""
+    value after it."""
     try:
         params = list(inspect.signature(cls).parameters.values())
     except (TypeError, ValueError):
@@ -153,8 +153,8 @@ class AsyncDB(
             frozenset(cols) for cols in unique_together
         }
         # Of the class, not of its name: a second `Order` from another module,
-        # or the same with strict_schema, found the table "ready" and was
-        # never checked against it (the audit of 0.30.0).
+        # or the same with strict_schema, found the table "ready" and was never
+        # checked against it.
         self._last_moves = _UNKNOWN_MOVES
         self._db_key = (self.table_name, _class_number(schema_class), strict_schema)
 
@@ -183,8 +183,7 @@ class AsyncDB(
                 f"filter them as {shadowed[0]}__eq=..."
             )
         # created_at / updated_at are set by esuls only when they are dates: a
-        # schema with `updated_at: float` failed every save (the 0.23.1 audit,
-        # C12).
+        # schema with `updated_at: float` failed every save.
         self._stamps_created, self._stamps_updated = (
             isinstance(getattr(self._table.c.get(n), "type", None), _UTCDateTimeDecorator)
             for n in ("created_at", "updated_at")

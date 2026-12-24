@@ -57,7 +57,7 @@ class _Lifecycle:
         Every call starts here, and here the loop gets a step every
         `_YIELD_EVERY`: point reads and writes run inline without awaiting
         anything, so `for x in xs: await db.save(x)` held the loop for as long
-        as the list lasted, 1.5 s for 20,000 (the 0.23.1 audit, C5).
+        as the list lasted, 1.5 s for 20,000.
         """
         now = monotonic()
         if now - _yielded.t > _YIELD_EVERY:
@@ -93,9 +93,8 @@ class _Lifecycle:
         The connections are one per FILE, shared by every AsyncDB on it, so
         closing one instance while another is in use leaves them alone: a
         request doing `async with AsyncDB(...)` must not dispose the writer
-        under another instance's transaction or batch (the 0.23.1 audit, A1).
-        Instances never closed count as in use until they are garbage
-        collected.
+        under another instance's transaction or batch. Instances never closed
+        count as in use until they are garbage collected.
 
         The last one runs PRAGMA optimize + checkpoint, then disposes both
         engines. First it lets the writes in flight end: point writes still
@@ -123,8 +122,7 @@ class _Lifecycle:
             here.owner is asyncio.current_task() or _transaction_here(key)
         ):
             # The last user, which would wait for the lock. Before anything
-            # changes: it took the instance off the file's users, then refused
-            # (found re-running the audit on 0.27.0).
+            # changes: it took the instance off the file's users, then refused.
             raise RuntimeError(
                 f"close() of {key} inside a write transaction() on it, or a task "
                 f"it started, would wait for the transaction to end: close after the block"
@@ -161,7 +159,7 @@ class _Lifecycle:
             elif was.engines is not None and file.fsync_failed is not None:
                 # A reader of another process: what the failed fsync may have
                 # lost is still only in the -wal, and the writes confirmed
-                # after reopening went with it (the audit of 0.30.0).
+                # after reopening went with it.
                 logger.error(
                     f"{key} closed after an fsync failed, but another process reads it "
                     f"and its -wal could not be emptied: no write will be confirmed as "
@@ -202,10 +200,9 @@ class _Lifecycle:
             #
             # PRAGMA optimize runs there too, in autocommit: on the writer it
             # ran inside a BEGIN IMMEDIATE that was then rolled back, and the
-            # statistics it computed never reached the file (the 0.23.1
-            # audit, C10). A fresh connection has run no queries, hence
-            # 0x10002: look at every table. `mode=rw`: a file deleted
-            # meanwhile is not created again, empty.
+            # statistics it computed never reached the file. A fresh connection
+            # has run no queries, hence 0x10002: look at every table.
+            # `mode=rw`: a file deleted meanwhile is not created again, empty.
             uri = "file:" + urllib.parse.quote(self._path_str) + "?mode=rw"
             try:
                 # A reader keeps the WAL from being emptied: a stream() left open

@@ -16,7 +16,7 @@ _FEW_CHILDREN = 100
 
 class _Moves:
     """What writing one row of a table does to the tables that refer to it:
-    100,000 children gone by CASCADE held the loop 230 ms (the audit of 0.30.0).
+    100,000 children gone by CASCADE held the loop 230 ms.
 
     Only to choose where a write runs. The schema may have changed since, by
     another process or a `DROP TABLE` of the block's: whatever fails here means

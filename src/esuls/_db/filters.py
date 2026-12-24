@@ -21,16 +21,15 @@ from .block import _is_connection
 def _many_values(lhs, values: list):
     """A long IN list as `SELECT CAST(value AS TEXT) FROM json_each(?)`, or None.
 
-    Each value is first converted as the column converts it (a Decimal, a
-    UUID, a date, an enum, a JSON-stored string become what is stored), and
-    compared as text: `json_each` gives a number no affinity, so a TEXT column
-    never equalled it, and a JSON column holds '"abc"' where json_each gave
-    abc. Unconverted, `__in` found nothing and `__not_in` everything (found
-    re-running the audit on 0.27.0). A column whose stored values are no
-    JSON scalars (bytes) keeps the ordinary IN. A column of numbers takes them
-    as they are: as text 0.1 + 0.2 lost its last digits (up to 3.51) and inf
-    was 'Inf', so `delete_many(score__not_in=keep)` deleted what it had to
-    keep; and a count compared with '3' came back as it (the audit of 0.30.0).
+    Each value is first converted as the column converts it (a Decimal, a UUID,
+    a date, an enum, a JSON-stored string become what is stored), and compared
+    as text: `json_each` gives a number no affinity, so a TEXT column never
+    equalled it, and a JSON column holds '"abc"' where json_each gave abc.
+    Unconverted, `__in` found nothing and `__not_in` everything. A column whose
+    stored values are no JSON scalars (bytes) keeps the ordinary IN. A column
+    of numbers takes them as they are: as text 0.1 + 0.2 lost its last digits
+    (up to 3.51) and inf was 'Inf', so `delete_many(score__not_in=keep)`
+    deleted what it had to keep; and a count compared with '3' came back as it.
     """
     try:
         process = lhs.type.dialect_impl(_SQLITE).bind_processor(_SQLITE)
@@ -98,8 +97,8 @@ class _Filters:
             return type_coerce(column, _NumberColumn(column.type))
         if (isinstance(column.type, _FromJSONText)
                 and not isinstance(column.type._impl_type, Boolean)):
-            # A NewType or alias over a number: as a plain one (the audit of
-            # 0.30.0). In a TEXT column of an older table, by CAST.
+            # A NewType or alias over a number: as a plain one. In a TEXT
+            # column of an older table, by CAST.
             kind = column.type._impl_type
             return type_coerce(
                 sa_cast(column, kind) if column.type.text_column else column, _NumberColumn(kind))
@@ -107,8 +106,8 @@ class _Filters:
 
     def _split_key(self, key: str) -> "tuple[str, str]":
         """A filter key as (column, operator). A column may have "__" in its
-        name (`a__b`): `a__b=1` and `a__b__gt=1` filter on it, where they
-        took `a` for the column (the 0.23.1 audit, C12)."""
+        name (`a__b`): `a__b=1` and `a__b__gt=1` filter on it, where they took
+        `a` for the column."""
         if key in self._valid_columns:
             return key, "eq"
         name, sep, op = key.rpartition("__")
@@ -119,8 +118,7 @@ class _Filters:
 
     def _pk_column(self) -> Column:
         """The primary key, whatever its name: one declared `primary_key` and not
-        named `id` made every save fail on `ON CONFLICT (id)` (the 0.23.1
-        audit, C12)."""
+        named `id` made every save fail on `ON CONFLICT (id)`."""
         pk = list(self._table.primary_key.columns)
         if len(pk) != 1:
             raise ValueError(
@@ -186,8 +184,8 @@ class _Filters:
             if not _is_clause(value) and not isinstance(value, (str, bytes)):
                 value = list(value)
                 # SQLite takes at most 32,766 parameters: 40,000 ids failed
-                # with "too many SQL variables" (the 0.23.1 audit, C12). Past
-                # _MANY_IN they go as one JSON array, read by json_each.
+                # with "too many SQL variables". Past _MANY_IN they go as one
+                # JSON array, read by json_each.
                 if len(value) > _MANY_IN:
                     many = _many_values(lhs, value)
                     if many is not None:
@@ -196,8 +194,7 @@ class _Filters:
                       and not isinstance(lhs.type._impl_type, Boolean)
                       ) and not any(map(_is_clause, value)):
                     # SQLAlchemy gives them the type of the first: [True, 5]
-                    # was refused, [2.0, 2**53 + 1] lost the second (the audit
-                    # of 0.30.0).
+                    # was refused, [2.0, 2**53 + 1] lost the second.
                     value = bindparam(None, [
                         (int(v) if v == v.to_integral_value() else float(v))
                         if isinstance(v, Decimal) and v.is_finite() else v for v in value

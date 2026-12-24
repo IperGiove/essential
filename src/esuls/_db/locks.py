@@ -33,11 +33,11 @@ if TYPE_CHECKING:
 # thread running `asyncio.run()` beside the main loop) each took their own and
 # wrote on the one connection together: the statements of one ran inside the
 # other's transaction, a ROLLBACK undid writes already confirmed, a batch was
-# committed in part (the 0.23.1 audit, A7). So whoever holds a `_WriteLock`
-# holds the file's `_Baton` too, one per file in the process. The loops queue
-# for it in order of arrival, each asleep on a future of its own until the one
-# before hands it over: no polling. With a single loop it is always free, and
-# taking it costs a lock of the threading module.
+# committed in part. So whoever holds a `_WriteLock` holds the file's `_Baton`
+# too, one per file in the process. The loops queue for it in order of arrival,
+# each asleep on a future of its own until the one before hands it over: no
+# polling. With a single loop it is always free, and taking it costs a lock of
+# the threading module.
 
 
 # The write transaction the running code is in: set by `transaction()` for its
@@ -71,10 +71,10 @@ class _Baton:
     Handed over to the next waiting loop, which takes it when it runs. A loop
     that does not run (stopped between two `run_until_complete()`, or busy)
     kept it: every other loop's writes failed after 30 s with the file free,
-    and for good once that loop closed (found re-running the audit on 0.27.0).
-    So the waiting loops look every `_BATON_ANSWER`, and take back a baton
-    handed over longer ago than that and not yet taken. The slow loop's writer
-    finds it gone when its loop runs, and waits again.
+    and for good once that loop closed. So the waiting loops look every
+    `_BATON_ANSWER`, and take back a baton handed over longer ago than that and
+    not yet taken. The slow loop's writer finds it gone when its loop runs, and
+    waits again.
     """
     __slots__ = ("_mutex", "_holder", "_waiting", "_handed", "__weakref__")
 
@@ -239,8 +239,7 @@ class _WriteLock(asyncio.Lock):
         the loop, enough for a task that yields with `sleep(0)`: it would change
         process at each. Not where they come one at a time: the loop may not run
         again for long (a synchronous program between two `run_until_complete()`,
-        work on the CPU), and the others paid for it, 84-94 ms a transaction
-        (the audit of 0.30.0).
+        work on the CPU), and the others paid for it, 84-94 ms a transaction.
         """
         if self.locked():
             return
@@ -291,11 +290,10 @@ def _inside_its_own_transaction(file: "_File") -> bool:
 def _refuse_to_wait_for_itself(file: "_File", what: str) -> None:
     """A write that takes the lock, from inside this task's own `transaction()`
     on the file, would wait for the block it is part of: forever, with the file
-    locked for every other process too (the 0.23.1 audit, B9)."""
+    locked for every other process too."""
     if _inside_its_own_transaction(file):
         # A task the block started counts as the block: `gather(db.save(a),
-        # db.save(b))` in there waited forever (found re-running the audit on
-        # 0.27.0).
+        # db.save(b))` in there waited forever.
         raise RuntimeError(
             f"{what} without conn= inside a write transaction() on {file.path}, or a "
             f"task it started, would wait for that transaction to end, i.e. "
@@ -427,7 +425,7 @@ async def _ensure_wal(file: "_File") -> None:
         # In a thread: switching a new file to WAL is a small transaction of
         # the rollback journal, three fsyncs and the directory's, which held
         # the loop 0.3 s with a 100 ms fsync; a CI runner's disk froze it
-        # 0.5 s (the audit of 0.27.0, L10).
+        # 0.5 s.
         await _retry_while_busy(
             lambda: _timed_fsync(file, lambda: probe.execute("PRAGMA journal_mode=WAL").fetchone()),
             deadline, in_thread=True,

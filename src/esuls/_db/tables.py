@@ -116,11 +116,11 @@ def _python_to_sa_type(ftype):
     if ftype is not None and _resolve_alias(ftype) is not ftype:
         inner = _resolve_alias(ftype)
         mapped = _python_to_sa_type(_unwrap_optional(inner))
-        # Stored as what it stands for. Up to 0.28 everything but numbers
-        # was JSON: `Money = NewType("Money", Decimal)` held '"9.50"', compared
-        # and summed as text, a datetime kept its offset (the audit of 0.27.0,
-        # V4). Old rows are rewritten (`_settle_old_json`), and read back
-        # meanwhile: each type also takes the JSON text (`_unquoted`).
+        # Stored as what it stands for. Up to 0.28 everything but numbers was
+        # JSON: `Money = NewType("Money", Decimal)` held '"9.50"', compared and
+        # summed as text, a datetime kept its offset. Old rows are rewritten
+        # (`_settle_old_json`), and read back meanwhile: each type also takes
+        # the JSON text (`_unquoted`).
         if type(mapped) in (Integer, Float, Boolean):
             return _FromJSONText(type(mapped)())
         if type(mapped) is Date:
@@ -298,15 +298,15 @@ def _change_default(dbapi, table: str, column: str, old: str, new: str) -> None:
 def _constraint(c, schema_class: type):
     """A `__table_constraints__` entry as SQLAlchemy takes it.
 
-    The README and the docstrings wrote them as SQL ("CHECK (age >= 0)"),
-    which SQLAlchemy refuses: the documented form could not be constructed
-    (the 0.23.1 audit, C11). CHECK and UNIQUE are taken as text.
+    The README and the docstrings wrote them as SQL ("CHECK (age >= 0)"), which
+    SQLAlchemy refuses: the documented form could not be constructed. CHECK and
+    UNIQUE are taken as text.
     """
     if not isinstance(c, str):
         return c
     if (m := _CHECK_TEXT.match(c)):
         # As written: ':none' in it was taken for a parameter, and the table
-        # made with NULL in its place (the audit of 0.30.0).
+        # made with NULL in its place.
         return CheckConstraint(m.group(1).replace(":", "\\:"))
     if (m := _UNIQUE_TEXT.match(c)):
         return UniqueConstraint(*(x.strip().strip('"') for x in m.group(1).split(",")))
@@ -364,7 +364,7 @@ def _table_from_schema(metadata: MetaData, table_name: str, schema_class: type) 
             or f.default_factory is not dataclasses.MISSING
         )
         is_optional = _get_union_origin(declared) is not None
-        # `type MaybeStr = str | None`: None was refused (the audit of 0.30.0).
+        # `type MaybeStr = str | None`: None was refused.
         alias_optional = not is_optional and (
             type(None) in get_args(_resolve_alias(declared))
             and _get_union_origin(_resolve_alias(declared)) is not None)
@@ -446,8 +446,7 @@ def _class_number(cls) -> int:
 def _clash_free_name(index: Index, table: str) -> str:
     """An index name no other table's can be: SQLite's index names are per
     database, and `idx_user_group_code` is both user.group_code and
-    user_group.code (the 0.23.1 audit, C9). The table name's length makes the
-    split unambiguous."""
+    user_group.code. The table name's length makes the split unambiguous."""
     cols = "_".join(c.name for c in index.columns)
     return f"idx{len(table)}_{table}_{cols}" + ("_unique" if index.unique else "")
 

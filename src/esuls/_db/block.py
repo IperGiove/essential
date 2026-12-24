@@ -221,8 +221,8 @@ class _TransactionConn(_AwaitableConn):
 
         A result still open keeps the connection on the old snapshot: once
         another process had written, every write here failed "database is
-        locked" for as long as somebody kept it (the audit of 0.30.0). Read,
-        it still gives its rows after the block, as with SQLAlchemy's async."""
+        locked" for as long as somebody kept it. Read, it still gives its rows
+        after the block, as with SQLAlchemy's async."""
         for ref in self._results:
             how = ref()
             if how is not None:
@@ -293,12 +293,11 @@ def _raw_conn(conn: "ConnLike") -> Connection:
     return conn._conn if isinstance(conn, _AwaitableConn) else conn
 
 
-# Keywords of the methods that take column names as keywords too. A column
-# with one of these names was not filtered on: `delete_many(status="failed",
-# max_retries=3)` took max_retries as the method's own and deleted every
-# failed row (the 0.23.1 audit, C1). Writes route `max_retries`, and a `conn`
-# that is no connection, to the column; reads keep their parameter, and
-# `name__eq=` filters on the column.
+# Keywords of the methods that take column names as keywords too. A column with
+# one of these names was not filtered on: `delete_many(status="failed",
+# max_retries=3)` took max_retries as the method's own and deleted every failed
+# row. Writes route `max_retries`, and a `conn` that is no connection, to the
+# column; reads keep their parameter, and `name__eq=` filters on the column.
 _READ_KEYWORDS = frozenset({
     "order_by", "limit", "offset", "batch_size", "group_by", "count",
     "count_distinct", "sum", "avg", "min", "max", "having",

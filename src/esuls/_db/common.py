@@ -57,10 +57,9 @@ def _resolve_alias(tp):
     """The type a `NewType` or a `type X = ...` alias stands for.
 
     Neither is a class, so both fell through to the JSON fallback: `Cents =
-    NewType("Cents", int)` was stored as text and compared as text, 10 < 9
-    (the 0.23.1 audit, C6). An `Annotated` in one too: `get_type_hints` takes
-    off only those it sees, and `type Money = Annotated[Decimal, "EUR"]` was
-    JSON still (the audit of 0.30.0).
+    NewType("Cents", int)` was stored as text and compared as text, 10 < 9. An
+    `Annotated` in one too: `get_type_hints` takes off only those it sees, and
+    `type Money = Annotated[Decimal, "EUR"]` was JSON still.
     """
     for _ in range(16):
         if hasattr(tp, "__supertype__"):            # NewType

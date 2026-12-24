@@ -36,16 +36,14 @@ class _Drift:
 
         The rows already there get the dataclass's default, as SQLite does for
         a column added with one: without it they read None where the dataclass
-        promised a value, and a filter on that value missed them (the 0.23.1
-        audit, B13). Only a constant default: a plain value, or an empty
-        container from a factory; a `default_factory` like `utcnow` gives no
-        single value for every row.
+        promised a value, and a filter on that value missed them. Only a
+        constant default: a plain value, or an empty container from a factory;
+        a `default_factory` like `utcnow` gives no single value for every row.
         """
         f = next((f for f in fields(self.schema_class) if f.name == col.name), None)
         if f is None or self._unique_alone(col.name):
-            # A unique column keeps NULL in the rows already there: one
-            # default for all of them made its UNIQUE index impossible (found
-            # re-running the audit on 0.27.0).
+            # A unique column keeps NULL in the rows already there: one default
+            # for all of them made its UNIQUE index impossible.
             return ""
         if f.default is not dataclasses.MISSING:
             value = f.default
@@ -63,7 +61,7 @@ class _Drift:
         """A column esuls up to 0.28 added with its default has the JSON of it in
         the table, `DEFAULT '"EUR"'`: a process of an older version of the
         application, which does not know the column, still wrote it, and it was
-        read with its quotes (the audit of 0.30.0)."""
+        read with its quotes."""
         dbapi = conn.connection.dbapi_connection
         for col in self._table.columns:
             kind, old = col.info.get("esuls_was_json"), defaults.get(col.name.lower())
@@ -153,7 +151,7 @@ class _Drift:
         present: set = set()
         for row in conn.execute(text(f'PRAGMA index_list("{self.table_name}")')).fetchall():
             if row[4]:
-                continue        # partial: it covers some of the rows (the audit of 0.30.0)
+                continue        # partial: it covers some of the rows
             cols = tuple(r[2] for r in conn.execute(
                 text(f'PRAGMA index_info("{row[1]}")')).fetchall())
             present.add((cols, bool(row[2])))
@@ -178,8 +176,7 @@ class _Drift:
             if name in taken:
                 # Another table's, or this table's on other columns (a column
                 # renamed by a migration keeps its index and the index its
-                # name): IF NOT EXISTS then made nothing, and said it had
-                # (found re-running the audit on 0.27.0).
+                # name): IF NOT EXISTS then made nothing, and said it had.
                 base = (_clash_free_name(index, self.table_name) if index is not None
                         else f"uq{len(self.table_name)}_{self.table_name}_" + "_".join(cols))
                 name, n = base, 1
@@ -217,7 +214,7 @@ class _Drift:
 
             unique_sql = "UNIQUE " if unique else ""
             # In a thread: it reads the whole table, 221 ms on the loop for
-            # 300,000 rows (the audit of 0.27.0, L10).
+            # 300,000 rows.
             await _own_thread_to_the_end(conn.execute, text(
                 f'CREATE {unique_sql}INDEX IF NOT EXISTS "{name}" '
                 f'ON "{self.table_name}" ({quoted})'
@@ -329,7 +326,7 @@ class _Drift:
 
         # Constraints SQLite adds to an existing table only by rebuilding it:
         # declared since, they were never enforced, and nothing said so, not
-        # even with strict_schema=True (the 0.23.1 audit, B14).
+        # even with strict_schema=True.
         rebuild = (
             "SQLite changes it only by rebuilding the table, in a migration "
             "(create the new table, copy, drop, rename: esuls turns foreign "

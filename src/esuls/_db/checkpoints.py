@@ -199,8 +199,8 @@ def _after_commit(file: "_File", dbapi) -> None:
         return
     # Not through the loop's task factory: an eager one runs it here and now,
     # inside the write that is ending, whose lock it took for its own; and its
-    # transaction on the shared writer met another loop's (the audit of 0.30.0:
-    # transactions of the other loop committed in part).
+    # transaction on the shared writer met another loop's (transactions of the
+    # other loop committed in part).
     cp.task = asyncio.Task(_run_checkpoint(cp, file), loop=asyncio.get_running_loop())
 
 
@@ -228,7 +228,7 @@ def _checkpoint_and_end(path: str, writer, lock: "_WriteLock") -> "tuple[Optiona
     this same thread. The loop may have stopped: a synchronous program goes from
     one `run_until_complete(db.save())` to the next, and the save that started
     the checkpoint had returned. The file stayed locked, for every process,
-    until the loop ran again (the audit of 0.30.0)."""
+    until the loop ran again."""
     try:
         return _checkpoint_file(path, writer)
     finally:
@@ -299,9 +299,8 @@ async def _run_checkpoint(cp: _Checkpoints, file: "_File") -> None:
             cp.last = fut.result()
     except Exception as e:
         if _io_error(e):
-            # SQLite fsyncs the WAL before a checkpoint: an I/O error there
-            # is an fsync that failed, and was then seen by no esuls round
-            # (found re-running the audit on 0.27.0).
+            # SQLite fsyncs the WAL before a checkpoint: an I/O error there is
+            # an fsync that failed, and was then seen by no esuls round.
             file.fsync_failed = file.fsync_failed or e
             logger.error(f"checkpoint of {key} failed: {e}")
         else:

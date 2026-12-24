@@ -67,7 +67,7 @@ def _this_loop() -> _Loop:
         this = _loops[loop] = _Loop()
         # Loops closed without `shutdown_asyncgens()` (`run_until_complete`
         # then `close()`) never ran `_forget_loop`: 200 of them kept 600
-        # descriptors (found re-running the audit on 0.27.0).
+        # descriptors.
         closed = [old for old in _loops if old is not loop and old.is_closed()]
     for old in closed:
         _forget_loop(weakref.ref(old))
@@ -84,8 +84,7 @@ def _forget_loop(ref: "weakref.ref") -> None:
     Its shared read connection above all. What is kept refers to the loop through
     its locks and futures, so the weak key never let go of it: every
     `asyncio.run()` that read through an instance never closed kept a reader
-    connection for good, and the ninth froze 30 s on an empty pool, then
-    failed (the 0.23.1 audit, B10).
+    connection for good, and the ninth froze 30 s on an empty pool, then failed.
     """
     loop = ref()
     if loop is None:

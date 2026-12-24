@@ -47,7 +47,7 @@ if TYPE_CHECKING:
 # it runs again.) Holding NEXT, it kept the others waiting for a turn that was
 # free; holding TURN, it kept the turn. The others got by trying `BEGIN
 # IMMEDIATE` every 0.1 s, and each time two of them met there one waited 0.1 s
-# more: up to 0.4-0.6 s per transaction (the 0.27.0 audit, C10).
+# more: up to 0.4-0.6 s per transaction.
 #
 # So a process waiting for its turn looks at the queue, `_TURN_LOOK` after it
 # lined up and every `_TURN_PATIENCE` after that. NEXT held with TURN free, and
@@ -95,7 +95,7 @@ _TURN_PATIENCE = 0.1
 # The next in line knows more: a turn is over after `_TURN_SECONDS`, or with the
 # transaction under way. So it tries after this, then twice as long each time,
 # up to `_TURN_PATIENCE` (at 0.1 s from the start, a writer that left the turn
-# with its loop stopped cost the others 100 ms each: the audit of 0.30.0).
+# with its loop stopped cost the others 100 ms each).
 _TURN_STUCK = 0.02
 # A turn that arrives while the event loop is stuck is passed on after this.
 _TURN_ANSWER = 0.1
@@ -441,8 +441,7 @@ class _Turn:
                 ).start()
             except RuntimeError as e:
                 # No more threads, or memory. Left there, a place nobody waits
-                # in was waited for by every later write, 30 s each (the audit
-                # of 0.30.0).
+                # in was waited for by every later write, 30 s each.
                 logger.debug(f"no queue on {self.file.path}: {e}")
                 self.place = None
                 with place.mutex:
@@ -479,7 +478,7 @@ class _Turn:
             if self.missed or final:
                 # A loop whose steps last longer than `_TURN_ANSWER` misses each
                 # turn: back at the end of the queue it never wrote, nor failed
-                # after its 30 s (the audit of 0.30.0).
+                # after its 30 s.
                 self.missed = False
                 return _TRY
             return _AGAIN               # it came, or it could not: take() tells
@@ -534,8 +533,8 @@ class _Turn:
             return
         self.passed += 1
         # Next in line, and the turn's holder idle. Or further back, twice in a
-        # row: neither it nor the next in line runs (the audit of 0.30.0: with
-        # both stopped, every transaction of the others waited 0.1 s).
+        # row: neither it nor the next in line runs (with both stopped, every
+        # transaction of the others waited 0.1 s).
         if what is _TRY_PAST or self.passed > 1:
             self.move()
 

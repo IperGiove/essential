@@ -17,9 +17,8 @@ class _StoredValues:
 
     def _check_dates_once(self) -> None:
         """Start `_fix_stored_values`, once per process and table, from
-        whichever path made the table ready: started only on the normal one,
-        it never ran where a table's first use was inside a transaction
-        (found re-running the audit on 0.27.0)."""
+        whichever path made the table ready: started only on the normal one, it
+        never ran where a table's first use was inside a transaction."""
         opened, table = self._file.opened, self.table_name
         if self._engines is None or table in opened.dates_checked or not self._fixable_columns():
             return              # without engines: `_ensure_engines` calls again
@@ -55,7 +54,7 @@ class _StoredValues:
     async def _fix_stored_values(self) -> int:
         """Rewrite the values an older esuls, or a process of one, stored
         otherwise: dates with an offset other than UTC, the JSON text of a
-        NewType or alias (the audit of 0.27.0, V4).
+        NewType or alias.
 
         In the background, once per process and table: looking costs ~150 ms
         per million rows and column, too much to hold the write lock for at
@@ -92,8 +91,7 @@ class _StoredValues:
             def _rewrite(conn) -> int:
                 # In SQL, a row at a time: a value a UNIQUE index holds already
                 # stopped the whole table at every start, and a column of the
-                # user's named rowid got every row the same date (the audit of
-                # 0.30.0).
+                # user's named rowid got every row the same date.
                 dbapi = conn.connection.dbapi_connection
                 dbapi.create_function("esuls_utc", 1, lambda v: _in_utc_text(v) or v)
                 done = 0

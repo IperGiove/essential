@@ -44,9 +44,8 @@ if TYPE_CHECKING:
 
 _MIGRATION_FILENAME = re.compile(r"^(\d+)_.+\.py$")
 # A file that looks like a migration and is not one: refused, not skipped. A
-# hyphen or a space in the name used to make it invisible, and a migration
-# that does not run while the ones after it do is worse than none (the 0.23.1
-# audit, B18).
+# hyphen or a space in the name used to make it invisible, and a migration that
+# does not run while the ones after it do is worse than none.
 _LOOKS_LIKE_MIGRATION = re.compile(r"^\d")
 
 
@@ -183,7 +182,7 @@ class _Ran:
 
     `conn.execute(...)` in a migration runs at once, awaited or not: without
     the `await` the coroutine never ran, the migration was stamped as applied
-    and never did anything (the 0.23.1 audit, B18).
+    and never did anything.
     """
     __slots__ = ("result",)
 
@@ -218,8 +217,8 @@ def _no_transaction_end(action, *_):
 class _MigrationConn(_AwaitableConn):
     """The connection `upgrade(conn)` gets: inside esuls's transaction, which
     it may not end. `await conn.commit()` committed half of the migration and
-    left `user_version` behind, so the migration ran again at every request
-    of the process (the 0.23.1 audit, A9)."""
+    left `user_version` behind, so the migration ran again at every request of
+    the process."""
 
     __slots__ = ()
 

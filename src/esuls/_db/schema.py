@@ -67,8 +67,8 @@ class _Schema:
             # task it started, typically a read of another table. A transaction
             # of its own would wait for the write lock the block holds: it
             # always failed in the block's own task, and deadlocked the process
-            # for good if another task had the init lock meanwhile (the 0.23.1
-            # audit, A5). The block's transaction is the one to use.
+            # for good if another task had the init lock meanwhile. The block's
+            # transaction is the one to use.
             conn = _transaction_here(self._path_str)
         if conn is not None:
             # Inline path: schema-init runs on the caller's conn so it's
@@ -95,15 +95,15 @@ class _Schema:
         if (here.init_owner is asyncio.current_task()
                 or _migrating.get() == key):
             # From inside a migration: it would wait for the migration it is
-            # part of, forever (the 0.23.1 audit, C12).
+            # part of, forever.
             raise RuntimeError(
                 f"{self.table_name}: an AsyncDB of {key} used by a migration of the "
                 f"same file would wait for the migration to end: in upgrade(conn) "
                 f"use conn.execute(...), or this AsyncDB's writes with conn=conn"
             )
-        # One per file: with one per loop, a first use on another file inside
-        # a transaction() waited for an init that waited for that transaction,
-        # for good (found re-running the audit on 0.27.0).
+        # One per file: with one per loop, a first use on another file inside a
+        # transaction() waited for an init that waited for that transaction,
+        # for good.
         async with here.init_lock:
             if self._db_key in self._file.opened.ready:
                 self._schema_ready = True
@@ -136,9 +136,9 @@ class _Schema:
 
     def _ready_after(self, dbapi, made: tuple) -> None:
         """Once the transaction the table was first used in has ended. The block
-        may have undone it and ended well: `conn.rollback()`, a savepoint
-        rolled back. Marked as ready all the same, the table did not exist for
-        the rest of the process (the audit of 0.30.0)."""
+        may have undone it and ended well: `conn.rollback()`, a savepoint rolled
+        back. Marked as ready all the same, the table did not exist for the rest
+        of the process."""
         _forget_moves(self._file)
         if self._schema_now(dbapi) == made:
             self._file.opened.ready.add(self._db_key)
@@ -157,9 +157,9 @@ class _Schema:
         With foreign keys OFF, set before BEGIN, since SQLite ignores the
         PRAGMA inside a transaction: rebuilding a table the way SQLite's own
         documentation does it (create, copy, DROP, rename) deleted the rows of
-        every table referring to it with ON DELETE CASCADE (the 0.23.1 audit,
-        A8). `PRAGMA foreign_key_check` runs before the COMMIT, so a migration
-        that leaves a broken reference fails and is rolled back.
+        every table referring to it with ON DELETE CASCADE. `PRAGMA
+        foreign_key_check` runs before the COMMIT, so a migration that leaves a
+        broken reference fails and is rolled back.
         """
         if not self.migrations_dir.is_dir():
             return
@@ -187,11 +187,10 @@ class _Schema:
                         raise RuntimeError("foreign keys still on: migrations not run")
                     # Broken references already in the file (written with
                     # foreign keys off, by the sqlite3 shell say) are not the
-                    # migrations' doing: only new ones fail them.
-                    # Nor is a key that refers to what cannot be referred to
-                    # ("foreign key mismatch"): the check itself fails on it,
-                    # and refused the very migration that repairs it (the
-                    # audit of 0.30.0).
+                    # migrations' doing: only new ones fail them. Nor is a key
+                    # that refers to what cannot be referred to ("foreign key
+                    # mismatch"): the check itself fails on it, and refused the
+                    # very migration that repairs it.
 
                     def _broken_keys() -> "Optional[set]":
                         try:
@@ -212,8 +211,7 @@ class _Schema:
                     # SQLite itself refuses BEGIN/COMMIT/ROLLBACK meanwhile:
                     # `executescript()` and the sqlite3 connection's `commit()`
                     # ended the transaction where `_MigrationConn` could not
-                    # see, and the migration then ran again at every start
-                    # (found re-running the audit on 0.27.0).
+                    # see, and the migration then ran again at every start.
                     dbapi.set_authorizer(_no_transaction_end)
                     token = _migrating.set(self._path_str)
                     try:
@@ -249,8 +247,7 @@ class _Schema:
                 off.execute("PRAGMA foreign_keys=ON")
         if applied:
             # The other tables of the file look at themselves again, those
-            # already in use too: an index a rebuild dropped stayed missing
-            # (found re-running the audit on 0.27.0).
+            # already in use too: an index a rebuild dropped stayed missing.
             with _db_state_guard:
                 for db in list(self._file.users):
                     if db is not self:
@@ -269,7 +266,7 @@ class _Schema:
                     _still_open(dbapi, writer.dialect)
                     # In a thread: the first commit of a new file creates its
                     # WAL and fsyncs it and the directory, on the loop 0.17 s
-                    # with a 100 ms fsync (the audit of 0.27.0, L10).
+                    # with a 100 ms fsync.
                     await _own_thread_to_the_end(_timed_fsync, self._file, trans.commit)
                 except BaseException:
                     if trans.is_active:
@@ -336,8 +333,8 @@ class _Schema:
                 # This table and those it refers to, parents first; not every
                 # table of the file: a sibling was made from whatever
                 # declaration of it was constructed last, a read model without
-                # the model's CHECK and UNIQUE (found re-running the audit on
-                # 0.27.0). Each table is made at its own first use.
+                # the model's CHECK and UNIQUE. Each table is made at its own
+                # first use.
                 self._metadata.create_all(conn, tables=self._tables_needed())
             except sa_exc.NoReferencedTableError as e:
                 raise sa_exc.NoReferencedTableError(
@@ -387,9 +384,9 @@ class _Schema:
         )
         columns = info.fetchall()
         existing = {row[1].lower() for row in columns}
-        # Values of a NewType or alias an older esuls wrote as JSON (the audit
-        # of 0.27.0, V4). Before the new columns: those hold none. In a
-        # thread: the first time it reads the column, the whole of it.
+        # Values of a NewType or alias an older esuls wrote as JSON. Before the
+        # new columns: those hold none. In a thread: the first time it reads
+        # the column, the whole of it.
         with _db_state_guard:
             declared = list(self._metadata.tables.values())
         await _own_thread_to_the_end(_settle_old_json, conn, self._table, declared)
@@ -400,7 +397,7 @@ class _Schema:
                 continue
             type_ddl = col.type.compile(dialect=conn.dialect)
             # Not through text(): a default with ":name" in it was a missing
-            # parameter, and the table could not be opened (the audit of 0.30.0).
+            # parameter, and the table could not be opened.
             conn.exec_driver_sql(
                 f'ALTER TABLE "{self.table_name}" '
                 f'ADD COLUMN "{col.name}" {type_ddl}{self._default_sql(col, conn.dialect)}'
@@ -432,16 +429,15 @@ class _Schema:
             if monotonic() - _yielded.t <= _YIELD_EVERY:
                 return _DONE
             # A step for the loop every `_YIELD_EVERY`, as `_ensure_engines`
-            # gives one: 10,000 save(conn=) held it 185 ms (found re-running
-            # the audit on 0.27.0). Nothing else writes meanwhile: the block
-            # holds the lock.
+            # gives one: 10,000 save(conn=) held it 185 ms. Nothing else writes
+            # meanwhile: the block holds the lock.
             return _a_step(conn)
         return self._ensure_schema_initialized(conn)
 
     def _check_same_file(self, conn: "ConnLike") -> None:
         """`conn=` must be a connection to this AsyncDB's file. One of another
-        file wrote this table, and its schema and migrations, into that file
-        (the 0.23.1 audit, B19): SQLite cannot make two files one transaction."""
+        file wrote this table, and its schema and migrations, into that file:
+        SQLite cannot make two files one transaction."""
         if conn.__class__ is _TransactionConn:
             if conn.path == self._path_str:
                 return
@@ -479,9 +475,9 @@ class _Schema:
         Two AsyncDBs declaring one table differently (a model and a slimmer
         read model) replace each other in the shared MetaData, and the table
         was created from whichever came last: the UNIQUE index and the foreign
-        key of the other never existed (the 0.23.1 audit, B15). The instance
-        creating the table creates its own; `_ensure_indexes` adds the
-        indexes of every other declaration at its first use.
+        key of the other never existed. The instance creating the table creates
+        its own; `_ensure_indexes` adds the indexes of every other declaration
+        at its first use.
         """
         with _db_state_guard:
             current = self._metadata.tables.get(self.table_name)

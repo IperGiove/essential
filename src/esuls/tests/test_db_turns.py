@@ -123,13 +123,6 @@ def _turn(db):
 
 # ─── waiting ─────────────────────────────────────────────────────────────
 
-@pytest.fixture
-def no_disk(monkeypatch):
-    """What is timed is the queue: with synchronous=FULL a write waits for an
-    fsync too, 20-100 ms on a busy disk, and these tests failed one time in three."""
-    monkeypatch.setattr(db_cli, "_fsync_wal", lambda opened, sync_dir: None)
-
-
 async def test_waiting_sleeps_and_ends_with_the_other_ones_turn(db, other, no_disk):
     holder = sqlite3.connect(db.db_path, isolation_level=None)
     holder.execute("BEGIN IMMEDIATE")

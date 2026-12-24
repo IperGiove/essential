@@ -32,13 +32,13 @@ def _value_shape(value):
         return value
     if (kind is tuple or kind is list) and len(value) == 2:
         return kind, type(value[0]), type(value[1])
-    return kind             # a long one's types were 48 MB of keys (the audit of 0.30.0)
+    return kind             # a long one's types were 48 MB of keys
 
 
 def _ordering(order_by):
     """`order_by`, once for all the places that go through it: an iterator was
     empty at the second, the rows came unsorted, and so did those of every
-    later call of the same shape (the audit of 0.30.0)."""
+    later call of the same shape."""
     if order_by is None or isinstance(order_by, (str, list, tuple)):
         return order_by
     return list(order_by)
@@ -64,15 +64,14 @@ class _Reading:
         check and the data is not.
         """
         # A range on an index may read the whole table, as `find(n__gte=0)`
-        # did, on the loop: every task of the process stood still meanwhile
-        # (the 0.23.1 audit, C5). An equality reads the rows that have that
-        # value: one on a unique column, any number on another index, where
-        # `find(name="a")` made 100,000 objects in 212 ms on the loop, and an
-        # `in` of 40,000 ids as many (found re-running the audit on 0.27.0).
-        # Rows that are only counted (`rows=False`) cost little each.
-        # A LIMIT bounds the work only when SQLite can stop early: no filter
-        # it has to test row by row (`exists(kind="zzz")` read the table to
-        # find nothing), no ORDER BY on a column without an index (it sorts
+        # did, on the loop: every task of the process stood still meanwhile. An
+        # equality reads the rows that have that value: one on a unique column,
+        # any number on another index, where `find(name="a")` made 100,000
+        # objects in 212 ms on the loop, and an `in` of 40,000 ids as many.
+        # Rows that are only counted (`rows=False`) cost little each. A LIMIT
+        # bounds the work only when SQLite can stop early: no filter it has to
+        # test row by row (`exists(kind="zzz")` read the table to find
+        # nothing), no ORDER BY on a column without an index (it sorts
         # everything first), and not a limit of 100,000, or an OFFSET that
         # reads 390,000 rows to skip them.
         small = (type(limit) is int and type(offset) in (int, type(None))
@@ -91,7 +90,7 @@ class _Reading:
                 return True
         # SQLite uses one index: a second filter, indexed or not, is tested row
         # by row, and so is a second ORDER BY column sorted (300,000 rows held
-        # the loop 50-95 ms, 2 million 290-490: the audit of 0.30.0).
+        # the loop 50-95 ms, 2 million 290-490).
         if on_index and len(filters) == 1 and (not rows or small and not order_by):
             return True
         if not small or filters:
@@ -129,11 +128,11 @@ class _Reading:
             result = fn(conn)
         except BaseException:
             # Any failure retires the shared connection rather than leaving a
-            # broken one cached for every later read — or one still in the
-            # read transaction the failed query began: every later read, on
-            # either path, saw that snapshot and nothing written since. An int
-            # past 64 bits or a lone surrogate in a filter was enough, and
-            # neither is a database error (the 0.23.1 audit, A4).
+            # broken one cached for every later read — or one still in the read
+            # transaction the failed query began: every later read, on either
+            # path, saw that snapshot and nothing written since. An int past 64
+            # bits or a lone surrogate in a filter was enough, and neither is a
+            # database error.
             self._file.here().drop_read_conn()
             raise
         # END THE READ TRANSACTION — not optional, and not obvious. SQLAlchemy
@@ -161,7 +160,7 @@ class _Reading:
         conn = here.read_conn
         if conn is not None and conn.engine is not reader:
             # Closed in another loop, and opened again: this one read the old
-            # file for good (the audit of 0.30.0).
+            # file for good.
             here.drop_read_conn()
             conn = None
         if conn is None or conn.closed:
@@ -234,8 +233,8 @@ class _Reading:
                 return None
             if op in ("is_null", "not_null"):
                 # The flag is written in the SQL, and the plans are kept by the
-                # value's type: 1 and 0 would share one (found re-running the
-                # audit on 0.27.0). Anything but a bool takes SQLAlchemy's path.
+                # value's type: 1 and 0 would share one. Anything but a bool
+                # takes SQLAlchemy's path.
                 if type(value) is not bool:
                     return None
                 terms.append((name, op, value, ()))
@@ -687,9 +686,9 @@ class _Reading:
             for key, val in having.items():
                 # The alias itself may hold "__": `sum=["price__usd"]` is
                 # "sum_price__usd", and splitting at the first "__" found
-                # "sum_price" (the audit of 0.27.0). The longest alias the
-                # key starts with, then the operator.
-                # (`max` and `min` are this method's own arguments here.)
+                # "sum_price". The longest alias the key starts with, then the
+                # operator. (`max` and `min` are this method's own arguments
+                # here.)
                 alias = next(iter(sorted(
                     (a for a in alias_to_expr if key == a or key.startswith(a + "__")),
                     key=len, reverse=True,
@@ -725,8 +724,7 @@ class _Reading:
         if limit is not None:
             stmt = stmt.limit(limit)
 
-        # The dicts in the thread too: 155 ms on the loop for a group by id
-        # (found re-running the audit on 0.27.0).
+        # The dicts in the thread too: 155 ms on the loop for a group by id.
         return await self._read(
             lambda c: [dict(row) for row in c.execute(stmt).mappings()], bounded=False,
         )
@@ -742,8 +740,8 @@ class _Reading:
 
         A sum is a number whatever the column holds: typed as the column, the
         sum of three True came back as True and the sum of an IntEnum column
-        failed to read (the 0.23.1 audit, C6). A Decimal is summed and averaged
-        in Decimal, and its MIN and MAX compare numbers (see `_DEC_COLLATION`).
+        failed to read. A Decimal is summed and averaged in Decimal, and its
+        MIN and MAX compare numbers (see `_DEC_COLLATION`).
         """
         col = self._table.c[name]
         if isinstance(col.type, _DecimalDecorator):
@@ -755,8 +753,7 @@ class _Reading:
         if kind in ("sum", "avg"):
             return getattr(func, kind)(col, type_=NullType())
         if isinstance(col.type, _FromJSONText) and col.type.live_text:
-            # Numbers in a TEXT column: as text 9 was the most of 9 and 10
-            # (the audit of 0.30.0).
+            # Numbers in a TEXT column: as text 9 was the most of 9 and 10.
             return getattr(func, kind)(sa_cast(col, col.type._impl_type), type_=col.type)
         if isinstance(col.type, _EnumDecorator) and col.type.text_column:
             return getattr(func, kind)(sa_cast(col, Integer()), type_=_EnumDecorator(
@@ -780,8 +777,8 @@ class _Reading:
         underlying connection via the `with reader.connect()` context manager.
         """
         if not isinstance(batch_size, int) or batch_size < 1:
-            # 0 or less read nothing and ended the stream as if the table
-            # were empty (the 0.23.1 audit, C12).
+            # 0 or less read nothing and ended the stream as if the table were
+            # empty.
             raise ValueError(f"stream(batch_size={batch_size!r}): must be at least 1")
         stmt = select(self._table)
         for clause in self._build_filter_clause(filters):
@@ -815,7 +812,7 @@ class _Reading:
                     break
                 for i, row in enumerate(rows):
                     # A step for the loop: 100,000 rows of a batch held it 480
-                    # ms (the audit of 0.30.0).
+                    # ms.
                     if not i & 63 and monotonic() - _yielded.t > _YIELD_EVERY:
                         await asyncio.sleep(0)
                         _yielded.t = monotonic()

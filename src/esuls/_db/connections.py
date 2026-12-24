@@ -138,7 +138,7 @@ def _on_connect(
             cur.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
         except BaseException:
             cur.close()
-            dbapi.close()               # nobody else would (the audit of 0.30.0)
+            dbapi.close()               # nobody else would
             raise
         cur.close()
         dbapi.isolation_level = None
@@ -156,7 +156,7 @@ def _listen_on_reader(engine: Engine, synchronous: str, marker: "_EngineDisposal
     @event.listens_for(engine, "checkin")
     def _on_checkin(_dbapi, record):
         # From a read that was running when `close()` disposed the engine: the
-        # file stayed open until a garbage collection (the audit of 0.30.0).
+        # file stayed open until a garbage collection.
         if marker.disposed:
             record.invalidate()
 
@@ -221,7 +221,7 @@ def _listen_on_writer(writer: _Writer) -> None:
         if dbapi.ours:
             # A transaction() block whose transaction the caller ended with
             # conn.commit() or conn.rollback(): what it writes next would be
-            # thrown away when the block ends (the 0.23.1 audit, C7).
+            # thrown away when the block ends.
             raise sa_exc.InvalidRequestError(
                 "this transaction() block's transaction was ended by "
                 "conn.commit() or conn.rollback(): a write after it would never "
@@ -245,9 +245,8 @@ def _listen_on_writer(writer: _Writer) -> None:
             # a bare sqlite3 error would reach the caller unwrapped.
             raise _wrap_db_error(sqlite3.OperationalError(_LOST), statement, None, conn.dialect)
         if _ENDS_IT.match(statement):
-            # SQLAlchemy would not know: the block, committed, was then told
-            # it had been rolled back, and a retry wrote it twice (found
-            # re-running the audit on 0.27.0).
+            # SQLAlchemy would not know: the block, committed, was then told it
+            # had been rolled back, and a retry wrote it twice.
             raise sa_exc.InvalidRequestError(
                 f"{statement.strip()[:40]!r} inside an esuls transaction: the "
                 f"block commits when it ends, or rolls back on an exception; "
@@ -304,8 +303,7 @@ def _get_engines(file: "_File") -> "tuple[_Writer, Engine]":
     _refuse_if_open_in_the_parent(key)
 
     # Built, not parsed: in "sqlite:///shop?1.db" the "?" starts the URL's
-    # query, and shop?1.db and shop?2.db were both the file "shop" (the 0.23.1
-    # audit, C12).
+    # query, and shop?1.db and shop?2.db were both the file "shop".
     url = URL.create("sqlite", database=key)
     synchronous = _synchronous_by_path.get(key, "NORMAL")
     marker = _EngineDisposalMarker()
@@ -318,8 +316,7 @@ def _get_engines(file: "_File") -> "tuple[_Writer, Engine]":
     # No limit on the reader connections: a checkout happens on the event loop,
     # and an empty pool made it wait there. A ninth `stream()` or read-only
     # transaction at once froze every task of the process for 30 s, then
-    # failed (the 0.23.1 audit, B11). Past `pool_size` a connection is closed
-    # when it is given back.
+    # failed. Past `pool_size` a connection is closed when it is given back.
     reader = create_engine(
         url,
         pool_size=4,
@@ -397,8 +394,7 @@ def _begin(dbapi) -> None:
 
     A transaction already open there is nobody's: Ctrl-C arrived in the middle
     of a write, and the loop went on (`python -m asyncio`, a notebook). Every
-    later write failed, and the other processes found the file locked (the
-    audit of 0.30.0)."""
+    later write failed, and the other processes found the file locked."""
     try:
         dbapi.execute("BEGIN IMMEDIATE")
     except sqlite3.OperationalError as e:

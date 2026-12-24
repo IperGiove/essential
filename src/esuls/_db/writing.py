@@ -112,10 +112,9 @@ class _Writing:
                 pass                    # a field like another: None
             elif id_col is not None and _is_integer_type(id_col.type):
                 # Let SQLite assign rowid: a NULL does it as well as no value.
-                # A batch keeps the NULL: executemany binds every row with
-                # the columns of the first, and a new row first made the ids
-                # of the next ones vanish — existing rows saved again as new
-                # copies (the 0.23.1 audit, B2).
+                # A batch keeps the NULL: executemany binds every row with the
+                # columns of the first, and a new row first made the ids of the
+                # next ones vanish — existing rows saved again as new copies.
                 if not null_id:
                     data.pop("id")
             else:
@@ -134,12 +133,12 @@ class _Writing:
     def _build_upsert(self, conflict_target: tuple[str, ...]):
         """Build the `INSERT ... ON CONFLICT(...) DO UPDATE SET ...` statement.
 
-        `created_at` is excluded from the UPDATE branch so the original
-        row's creation timestamp survives upserts, and so is the primary key:
-        on another conflict target (`on_conflict="email"`) the new item's id
+        `created_at` is excluded from the UPDATE branch so the original row's
+        creation timestamp survives upserts, and so is the primary key: on
+        another conflict target (`on_conflict="email"`) the new item's id
         replaced the row's, leaving behind whatever referred to it, and an
-        integer id moved on at every upsert (the 0.23.1 audit, B1). On the
-        primary key itself the two are equal anyway.
+        integer id moved on at every upsert. On the primary key itself the two
+        are equal anyway.
         """
         stmt = sqlite_insert(self._table)
         update_cols = {
@@ -148,9 +147,9 @@ class _Writing:
             if c.name != "created_at" and not c.primary_key
         }
         if not update_cols:
-            # Nothing but the key (and created_at): the row stays as it is.
-            # DO UPDATE wants something to set, and every save failed (the
-            # audit of 0.30.0); DO NOTHING would say no row was written.
+            # Nothing but the key (and created_at): the row stays as it is. DO
+            # UPDATE wants something to set, and every save failed; DO NOTHING
+            # would say no row was written.
             key = next(iter(self._table.primary_key.columns))
             update_cols = {key.name: key}
         return stmt.on_conflict_do_update(
@@ -286,10 +285,10 @@ class _Writing:
         `skip_errors=False` to surface DB errors too.
 
         With `conn=` the default is `skip_errors=False`: the error leaves the
-        block and the transaction rolls back. Swallowing it, as before, let
-        the rest of the block commit without this write, which is exactly what
-        a transaction is there to prevent (the 0.23.1 audit, B4). Pass
-        `skip_errors=True` to keep going without it.
+        block and the transaction rolls back. Swallowing it, as before, let the
+        rest of the block commit without this write, which is exactly what a
+        transaction is there to prevent. Pass `skip_errors=True` to keep going
+        without it.
 
         `conn` lets the caller inject their own open connection
         (typically from `async with another_db.transaction(): ...`) so
@@ -425,7 +424,7 @@ class _Writing:
             stmt = self._build_upsert(conflict_target)
             # In a SAVEPOINT: failing on its 3rd row, the batch left the first
             # two in the transaction, committed if the caller handled the
-            # error (the 0.23.1 audit, C7).
+            # error.
             raw = _raw_conn(conn)
             dbapi = raw.connection.dbapi_connection
 
@@ -501,7 +500,7 @@ class _Writing:
                     # Not a bad item: SQLite ended the whole transaction (a
                     # full disk), and with it the items "saved" so far. Going
                     # on committed each next one by itself, and the count
-                    # included rows no longer there (the 0.23.1 audit, A6).
+                    # included rows no longer there.
                     if not _in_transaction(c.connection.dbapi_connection):
                         raise
                     logger.warning(f"save_each skipped item: {e}")
@@ -604,8 +603,8 @@ class _Writing:
         for v in values.values():
             if isinstance(v, ClauseElement):
                 # An SQL expression, `n=db.col("n") + 1`: no value to bind, so
-                # not the compiled statement, which failed binding it (the
-                # audit of 0.27.0). `update_many` builds it; one row, by its key.
+                # not the compiled statement, which failed binding it.
+                # `update_many` builds it; one row, by its key.
                 key = {self._pk_column().name: record_id}
                 return (await self.update_many(values, conn=conn, **key)) > 0
         self._check_enums(values)
