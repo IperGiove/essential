@@ -6,13 +6,31 @@ functions, so no per-function decorators are needed. Function-scoped
 event loops match the per-loop registry semantics relied upon by
 `test_cross_loop.py` and the cross-loop assertions in `test_db_advanced.py`.
 """
+import types
 from pathlib import Path
 
 import pytest
 import pytest_asyncio
 
+import esuls.db_cli as db_cli
+from esuls._db import PARTS
 from esuls.db_cli import AsyncDB
 from esuls.tests._common import TestItem
+
+
+class _Everywhere(types.ModuleType):
+    """`monkeypatch.setattr(db_cli, name, ...)` in each part that has the name:
+    the tests need not know where a thing is defined, nor who imports it."""
+
+    def __setattr__(self, name, value):
+        parts = [part for part in PARTS if name in vars(part)]
+        if not parts:
+            super().__setattr__(name, value)
+        for part in parts:
+            setattr(part, name, value)
+
+
+db_cli.__class__ = _Everywhere
 
 
 @pytest.fixture

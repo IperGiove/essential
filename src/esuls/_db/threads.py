@@ -1,0 +1,218 @@
+"""Work off the event loop: a file's writer thread, a thread of its own for a job
+that may take long, waiting for either to the end, and the steps given to the loop
+by long runs of inline calls.
+"""
+import asyncio
+import concurrent.futures
+import contextlib
+import contextvars
+import functools
+import queue
+import threading
+from time import monotonic
+from typing import Any, Callable, Optional, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .block import _TransactionConn
+
+
+async def _a_step(conn: "Optional[_TransactionConn]" = None) -> None:
+    _yielded.t = monotonic()
+    await asyncio.sleep(0)
+    if conn is not None:
+        await conn.free()
+
+
+# How long inline work may keep the event loop before giving it a step
+# (`AsyncDB._ensure_engines`), and when it last did.
+_YIELD_EVERY = 0.010
+class _YieldClock(threading.local):
+    """When this thread's loop last got a step from `_ensure_engines`. One per
+    process let a loop in another thread reset it: this one then stopped
+    yielding, 140 ms stalls (found re-running the audit on 0.27.0)."""
+    t = 0.0
+
+
+_yielded = _YieldClock()
+
+
+def _wake(fut: "Optional[asyncio.Future]") -> None:
+    if fut is not None and not fut.done():
+        fut.set_result(None)
+
+
+async def _own_thread_to_the_end(fn, *args):
+    """`fn(*args)` in a thread of its own (`_in_own_thread`), where a
+    cancellation waits for the thread first: for work on a connection, or for
+    one that waits for the disk."""
+    fut = _in_own_thread(fn, *args)
+    if await _wait_out(fut):
+        fut.exception()                 # retrieved: the cancellation wins
+        raise asyncio.CancelledError()
+    return fut.result()
+
+
+async def _in_thread_to_the_end(fn, *args):
+    """`asyncio.to_thread`, where a cancellation waits for the thread first.
+
+    For work on a connection that goes back to the pool afterwards: a
+    cancelled `stream()` gave it back while the thread still read on it, and
+    the next readers got its old snapshot (found re-running the audit on
+    0.27.0)."""
+    fut = asyncio.get_running_loop().run_in_executor(None, functools.partial(fn, *args))
+    if await _wait_out(fut):
+        if not fut.cancelled():
+            fut.exception()             # retrieved: the cancellation wins
+        raise asyncio.CancelledError()
+    return fut.result()
+
+
+async def _wait_out(fut: "asyncio.Future") -> bool:
+    """Wait for `fut` even if the caller is cancelled meanwhile.
+
+    For work running in a thread on the writer connection: the thread cannot
+    be stopped, and releasing the write lock while it still runs would hand
+    the connection to a second writer mid-transaction. Returns True if a
+    cancellation arrived; the caller re-raises it once `fut` is done.
+    """
+    cancelled = False
+    while not fut.done():
+        try:
+            await asyncio.wait((fut,))
+        except asyncio.CancelledError:
+            cancelled = True
+    return cancelled
+
+
+# How long a `_WriterThread` stays without work before it ends by itself.
+_WRITER_THREAD_IDLE = 1.0
+
+
+async def _when_the_loop_ends(call: Callable[[], None]):
+    """Started once and left there: `asyncio.run()` closes the async generators
+    still open when it is over, after the last task and before it returns."""
+    try:
+        yield
+    finally:
+        call()
+
+
+class _WriterThread:
+    """Runs what takes the writer connection off the loop: durable COMMITs,
+    batches, scans. One per file and event loop, like the `_WriteLock` its
+    callers hold, so it never has more than one job.
+
+    Not `asyncio.to_thread`: a COMMIT without its fsync takes less than handing
+    it to a pool and back, and it is all time under the write lock. A thread
+    that already waits for the next job costs half of that: measured, one more
+    durable trade in five. Nor does it queue behind the pool's long reads with
+    the file locked.
+
+    The thread starts with the first job and ends with the loop, with `close()`
+    or when it has been idle for a while. Leaving an idle one behind would make
+    a later `os.fork()` in this process unsafe.
+    """
+    __slots__ = ("_jobs", "_guard", "_thread", "_loop_end", "_name")
+
+    def __init__(self, name: str = "esuls-writer"):
+        self._name = name
+        self._jobs: "queue.SimpleQueue" = queue.SimpleQueue()
+        self._guard = threading.Lock()
+        self._thread: "Optional[threading.Thread]" = None
+        self._loop_end = None
+
+    def submit(self, fn: Callable[[], Any]) -> "asyncio.Future":
+        """Hand over `fn`, which runs in the caller's context, as `to_thread`
+        does; the future has its outcome."""
+        loop = asyncio.get_running_loop()
+        if self._loop_end is None:
+            self._loop_end = _when_the_loop_ends(self.stop)
+            with contextlib.suppress(StopIteration):
+                self._loop_end.asend(None).send(None)       # up to its `yield`
+        fut = loop.create_future()
+        with self._guard:
+            if self._thread is None:
+                # Daemon: idle, it must not hold up the interpreter's exit.
+                thread = threading.Thread(
+                    target=self._work, name=self._name, daemon=True,
+                )
+                thread.start()
+                self._thread = thread
+            self._jobs.put((loop, fut, functools.partial(contextvars.copy_context().run, fn)))
+        return fut
+
+    async def run(self, fn: Callable[[], Any]) -> Any:
+        """`fn()` in the thread, waited for to its end even by a cancelled caller:
+        for why, see `_wait_out`."""
+        fut = self.submit(fn)
+        try:
+            return await fut
+        except asyncio.CancelledError:
+            # The future was cancelled with its caller, the job cannot be. The
+            # next one starts when it is over.
+            await _wait_out(self.submit(lambda: None))
+            raise
+
+    def stop(self) -> None:
+        """End the thread, after the job it may be running."""
+        with self._guard:
+            thread, self._thread = self._thread, None
+            if thread is None:
+                return
+            self._jobs.put(None)
+        thread.join()
+
+    def _work(self) -> None:
+        # No local names for the job: they would keep it, the loop and the
+        # engine alive for as long as the thread is idle.
+        while self._do_next():
+            pass
+
+    def _do_next(self) -> bool:
+        try:
+            job = self._jobs.get(timeout=_WRITER_THREAD_IDLE)
+        except queue.Empty:
+            with self._guard:
+                if not self._jobs.empty():
+                    return True         # it arrived just now
+                self._thread = None
+                return False
+        if job is None:
+            return False
+        loop, fut, fn = job
+        result = error = None
+        try:
+            result = fn()
+        except BaseException as e:
+            error = e
+
+        def _tell() -> None:
+            if fut.done():              # its caller was cancelled
+                return
+            if error is not None:
+                fut.set_exception(error)
+            else:
+                fut.set_result(result)
+
+        with contextlib.suppress(RuntimeError):     # the loop is closed
+            loop.call_soon_threadsafe(_tell)
+        return True
+
+
+def _in_own_thread(fn, *args) -> "asyncio.Future":
+    """Run `fn` in a thread that ends with it.
+
+    Not in the loop's shared pool: a checkpoint could wait there, holding the
+    write lock, for a full-table read to free a thread. Nor in a pool of its
+    own, whose idle threads outlive the loop and make a later `os.fork()` unsafe.
+    """
+    done: "concurrent.futures.Future" = concurrent.futures.Future()
+
+    def _run() -> None:
+        try:
+            done.set_result(fn(*args))
+        except BaseException as e:
+            done.set_exception(e)
+
+    threading.Thread(target=_run, name="esuls-checkpoint").start()
+    return asyncio.wrap_future(done)
