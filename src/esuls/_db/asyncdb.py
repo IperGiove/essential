@@ -1,7 +1,6 @@
 """`AsyncDB`, put together.
 """
 import asyncio
-import weakref
 from dataclasses import fields, is_dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Generic, Optional, Type, Union
@@ -11,7 +10,7 @@ from sqlalchemy import bindparam, select
 from sqlalchemy.engine import Engine
 
 from .common import _validate_identifier
-from .state import _db_state_guard, _gone_paths, _objects_by_path, _sweep_files
+from .files import _file_at
 from .values import (
     _DecimalDecorator, _EnumDecorator, _UTCDateTimeDecorator, _UUIDDecorator,
     _init_takes,
@@ -101,12 +100,9 @@ class AsyncDB(
             )
         self.db_path = Path(db_path).expanduser().resolve()
         self._path_str = str(self.db_path)
-        _sweep_files()
-        with _db_state_guard:
-            _objects_by_path[self._path_str] = _objects_by_path.get(self._path_str, 0) + 1
-        weakref.finalize(self, _gone_paths.append, self._path_str)
+        self._file = _file_at(self._path_str)
         if synchronous is not None:
-            _declare_synchronous(self._path_str, synchronous)
+            _declare_synchronous(self._file, synchronous)
         self.schema_class = schema_class
         self.table_name = _validate_identifier(table_name)
         self.strict_schema = strict_schema
@@ -145,14 +141,13 @@ class AsyncDB(
         # or the same with strict_schema, found the table "ready" and was
         # never checked against it (the audit of 0.30.0).
         self._last_moves = _UNKNOWN_MOVES
-        self._db_key = (f"{self.db_path}:{self.table_name}:{_class_number(schema_class)}"
-                        f"{':strict' if strict_schema else ''}")
+        self._db_key = (self.table_name, _class_number(schema_class), strict_schema)
 
         # Build the SQLA Table synchronously — pure-Python, no I/O. The
         # MetaData is shared with every other AsyncDB on this file so that a
         # `foreign_key` can find the table it points at (see `_shared_table`).
         self._metadata, self._table = _shared_table(
-            self.db_path, self.table_name, schema_class
+            self._file, self.table_name, schema_class
         )
         # Engines + schema flag cached on the instance: every call used to walk
         # a WeakKeyDictionary keyed on the running loop and a dict keyed on the

@@ -108,7 +108,7 @@ async def _until(condition, seconds=3.0):
 
 
 def _lock(db):
-    return db_cli._write_lock(db_cli._db_loop_state(), str(db.db_path))
+    return db_cli._write_lock(db_cli._db_loop_state(), db._file)
 
 
 async def _lingered():
@@ -306,7 +306,7 @@ async def test_the_turn_ends_when_whoever_it_was_kept_for_is_cancelled(db, monke
     """Released with a writer waiting, so kept; and that writer never runs."""
     monkeypatch.setattr(db_cli, "_TURN_SECONDS", 60.0)
     lock = _lock(db)
-    writer, _ = db_cli._get_engines(db.db_path)
+    writer, _ = db_cli._get_engines(db._file)
 
     async def _through_the_lock():
         return asyncio.create_task(lock.acquire())
@@ -526,7 +526,7 @@ async def test_the_others_moved_on_and_it_follows(db, other, monkeypatch):
     # In its turn of generation 1, it finds the file locked by one in 2.
     monkeypatch.setattr(db_cli, "_TURN_SECONDS", 60.0)
     gen2 = _generation(2)
-    lock, (writer, _) = _lock(db), db_cli._get_engines(db.db_path)
+    lock, (writer, _) = _lock(db), db_cli._get_engines(db._file)
     async with lock:
         assert lock.turn.take(writer) and lock.turn.gen.number == 1
     holder = sqlite3.connect(db.db_path, isolation_level=None, check_same_thread=False)

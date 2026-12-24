@@ -162,8 +162,8 @@ class _Writing:
 
     def _moves(self) -> _Moves:
         if self._last_moves.stale:
-            self._last_moves = _moves(self._shared_read_dbapi(_get_engines(self.db_path)[1]),
-                                      self._path_str, self.table_name)
+            self._last_moves = _moves(self._shared_read_dbapi(_get_engines(self._file)[1]),
+                                      self._file, self.table_name)
         return self._last_moves
 
     def _is_long_delete(self, record_id, conn: "Optional[ConnLike]" = None) -> bool:
@@ -174,7 +174,7 @@ class _Writing:
         if not moves.probes:
             return True
         if conn is None:
-            dbapi = self._shared_read_dbapi(_get_engines(self.db_path)[1])
+            dbapi = self._shared_read_dbapi(_get_engines(self._file)[1])
         else:                           # which sees what the block has written
             dbapi = getattr(conn, "_dbapi", None) or _raw_conn(conn).connection.dbapi_connection
         stmt = self._fast_delete(self._writer_dialect())
@@ -206,7 +206,7 @@ class _Writing:
             queue = state["queues"][key] = _WriteQueue()
             lock.pending = queue.pending
         if queue.task is None and not queue.pending and not lock.locked() and not long:
-            result = _try_inline_write(self.db_path, lock, stmt, params)
+            result = _try_inline_write(lock, stmt, params)
             if result is not _NOT_NOW:
                 return result
         elif lock.locked():
@@ -215,11 +215,11 @@ class _Writing:
         fut = loop.create_future()
         queue.pending.append((stmt, params, fut, loop.time() + _WRITE_LOCK_TIMEOUT, long))
         if queue.task is None or queue.task.done():
-            queue.task = _started(loop, _drain_writes(queue, self.db_path, lock))
+            queue.task = _started(loop, _drain_writes(queue, lock))
         return await fut
 
     def _writer_dialect(self):
-        return (self._engines or _get_engines(self.db_path))[0].dialect
+        return (self._engines or _get_engines(self._file))[0].dialect
 
     def _fast_stmt(self, key: tuple, build, dialect, column_keys=None) -> _FastStmt:
         """The compiled statement for `key`, compiling it on first use."""

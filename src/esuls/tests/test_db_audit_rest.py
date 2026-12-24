@@ -210,10 +210,10 @@ def _disk_timeline(monkeypatch):
     events, t0 = [], time.perf_counter()
     real_fsync, real_inline = db_cli._fsync_wal, db_cli._inline_write
 
-    def fsync(path, sync_dir):
+    def fsync(opened, sync_dir):
         start = time.perf_counter()
         try:
-            return real_fsync(path, sync_dir)
+            return real_fsync(opened, sync_dir)
         finally:
             events.append((start - t0, "fsync of the WAL", time.perf_counter() - start))
 

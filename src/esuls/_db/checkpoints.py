@@ -4,7 +4,6 @@ in a thread.
 import asyncio
 import sqlite3
 import threading
-from pathlib import Path
 from time import monotonic
 from typing import Optional, TYPE_CHECKING
 
@@ -12,18 +11,18 @@ from loguru import logger
 
 from .errors import _io_error
 from .threads import _in_own_thread, _wait_out
-from .state import _db_loop_state, _db_state_guard, _engines_by_path
+from .state import _db_loop_state
 from .connections import (
     _CHECKPOINT_FRAMES, _WRITE_LOCK_TIMEOUT, _needs_shared_fsync, _rollback_quietly,
     _writer_dbapi,
 )
 from .fsync import (
-    _SLOW_DISK, _disk_fast, _flushing, _fsync_failed, _fsync_wal, _note_fsync_time,
-    _wrote_much,
+    _SLOW_DISK, _fsync_wal, _note_fsync_time,
 )
 from .locks import _begin_immediate, _write_lock
 
 if TYPE_CHECKING:
+    from .files import _File, _Opened
     from .locks import _WriteLock
 
 
@@ -98,9 +97,6 @@ class _WalSync:
         return self.thread is not None and self.thread.is_alive()
 
 
-_wal_syncs: "dict[str, _WalSync]" = {}
-
-
 def _wal_salts_at(path: str, frame: int) -> Optional[bytes]:
     """The salts of the current WAL if it has reached `frame` pages, else None."""
     salts, (reached,) = _wal_reaches(path, frame)
@@ -135,47 +131,45 @@ def _wal_reaches(path: str, *frames: int) -> "tuple[Optional[bytes], list[bool]]
         return None, [False] * len(frames)      # no WAL
 
 
-def _sync_wal(sync: _WalSync, path: str, salts: bytes, pages: int) -> None:
+def _sync_wal(opened: "_Opened", salts: bytes, pages: int) -> None:
     """In a thread: put the WAL on disk, at least its first `pages` pages.
 
     Best effort, as the checkpoint is, which fsyncs the WAL again. A failure is
     tried again at the next look.
     """
-    t0 = _flushing[path] = monotonic()
+    sync = opened.wal_sync
+    t0 = opened.flushing = monotonic()
     try:
-        _fsync_wal(path, sync.done[0] is None)
+        _fsync_wal(opened, sync.done[0] is None)
         sync.done = (salts, pages)
     except Exception as e:
-        logger.debug(f"background fsync of {path}-wal failed: {e}")
+        logger.debug(f"background fsync of {opened.path}-wal failed: {e}")
     finally:
-        _flushing.pop(path, None)
+        opened.flushing = None
         took = monotonic() - t0
-        _note_fsync_time(path, took)
-        if took > _SLOW_DISK:
-            _disk_fast.discard(path)
-        else:
-            _disk_fast.add(path)
+        _note_fsync_time(opened, took)
+        opened.disk_fast = took <= _SLOW_DISK
 
 
-def _start_sync(sync: _WalSync, path: str, salts: bytes, pages: int) -> None:
+def _start_sync(opened: "_Opened", salts: bytes, pages: int) -> None:
     """Start `_sync_wal` for a WAL that has reached `pages` pages, or more.
 
     A thread of its own, for the reasons in `_in_own_thread`, and not a task:
     `for x in xs: await db.save(x)` never gives the loop back to start one.
     """
-    while _wal_salts_at(path, pages + _SYNC_FRAMES) == salts:
+    while _wal_salts_at(opened.path, pages + _SYNC_FRAMES) == salts:
         pages += _SYNC_FRAMES
     thread = threading.Thread(
-        target=_sync_wal, args=(sync, path, salts, pages), name="esuls-wal-sync",
+        target=_sync_wal, args=(opened, salts, pages), name="esuls-wal-sync",
     )
     try:
         thread.start()
     except RuntimeError:
         return                          # the interpreter is exiting
-    sync.thread = thread
+    opened.wal_sync.thread = thread
 
 
-def _after_commit(db_path: Path, dbapi) -> None:
+def _after_commit(file: "_File", dbapi) -> None:
     """Start a background checkpoint, or an fsync of the WAL, if the commits so
     far made it long enough.
 
@@ -187,25 +181,23 @@ def _after_commit(db_path: Path, dbapi) -> None:
     except sqlite3.Error:
         return                          # closed under us by another AsyncDB's `close()`
     checkpoints = _db_loop_state()["checkpoints"]
-    key = str(db_path)
+    key, opened = file.path, file.opened
     cp = checkpoints.get(key)
     if cp is None:
         cp = checkpoints[key] = _Checkpoints()
-    if cp.rows is not None and 0 <= rows - cp.rows < _LOOK_EVERY and key not in _wrote_much:
+    if cp.rows is not None and 0 <= rows - cp.rows < _LOOK_EVERY and not opened.wrote_much:
         return
     cp.rows = rows
-    _wrote_much.discard(key)
-    sync = _wal_syncs.get(key)
-    if sync is None:
-        sync = _wal_syncs[key] = _WalSync()
+    opened.wrote_much = False
+    sync = opened.wal_sync
     synced_salts, synced = sync.done
     salts, (long, unsynced, unsynced_new) = _wal_reaches(
         key, _CHECKPOINT_FRAMES, synced + _SYNC_FRAMES, _SYNC_FRAMES,
     )
     if salts != synced_salts:           # the WAL has started over since
         synced, unsynced = 0, unsynced_new
-    if unsynced and not sync.running() and not _needs_shared_fsync(db_path):
-        _start_sync(sync, key, salts, synced + _SYNC_FRAMES)
+    if unsynced and not sync.running() and not _needs_shared_fsync(file):
+        _start_sync(opened, salts, synced + _SYNC_FRAMES)
     if not long or (cp.task is not None and not cp.task.done()):
         return
     # The same WAL the last checkpoint left: a reader on an old snapshot keeps
@@ -217,7 +209,7 @@ def _after_commit(db_path: Path, dbapi) -> None:
     # inside the write that is ending, whose lock it took for its own; and its
     # transaction on the shared writer met another loop's (the audit of 0.30.0:
     # transactions of the other loop committed in part).
-    cp.task = asyncio.Task(_run_checkpoint(cp, db_path), loop=asyncio.get_running_loop())
+    cp.task = asyncio.Task(_run_checkpoint(cp, file), loop=asyncio.get_running_loop())
 
 
 def _checkpoint_file(path: str, writer=None) -> "tuple[Optional[bytes], int]":
@@ -284,7 +276,7 @@ def _restart_wal(dbapi) -> bool:
         return False
 
 
-async def _run_checkpoint(cp: _Checkpoints, db_path: Path) -> None:
+async def _run_checkpoint(cp: _Checkpoints, file: "_File") -> None:
     """One checkpoint, in a thread, while this task holds the write lock.
 
     Both write locks: the asyncio one for this loop's writers, and an empty
@@ -293,18 +285,17 @@ async def _run_checkpoint(cp: _Checkpoints, db_path: Path) -> None:
     transaction. Best effort: whatever goes wrong, the next commits try again.
     """
     state = _db_loop_state()
-    key = str(db_path)
+    key = file.path
     loop = asyncio.get_running_loop()
-    lock = _write_lock(state, key)
+    lock = _write_lock(state, file)
     try:
         async with lock:
-            with _db_state_guard:
-                pair = _engines_by_path.get(key)
+            pair = file.opened.engines
             if pair is None:
                 return                  # closed meanwhile, and `close()` checkpoints
             dbapi = _writer_dbapi(pair[0])
             await _begin_immediate(
-                db_path, pair[0], dbapi, loop.time() + _WRITE_LOCK_TIMEOUT
+                file, pair[0], dbapi, loop.time() + _WRITE_LOCK_TIMEOUT
             )
             try:
                 fut = _in_own_thread(_checkpoint_and_end, key, dbapi, lock)
@@ -321,7 +312,7 @@ async def _run_checkpoint(cp: _Checkpoints, db_path: Path) -> None:
             # SQLite fsyncs the WAL before a checkpoint: an I/O error there
             # is an fsync that failed, and was then seen by no esuls round
             # (found re-running the audit on 0.27.0).
-            _fsync_failed.setdefault(key, e)
+            file.fsync_failed = file.fsync_failed or e
             logger.error(f"checkpoint of {key} failed: {e}")
         else:
             logger.debug(f"background checkpoint of {key} skipped: {e}")

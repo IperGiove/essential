@@ -31,9 +31,9 @@ from sqlalchemy import event, text
 import esuls.db_cli as db_cli
 from esuls.db_cli import (
     AsyncDB, BaseModel, IdModel, IntIdModel, TimestampedIntModel,
-    TimestampedModel, _db_state_by_loop, _engines_by_path, _initialized_dbs,
-    discover_migrations, utcnow,
+    TimestampedModel, discover_migrations, utcnow,
 )
+from esuls.tests._common import as_after_a_restart
 
 
 # ────────────────────────────────────────────────────────────────────────
@@ -352,7 +352,7 @@ async def test_no_silent_schema_drift_recovery(temp_db):
     c.close()
 
     # Force schema re-init in this loop so the AsyncDB rebuilds engines.
-    _initialized_dbs.clear()
+    as_after_a_restart()
 
     db2 = AsyncDB(temp_db, "items", _WithOptBytes)
     try:
@@ -469,7 +469,7 @@ async def test_drift_warning_on_required_retrofit(temp_db):
         await db1.close()
 
     # Force schema re-init in this loop.
-    _initialized_dbs.clear()
+    as_after_a_restart()
 
     captured: list[str] = []
     sink_id = logger.add(captured.append, level="WARNING")
@@ -496,7 +496,7 @@ async def test_strict_schema_raises_on_drift(temp_db):
     finally:
         await db1.close()
 
-    _initialized_dbs.clear()
+    as_after_a_restart()
 
     db2 = AsyncDB(temp_db, "items", _V2, strict_schema=True)
     try:
@@ -1289,7 +1289,7 @@ async def test_list_migrations_reports_applied_status(tmp_path):
         "async def upgrade(conn):\n"
         "    await conn.execute(text('CREATE TABLE side (id INT)'))\n"
     )
-    _initialized_dbs.clear()
+    as_after_a_restart()
 
     db2 = AsyncDB(db_path, "items", _SimpleRow)
     try:
@@ -1412,7 +1412,7 @@ async def test_strict_schema_false_permits_drift_with_warning(temp_db):
     finally:
         await db1.close()
 
-    _initialized_dbs.clear()
+    as_after_a_restart()
 
     captured: list[str] = []
     sink_id = _logger.add(captured.append, level="WARNING")
@@ -1756,7 +1756,7 @@ async def test_schema_init_atomically_with_caller_transaction(tmp_path):
         await bootstrap.close()
 
     # Re-init state so these AsyncDBs run their schema init fresh.
-    _initialized_dbs.clear()
+    as_after_a_restart()
 
     db_o = AsyncDB(p, "orders", _OrderRow)
     # db_i has NEVER been initialised in this loop. Its schema doesn't exist.

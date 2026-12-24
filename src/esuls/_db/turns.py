@@ -17,6 +17,7 @@ from sqlalchemy.engine import Engine
 from .threads import _wake
 
 if TYPE_CHECKING:
+    from .files import _File
     from .locks import _WriteLock
 
 
@@ -142,9 +143,6 @@ if _TURNS:
     _TAKE_TURN, _FREE_TURN = _generation(0).take_turn, _generation(0).free_turn
     _TAKE_NEXT, _FREE_NEXT = _generation(0).take_next, _generation(0).free_next
 
-# The newest generation this process has queued in, per file.
-_turn_generations: "dict[str, int]" = {}
-
 # Every descriptor of a -wal the queue has open. A forked child closes its
 # copies: one left open would keep the turn of a parent that died taken.
 # Reentrant: the garbage collector may close one (`_Turn._close`) in a thread
@@ -184,13 +182,13 @@ class _Place:
     the thread closes as soon as it wakes. Until then the next one of this
     process to queue takes it over (`_place_given_up`).
     """
-    __slots__ = ("path", "fd", "gen", "loop", "future", "arrived", "mutex", "answered",
+    __slots__ = ("file", "fd", "gen", "loop", "future", "arrived", "mutex", "answered",
                  "has_next", "next_since", "got", "dropped", "over", "born", "looked",
                  "suspect", "next_try", "tries")
 
-    def __init__(self, path: str, fd: int, gen: _Generation, loop,
+    def __init__(self, file: "_File", fd: int, gen: _Generation, loop,
                  arrived: "Callable[[_Place], None]"):
-        self.path, self.fd, self.gen = path, fd, gen
+        self.file, self.fd, self.gen = file, fd, gen
         self.mutex = threading.Lock()
         self.answered = threading.Event()
         self.has_next = self.got = self.dropped = False
@@ -211,7 +209,7 @@ class _Place:
             if not self.dropped or self.fd is None or self.got or self.over:
                 return False
             try:
-                wal, mine = os.stat(self.path + "-wal"), os.fstat(self.fd)
+                wal, mine = os.stat(self.file.path + "-wal"), os.fstat(self.fd)
                 if (wal.st_dev, wal.st_ino) != (mine.st_dev, mine.st_ino):
                     return False        # of a database since replaced
                 if self.has_next:       # let go by `drop()`
@@ -227,11 +225,9 @@ class _Place:
         fd, self.fd = self.fd, None
         if fd is not None:
             _close_turn_fd(fd)
-        if self.path in _given_up:
+        if self.file.given_up:
             with _turn_fds_guard:
-                left = [p for p in _given_up.pop(self.path, ()) if p.fd is not None]
-                if left:
-                    _given_up[self.path] = left
+                self.file.given_up = [p for p in self.file.given_up if p.fd is not None]
 
     def next_look(self, now: float) -> float:
         if not self.looked:
@@ -254,20 +250,14 @@ class _Place:
                 return
         with _turn_fds_guard:
             if self.fd is not None:     # its thread may just have woken
-                _given_up.setdefault(self.path, []).append(self)
+                self.file.given_up.append(self)
 
 
-# Places given up whose thread was still asleep, by file. Behind a process
-# stopped inside a transaction every `asyncio.run(db.save())` that timed out
-# left one more thread and descriptor (the audit of 0.30.0).
-_given_up: "dict[str, list[_Place]]" = {}
-
-
-def _place_given_up(path: str, gen: _Generation, loop, arrived) -> Optional[_Place]:
-    if path not in _given_up:
+def _place_given_up(file: "_File", gen: _Generation, loop, arrived) -> Optional[_Place]:
+    if not file.given_up:
         return None
     with _turn_fds_guard:
-        places = _given_up.pop(path, [])
+        places, file.given_up = file.given_up, []
     found = None
     kept = []
     for place in places:
@@ -276,9 +266,7 @@ def _place_given_up(path: str, gen: _Generation, loop, arrived) -> Optional[_Pla
         elif place.fd is not None:
             kept.append(place)
     with _turn_fds_guard:
-        kept = [place for place in kept if place.fd is not None]
-        if kept:
-            _given_up.setdefault(path, []).extend(kept)
+        file.given_up += [place for place in kept if place.fd is not None]
     return found
 
 
@@ -338,14 +326,14 @@ class _Turn:
 
     Every method runs on the loop; the waiting happens in `_line_up`.
     """
-    __slots__ = ("path", "fd", "gen", "held", "holder", "since", "place", "missed",
+    __slots__ = ("file", "fd", "gen", "held", "holder", "since", "place", "missed",
                  "passed", "_free",
                  "_writer", "_close", "_let_go", "__weakref__")
 
-    def __init__(self, path: str):
-        self.path = path
+    def __init__(self, file: "_File"):
+        self.file = file
         self.fd: Optional[int] = None
-        self.gen = _generation(_turn_generations.get(path, 0)) if _TURNS else None
+        self.gen = _generation(file.generation) if _TURNS else None
         self.held = False
         # The descriptor that holds the turn: `fd`, or the one of the `_Place`
         # it came to, and how to let it go.
@@ -368,7 +356,7 @@ class _Turn:
     def _open(self, writer: Engine) -> None:
         """(Re)open the -wal. It lives as long as the writer's connection does."""
         self.close()
-        fd = _open_turn_fd(self.path)
+        fd = _open_turn_fd(self.file.path)
         if fd is None:
             return
         self.fd = fd
@@ -439,12 +427,12 @@ class _Turn:
         place = self.place
         if place is None:
             arrived = functools.partial(self._arrived, lock)
-            place = self.place = _place_given_up(self.path, self.gen, loop, arrived)
+            place = self.place = _place_given_up(self.file, self.gen, loop, arrived)
         if place is None:
-            fd = _open_turn_fd(self.path)
+            fd = _open_turn_fd(self.file.path)
             if fd is None:
                 return False
-            place = self.place = _Place(self.path, fd, self.gen, loop, arrived)
+            place = self.place = _Place(self.file, fd, self.gen, loop, arrived)
             try:
                 # Daemon: it sleeps in the kernel until another process is
                 # done, and this one must be able to exit meanwhile.
@@ -455,7 +443,7 @@ class _Turn:
                 # No more threads, or memory. Left there, a place nobody waits
                 # in was waited for by every later write, 30 s each (the audit
                 # of 0.30.0).
-                logger.debug(f"no queue on {self.path}: {e}")
+                logger.debug(f"no queue on {self.file.path}: {e}")
                 self.place = None
                 with place.mutex:
                     place.close()
@@ -518,7 +506,7 @@ class _Turn:
                 place.suspect += 1
                 return _WAIT            # confirmed or not by the next looks
             logger.debug(
-                f"queue on {self.path}, generation {self.gen.number}: the next in "
+                f"queue on {self.file.path}, generation {self.gen.number}: the next in "
                 f"line does not take the turn"
             )
             self.move()
@@ -565,9 +553,9 @@ class _Turn:
         number = max(self.gen.number + 1, number or 0)
         self.gen = _generation(number)
         self.since = 0.0
-        if _turn_generations.get(self.path, 0) < number:
-            _turn_generations[self.path] = number
-            logger.debug(f"queue on {self.path}: generation {number}")
+        if self.file.generation < number:
+            self.file.generation = number
+            logger.debug(f"queue on {self.file.path}: generation {number}")
 
     def newer(self) -> bool:
         """With the turn, and the file locked: do the others queue in a newer

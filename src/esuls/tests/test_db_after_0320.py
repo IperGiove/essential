@@ -227,10 +227,9 @@ async def test_a_delete_once_a_child_table_is_gone(family):
 async def test_what_is_known_of_a_file_goes_with_it(family):
     parents, raw = family
     assert await parents.delete("p00000")
-    path = parents._path_str
-    assert any(key[0] == path for key in db_cli._moved)
+    known = parents._file.opened.moves["parents"]
     await parents.close()
-    assert not any(key[0] == path for key in db_cli._moved)
+    assert known.stale and not parents._file.opened.moves
 
 
 # ─── CHECKs and defaults ─────────────────────────────────────────────────
@@ -250,8 +249,7 @@ async def _starts(path, model, times=3, **options):
         jobs = AsyncDB(path, "jobs", model, **options)
         await jobs.count()
         await jobs.close()
-        with db_cli._db_state_guard:
-            db_cli._initialized_dbs.discard(jobs._db_key)
+        assert not jobs._file.opened.ready
         found.append(_live_checks(path))
     return found
 
@@ -313,7 +311,7 @@ async def test_a_default_that_is_a_bare_word(tmp_path):
 async def test_a_writer_that_finds_the_file_locked_goes_on_looking_at_the_queue(db):
     """The others may move to a newer generation at any time meanwhile."""
     path = db._path_str
-    lock = db_cli._write_lock(db_cli._db_loop_state(), path)
+    lock = db_cli._write_lock(db_cli._db_loop_state(), db._file)
     raw = sqlite3.connect(path, isolation_level=None)
     raw.execute("BEGIN IMMEDIATE")
     task = asyncio.create_task(db.save(_Row(id="a"), skip_errors=False))

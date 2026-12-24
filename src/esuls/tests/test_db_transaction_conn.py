@@ -194,7 +194,7 @@ async def test_a_failed_commit_is_reported_and_undone(db):
 async def test_a_transaction_sqlite_gave_up_is_never_confirmed(db, through_sqlalchemy):
     """On a full disk SQLite rolls the whole transaction back by itself. Neither
     the writes before nor those after may look committed."""
-    writer, _ = db_cli._get_engines(db.db_path)
+    writer, _ = db_cli._get_engines(db._file)
     dbapi = db_cli._writer_dbapi(writer)
     pages = dbapi.execute("PRAGMA page_count").fetchone()[0]
     dbapi.execute(f"PRAGMA max_page_count={pages + 4}")

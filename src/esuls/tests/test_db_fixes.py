@@ -15,8 +15,7 @@ from esuls.db_cli import (
     AsyncDB,
     BaseModel,
     _db_state_by_loop,
-    _engines_by_path,
-    _initialized_dbs,
+    _file_at,
     _is_sqlite_busy,
     _is_stale_connection,
     _validate_identifier,
@@ -336,26 +335,26 @@ async def test_connection_pooling(temp_db):
     # First operation creates the engine pair
     await db.save(TestItem(name="first", value=1))
     state = _db_state_by_loop[asyncio.get_running_loop()]
-    pair1 = _engines_by_path[key]
+    pair1 = _file_at(key).opened.engines
     assert pair1 is not None
 
     # Subsequent operations reuse the same engines
     await db.find()
-    assert _engines_by_path[key] is pair1, "engines should be reused"
+    assert _file_at(key).opened.engines is pair1, "engines should be reused"
 
     await db.count()
-    assert _engines_by_path[key] is pair1
+    assert _file_at(key).opened.engines is pair1
 
     await db.save(TestItem(name="second", value=2))
-    assert _engines_by_path[key] is pair1
+    assert _file_at(key).opened.engines is pair1
 
     # Explicit close clears the cache
     await db.close()
-    assert key not in _engines_by_path
+    assert _file_at(key).opened.engines is None
 
     # Next operation creates a fresh engine pair
     await db.find()
-    pair2 = _engines_by_path[key]
+    pair2 = _file_at(key).opened.engines
     assert pair2 is not None and pair2 is not pair1, "fresh engines after close"
 
     await db.close()
@@ -475,7 +474,7 @@ async def test_context_manager(temp_db):
 
     # After __aexit__, the engine pair is no longer in the registry.
     state = _db_state_by_loop[asyncio.get_running_loop()]
-    assert key not in _engines_by_path
+    assert _file_at(key).opened.engines is None
 
     # Should still work when reopened
     async with AsyncDB(temp_db, "items", TestItem) as db:

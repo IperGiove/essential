@@ -12,6 +12,7 @@ import sys
 from dataclasses import dataclass
 from typing import ClassVar
 
+import esuls.db_cli as db_cli
 from esuls.db_cli import BaseModel
 
 
@@ -68,3 +69,9 @@ async def run_test_suite(
     if failed and exit_on_failure:
         sys.exit(1)
     return failed
+
+
+def as_after_a_restart() -> None:
+    """Have every table looked at again at its next use, as a new process does."""
+    for file in list(db_cli._files.values()):
+        file.opened.ready.clear()

@@ -131,7 +131,7 @@ async def test_a_table_prepared_in_a_block_keeps_the_others_out(db, tmp_path, mo
     await first.count()
     await first.close()
     with db_cli._db_state_guard:
-        db_cli._initialized_dbs.discard(first._db_key)
+        first._file.opened.ready.discard(first._db_key)
     order = []
     real = db_cli._settle_old_json
 
@@ -206,7 +206,7 @@ async def test_a_delete_with_many_children_leaves_the_loop(family, jobs):
     assert await parents.delete("p4")
     assert await parents.delete("p5")
     assert not await parents.delete("nobody")
-    assert len(jobs) == 2 or db_cli._commits_off_loop(parents._path_str)
+    assert len(jobs) == 2 or db_cli._commits_off_loop(parents._file)
     assert await children.count() == 199
     assert {r.id for r in await parents.find()} == {"p2", "p6", "p7", "p8"}
 
@@ -214,8 +214,8 @@ async def test_a_delete_with_many_children_leaves_the_loop(family, jobs):
 async def test_what_a_write_moves(family):
     """By an index and by the key: countable. Else long, as far as one can tell."""
     parents, children = family
-    path = parents._path_str
-    raw = sqlite3.connect(path)
+    file = parents._file
+    raw = sqlite3.connect(file.path)
     for name, ddl in {
         "blind": 'x TEXT REFERENCES "blind_p"(id)',                         # no index
         "kept": 'x TEXT PRIMARY KEY REFERENCES "kept_p"(id)',
@@ -232,7 +232,7 @@ async def test_what_a_write_moves(family):
     raw.commit()
 
     def moves(table):
-        m = db_cli._moves(raw, path, table)
+        m = db_cli._moves(raw, file, table)
         return m.deleting, len(m.probes), m.columns
 
     assert moves("parents") == (True, 1, frozenset())
@@ -243,7 +243,7 @@ async def test_what_a_write_moves(family):
     assert moves("deep_p") == (True, 0, frozenset())
     assert moves("tree_p") == (True, 0, frozenset())
     raw.execute("CREATE TRIGGER gone AFTER DELETE ON kept_p BEGIN SELECT 1; END")
-    db_cli._forget_moves(path)
+    db_cli._forget_moves(file)
     assert moves("kept_p") == (True, 0, frozenset())
     raw.close()
 
@@ -321,7 +321,7 @@ def test_writes_given_up_share_a_thread(tmp_path):
 
 
 def _turn_of(db):
-    return db_cli._write_lock(db_cli._db_loop_state(), db._path_str)
+    return db_cli._write_lock(db_cli._db_loop_state(), db._file)
 
 
 async def test_a_queued_save_that_fails_leaves_no_noise(db, monkeypatch):

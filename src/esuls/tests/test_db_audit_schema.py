@@ -203,7 +203,7 @@ async def test_b14_a_foreign_key_the_table_lacks_is_reported(tmp_path, warnings_
     await parent.close()
     await child.close()
     strict = AsyncDB(path, "child", _ChildV2, strict_schema=True)
-    db_cli._initialized_dbs.discard(strict._db_key)
+    strict._file.opened.ready.discard(strict._db_key)
     with pytest.raises(RuntimeError, match="strict_schema"):
         await strict.count()
     await strict.close()

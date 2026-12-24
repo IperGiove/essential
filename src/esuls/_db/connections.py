@@ -5,8 +5,7 @@ import re
 import sqlite3
 import warnings
 import weakref
-from pathlib import Path
-from typing import Optional
+from typing import Optional, TYPE_CHECKING
 
 from loguru import logger
 from sqlalchemy import create_engine, event
@@ -15,8 +14,11 @@ from sqlalchemy.pool import StaticPool
 import sqlalchemy.exc as sa_exc
 
 from .errors import _LOST, _wrap_db_error
-from .state import _db_state_guard, _engines_by_path, _refuse_if_open_in_the_parent
+from .state import _db_state_guard, _refuse_if_open_in_the_parent
 from .values import _register_decimal_sql
+
+if TYPE_CHECKING:
+    from .files import _File
 
 
 # Writer connections inside one of esuls's own transactions, by id(). SQLite
@@ -271,27 +273,25 @@ def _maybe_warn_undisposed_engine(db_path: str, marker: _EngineDisposalMarker) -
     )
 
 
-def _get_engines(db_path: Path) -> tuple[Engine, Engine]:
-    """Return the process-wide (writer, reader) engines for `db_path`.
+def _get_engines(file: "_File") -> tuple[Engine, Engine]:
+    """Return the process-wide (writer, reader) engines of the file.
 
     No active disposal happens from a finalizer — a finalizer triggered at GC
     may run at an arbitrary point. Instead we register a `ResourceWarning`
     finalizer that fires only when the engine was dropped without `close()`,
     surfacing the leak instead of letting it go silent.
     """
-    key = str(db_path)
-    with _db_state_guard:
-        pair = _engines_by_path.get(key)
-        if pair is not None:
-            return pair
-        _refuse_if_open_in_the_parent(key)
+    pair = file.opened.engines
+    if pair is not None:
+        return pair
+    key = file.path
+    _refuse_if_open_in_the_parent(key)
 
     # Built, not parsed: in "sqlite:///shop?1.db" the "?" starts the URL's
     # query, and shop?1.db and shop?2.db were both the file "shop" (the 0.23.1
     # audit, C12).
     url = URL.create("sqlite", database=key)
-    with _db_state_guard:
-        synchronous = _synchronous_by_path.get(key, "NORMAL")
+    synchronous = _synchronous_by_path.get(key, "NORMAL")
     writer = create_engine(
         url,
         poolclass=StaticPool,           # one underlying conn; write lock serialises
@@ -329,22 +329,25 @@ def _get_engines(db_path: Path) -> tuple[Engine, Engine]:
     with _db_state_guard:
         # Another thread may have built the pair while we were: keep theirs and
         # drop ours, so the process never holds two engines for one file.
-        existing = _engines_by_path.get(key)
+        existing = file.opened.engines
         if existing is not None:
             writer.dispose()
             reader.dispose()
             return existing
-        _engines_by_path[key] = (writer, reader)
+        file.opened.engines = (writer, reader)
+        file.keep()
     return writer, reader
 
 
 # PRAGMA synchronous per database FILE, as declared by `AsyncDB(synchronous=)`.
+# Never forgotten: an AsyncDB made later without a mode takes the file's, and a
+# FULL forgotten with the last one would make it NORMAL.
 _synchronous_by_path: "dict[str, str]" = {}
 # What each writer engine was actually built with.
 _writer_synchronous: "weakref.WeakKeyDictionary[Engine, str]" = weakref.WeakKeyDictionary()
 
 
-def _declare_synchronous(key: str, mode: str) -> None:
+def _declare_synchronous(file: "_File", mode: str) -> None:
     """Record `PRAGMA synchronous` for a database file, refusing a conflict.
 
     It is a property of the file's connections, which every AsyncDB on the file
@@ -352,6 +355,7 @@ def _declare_synchronous(key: str, mode: str) -> None:
     first opened, because an open connection is not reconfigured behind the
     back of the code already using it.
     """
+    key = file.path
     with _db_state_guard:
         declared = _synchronous_by_path.get(key)
         if declared is not None and declared != mode:
@@ -359,7 +363,7 @@ def _declare_synchronous(key: str, mode: str) -> None:
                 f"{key}: synchronous={mode!r} conflicts with synchronous="
                 f"{declared!r} declared by another AsyncDB on the same file"
             )
-        pair = _engines_by_path.get(key)
+        pair = file.opened.engines
         if pair is not None and _writer_synchronous.get(pair[0], "NORMAL") != mode:
             raise ValueError(
                 f"{key}: already open with synchronous="
@@ -378,10 +382,9 @@ def _is_durable(writer: Engine) -> bool:
 _shared_fsync_writers: "weakref.WeakSet[Engine]" = weakref.WeakSet()
 
 
-def _needs_shared_fsync(db_path: Path) -> bool:
+def _needs_shared_fsync(file: "_File") -> bool:
     """True when a commit on this file is durable only once `_durability_ticket` completes."""
-    with _db_state_guard:
-        pair = _engines_by_path.get(str(db_path))
+    pair = file.opened.engines
     return pair is not None and pair[0] in _shared_fsync_writers
 
 

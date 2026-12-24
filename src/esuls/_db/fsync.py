@@ -5,9 +5,8 @@ import contextlib
 import functools
 import os
 import threading
-from pathlib import Path
 from time import monotonic
-from typing import Optional
+from typing import Optional, TYPE_CHECKING
 
 from sqlalchemy.engine import Engine
 import sqlalchemy.exc as sa_exc
@@ -15,6 +14,9 @@ import sqlalchemy.exc as sa_exc
 from .threads import _WriterThread, _YIELD_EVERY
 from .state import _db_loop_state
 from .connections import _shared_fsync_writers
+
+if TYPE_CHECKING:
+    from .files import _File, _Opened
 
 
 # ─── durable commits share one fsync ─────────────────────────────────────
@@ -88,36 +90,27 @@ class _WalFd:
         self.fd = self.ino = None
 
 
-_wal_fds: "dict[str, _WalFd]" = {}
-
-
-def _keep_wal_fd(path: str) -> None:
+def _keep_wal_fd(opened: "_Opened") -> None:
     """Open the descriptor `_fsync_wal` uses, if not yet: right after a commit,
     before its pages can be written back."""
-    kept = _wal_fds.get(path)
-    if kept is None:
-        kept = _wal_fds.setdefault(path, _WalFd())
+    kept = opened.wal_fd
     if kept.fd is None:
         with kept.guard, contextlib.suppress(OSError):
-            kept.keep(path + "-wal")
+            kept.keep(opened.path + "-wal")
 
 
-def _drop_wal_fd(path: str) -> None:
-    kept = _wal_fds.pop(path, None)
-    if kept is not None:
-        with kept.guard:
-            kept.drop()
+def _drop_wal_fd(opened: "_Opened") -> None:
+    with opened.wal_fd.guard:
+        opened.wal_fd.drop()
 
 
-def _fsync_wal(path: str, sync_dir: bool) -> None:
+def _fsync_wal(opened: "_Opened", sync_dir: bool) -> None:
     """Flush the file's WAL: every frame written before the call is on disk after it.
 
     The first time, the directory too, as SQLite does for a WAL it created:
     otherwise the WAL's own directory entry could be lost with the frames.
     """
-    kept = _wal_fds.get(path)
-    if kept is None:
-        kept = _wal_fds.setdefault(path, _WalFd())
+    path, kept = opened.path, opened.wal_fd
     with kept.guard:
         if not kept.keep(path + "-wal"):
             return  # no WAL: a checkpoint moved everything into the file, and synced it
@@ -141,7 +134,7 @@ def _fsync_wal(path: str, sync_dir: bool) -> None:
 
 class _FsyncFailed(OSError):
     """The fsync itself failed, not opening the file for it: only this makes
-    a file distrusted (`_fsync_failed`). Running out of descriptors once (a
+    a file distrusted (`_File.fsync_failed`). Running out of descriptors once (a
     burst of readers) did, and every durable write failed afterwards, while
     committing (found re-running the audit on 0.27.0)."""
 
@@ -161,7 +154,7 @@ class _FsyncRounds:
         self.thread = _WriterThread("esuls-fsync")
 
 
-def _durability_ticket(db_path: Path) -> "asyncio.Future":
+def _durability_ticket(file: "_File") -> "asyncio.Future":
     """A future that completes once everything committed so far is on disk.
 
     The round it belongs to has not started yet, so it covers every commit
@@ -170,7 +163,7 @@ def _durability_ticket(db_path: Path) -> "asyncio.Future":
     for everyone.
     """
     state = _db_loop_state()
-    key = str(db_path)
+    key = file.path
     rounds = state["fsyncs"].get(key)
     if rounds is None:
         rounds = state["fsyncs"][key] = _FsyncRounds()
@@ -178,24 +171,14 @@ def _durability_ticket(db_path: Path) -> "asyncio.Future":
     if rounds.next is None:
         rounds.next = loop.create_future()
     ticket = rounds.next
-    _keep_wal_fd(key)
+    _keep_wal_fd(file.opened)
     if rounds.task is None:
         # Under `asyncio.eager_task_factory` the task runs at once, up to its
         # first await, and takes `rounds.next` with it: returning that, None,
         # made a durable commit return before its fsync, and a queued `save()`
         # fail after writing (the 0.23.1 audit, B8).
-        rounds.task = _started(loop, _run_fsyncs(rounds, key))
+        rounds.task = _started(loop, _run_fsyncs(rounds, file))
     return ticket
-
-
-# Files whose WAL failed an fsync, and the error. Linux may drop the pages a
-# failed fsync was writing and report success on the next one: every commit
-# after it was confirmed as durable, and a power cut lost them all, the WAL
-# being unreadable past the hole (the 0.23.1 audit, B7). So no durable commit
-# is confirmed on that file any more, until the last AsyncDB on it closes and
-# the next open reads what the disk has. SQLite does the same for its own
-# fsyncs: after an I/O error it gives up on the file.
-_fsync_failed: "dict[str, BaseException]" = {}
 
 
 def _fsync_error(path: str, e: BaseException) -> sa_exc.OperationalError:
@@ -206,23 +189,24 @@ def _fsync_error(path: str, e: BaseException) -> sa_exc.OperationalError:
     )
 
 
-async def _run_fsyncs(rounds: _FsyncRounds, path: str) -> None:
+async def _run_fsyncs(rounds: _FsyncRounds, file: "_File") -> None:
     """Run fsync rounds while commits wait for one: each round takes every ticket
     issued while the previous one ran."""
+    path = file.path
     current = None
     try:
         while rounds.next is not None:
             current, rounds.next = rounds.next, None
             try:
-                failed = _fsync_failed.get(path)
+                failed = file.fsync_failed
                 if failed is not None:
                     raise failed.with_traceback(None)       # it grew at every raise
                 await rounds.thread.run(
-                    functools.partial(_fsync_wal, path, not rounds.dir_synced)
+                    functools.partial(_fsync_wal, file.opened, not rounds.dir_synced)
                 )
             except Exception as e:
                 if isinstance(e, _FsyncFailed):
-                    _fsync_failed.setdefault(path, e)
+                    file.fsync_failed = file.fsync_failed or e
                     error = _fsync_error(path, e)
                 else:
                     error = sa_exc.OperationalError(
@@ -247,7 +231,7 @@ async def _run_fsyncs(rounds: _FsyncRounds, path: str) -> None:
         rounds.task = None
 
 
-def _ticket_after_commit(db_path: Path, writer: Engine) -> "Optional[asyncio.Future]":
+def _ticket_after_commit(file: "_File", writer: Engine) -> "Optional[asyncio.Future]":
     """Right after a commit on `writer`, still holding the write lock: what to
     wait for before telling the caller, or None when the COMMIT itself was
     durable.
@@ -256,7 +240,7 @@ def _ticket_after_commit(db_path: Path, writer: Engine) -> "Optional[asyncio.Fut
     those may have been closed or replaced meanwhile, and the answer was then
     "no fsync needed" for a commit that had skipped it (the 0.23.1 audit, B6).
     """
-    return _durability_ticket(db_path) if writer in _shared_fsync_writers else None
+    return _durability_ticket(file) if writer in _shared_fsync_writers else None
 
 
 def _started(loop, coro) -> "Optional[asyncio.Task]":
@@ -286,15 +270,6 @@ async def _until_durable(ticket: "Optional[asyncio.Future]") -> None:
 # fsyncs take 5-22 ms here, and sending the COMMITs made during them to the
 # thread cost `save()` 30%.
 
-# Files whose WAL a thread is fsyncing now, and since when (monotonic).
-_flushing: "dict[str, float]" = {}
-# Files whose last fsync of the WAL took less than `_SLOW_DISK`. Until one
-# has, the COMMITs made during an fsync run in the thread: on a disk not yet
-# known, the first fsync held the loop up to 0.2 s, before it could show the
-# disk slow.
-_disk_fast: "set[str]" = set()
-# Files whose COMMITs run in the writer thread until this time (monotonic).
-_off_loop_until: "dict[str, float]" = {}
 _SLOW_DISK = 0.050
 _DISK_CALM = 10.0
 
@@ -303,50 +278,42 @@ _DISK_CALM = 10.0
 # it adds. 32 rows of 1.2 MB made it 40 MB long between two looks, and the
 # writer checkpointed it inside a COMMIT, 91 ms on the loop (the audit of 0.30.0).
 _BIG_WRITE = 0.0003
-_wrote_much: "set[str]" = set()
 
 
-def _commits_off_loop(key: str) -> bool:
-    now = monotonic()
-    if _off_loop_until.get(key, 0.0) > now:
+def _commits_off_loop(file: "_File") -> bool:
+    opened, now = file.opened, monotonic()
+    if opened.off_loop_until > now:
         return True
-    since = _flushing.get(key)
-    return since is not None and (key not in _disk_fast or now - since > _SLOW_DISK)
+    since = opened.flushing
+    return since is not None and (not opened.disk_fast or now - since > _SLOW_DISK)
 
 
-def _note_write_time(key: str, took: float) -> None:
+def _note_write_time(file: "_File", took: float) -> None:
     """A COMMIT that took longer than a step of the loop: the disk is slow."""
     if took > _BIG_WRITE:
-        _wrote_much.add(key)
+        file.opened.wrote_much = True
         if took > _YIELD_EVERY:
-            _off_loop_until[key] = monotonic() + _DISK_CALM
+            file.opened.off_loop_until = monotonic() + _DISK_CALM
 
 
-def _note_fsync_time(key: str, took: float) -> None:
+def _note_fsync_time(opened: "_Opened", took: float) -> None:
     if took > _SLOW_DISK:
-        _off_loop_until[key] = monotonic() + _DISK_CALM
+        opened.off_loop_until = monotonic() + _DISK_CALM
 
 
-def _forget_the_disk(key: str) -> None:
-    _flushing.pop(key, None)
-    _disk_fast.discard(key)
-    _off_loop_until.pop(key, None)
-    _wrote_much.discard(key)
-
-
-def _timed(key: str, fn, *args):
+def _timed(file: "_File", fn, *args):
     """`fn(*args)`, in a thread, noting how long it took (`_note_write_time`)."""
     t0 = monotonic()
     try:
         return fn(*args)
     finally:
-        _note_write_time(key, monotonic() - t0)
+        _note_write_time(file, monotonic() - t0)
 
 
-def _timed_fsync(key: str, fn, *args):
+def _timed_fsync(file: "_File", fn, *args):
     """`fn(*args)`, which fsyncs, noting how long it took (`_note_fsync_time`)."""
     t0 = monotonic()
     try:
         return fn(*args)
     finally:
-        _note_fsync_time(key, monotonic() - t0)
+        _note_fsync_time(file.opened, monotonic() - t0)

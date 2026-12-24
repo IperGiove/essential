@@ -5,9 +5,8 @@ import asyncio
 import collections
 import functools
 import sqlite3
-from pathlib import Path
 from time import monotonic
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 from sqlalchemy.engine import Engine
 from sqlalchemy.sql import operators as sa_operators
@@ -23,6 +22,9 @@ from .connections import (
 from .fsync import _commits_off_loop, _durability_ticket, _note_write_time, _timed
 from .locks import _WriteLock, _locked_out, _open_write
 from .checkpoints import _after_commit
+
+if TYPE_CHECKING:
+    from .files import _File
 
 
 # ─── the write path: lock wait, precompiled statements, group commit ─────
@@ -183,7 +185,7 @@ _NOT_NOW = object()
 _PK_BIND = "0pk"
 
 
-def _try_inline_write(db_path: Path, lock: _WriteLock, stmt: _FastStmt, params: tuple):
+def _try_inline_write(lock: _WriteLock, stmt: _FastStmt, params: tuple):
     """The uncontended point write: BEGIN, the statement, COMMIT, right here.
 
     The caller has checked that nothing in this process holds or awaits the
@@ -194,8 +196,9 @@ def _try_inline_write(db_path: Path, lock: _WriteLock, stmt: _FastStmt, params: 
     measured, committing each one here instead wrote the same pages to the WAL
     once per write, and 64 concurrent writers fell from 7,890 to 4,926/s.
     """
-    writer, _ = _get_engines(db_path)
-    if _is_durable(writer) or _commits_off_loop(lock.path):
+    file = lock.file
+    writer, _ = _get_engines(file)
+    if _is_durable(writer) or _commits_off_loop(file):
         return _NOT_NOW
     dbapi = _writer_dbapi(writer)
     if not lock.baton.try_take(lock):  # another event loop is writing
@@ -205,15 +208,15 @@ def _try_inline_write(db_path: Path, lock: _WriteLock, stmt: _FastStmt, params: 
             return _NOT_NOW
         t0 = monotonic()
         try:
-            return _inline_write(db_path, writer, dbapi, stmt, params)
+            return _inline_write(file, writer, dbapi, stmt, params)
         finally:
             lock.turn.end()
-            _note_write_time(lock.path, monotonic() - t0)
+            _note_write_time(file, monotonic() - t0)
     finally:
         lock.baton.give(lock)
 
 
-def _inline_write(db_path: Path, writer: Engine, dbapi, stmt: _FastStmt, params: tuple):
+def _inline_write(file: "_File", writer: Engine, dbapi, stmt: _FastStmt, params: tuple):
     what = "BEGIN IMMEDIATE"
     try:
         try:
@@ -239,7 +242,7 @@ def _inline_write(db_path: Path, writer: Engine, dbapi, stmt: _FastStmt, params:
     except BaseException:               # Ctrl-C
         _rollback_quietly(dbapi)
         raise
-    _after_commit(db_path, dbapi)
+    _after_commit(file, dbapi)
     return rowcount
 
 
@@ -351,7 +354,7 @@ def _settle(batch: list, outcomes: list) -> None:
             fut.set_exception(error)
 
 
-async def _drain_writes(queue: _WriteQueue, db_path: Path, lock: _WriteLock) -> None:
+async def _drain_writes(queue: _WriteQueue, lock: _WriteLock) -> None:
     """Commit everything queued for one database file, a group at a time.
 
     A task of its own, not one of the callers': a caller cancelled while its
@@ -360,7 +363,7 @@ async def _drain_writes(queue: _WriteQueue, db_path: Path, lock: _WriteLock) -> 
     after that may still commit (the caller has stopped listening, the
     database has not).
     """
-    loop = asyncio.get_running_loop()
+    file, loop = lock.file, asyncio.get_running_loop()
     batch: list = []
     try:
         while queue.pending:
@@ -387,7 +390,7 @@ async def _drain_writes(queue: _WriteQueue, db_path: Path, lock: _WriteLock) -> 
                     # waited up to twice its 30 s (found re-running the audit
                     # on 0.27.0). The others go back in the queue.
                     writer, dbapi = await _open_write(
-                        db_path, min(item[3] for item in batch)
+                        file, min(item[3] for item in batch)
                     )
                 except Exception as e:
                     now = loop.time()
@@ -415,17 +418,17 @@ async def _drain_writes(queue: _WriteQueue, db_path: Path, lock: _WriteLock) -> 
                     continue
                 cancelled = False
                 try:
-                    if (_is_durable(writer) or _commits_off_loop(lock.path)
+                    if (_is_durable(writer) or _commits_off_loop(file)
                             or any(item[4] for item in batch)):
                         fut = lock.thread.submit(
-                            functools.partial(_timed, lock.path, _run_group, dbapi, batch)
+                            functools.partial(_timed, file, _run_group, dbapi, batch)
                         )
                         cancelled = await _wait_out(fut)
                         outcomes = fut.result()
                     else:
                         t0 = monotonic()
                         outcomes = _run_group(dbapi, batch)
-                        _note_write_time(lock.path, monotonic() - t0)
+                        _note_write_time(file, monotonic() - t0)
                 except Exception as e:
                     _rollback_quietly(dbapi)
                     err = _wrap_db_error(e, None, None, writer.dialect)
@@ -439,11 +442,11 @@ async def _drain_writes(queue: _WriteQueue, db_path: Path, lock: _WriteLock) -> 
                     kept = [(item, out) for item, out in zip(batch, outcomes)
                             if out[1] is not _AGAIN]
                     batch, outcomes = [k[0] for k in kept], [k[1] for k in kept]
-                _after_commit(db_path, dbapi)
+                _after_commit(file, dbapi)
                 if writer in _shared_fsync_writers:
                     # Committed, not yet durable: the callers hear back after the
                     # fsync, while this loop already commits the next group.
-                    _durability_ticket(db_path).add_done_callback(
+                    _durability_ticket(file).add_done_callback(
                         functools.partial(_settle_when_durable, batch, outcomes)
                     )
                 else:

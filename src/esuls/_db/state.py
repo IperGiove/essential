@@ -1,19 +1,12 @@
-"""What the process knows of each file, and of each event loop.
-
-By path, since SQLite has one writer per file: every `AsyncDB` of the process on a
-file must meet the others here.
-"""
+"""What the process keeps of each event loop, and what the running code is part of.
+Of each file: `files`."""
 import asyncio
-import collections
 import contextlib
 import contextvars
 import functools
 import threading
 import weakref
 from typing import Optional
-
-from sqlalchemy import MetaData
-from sqlalchemy.engine import Engine
 
 from .threads import _when_the_loop_ends
 
@@ -44,84 +37,11 @@ from .threads import _when_the_loop_ends
 # of failure the per-loop registry existed to work around. What still binds to
 # a loop is `asyncio.Lock`, so the write locks stay per-loop.
 
-_engines_by_path: "dict[str, tuple[Engine, Engine]]" = {}
-_initialized_dbs: "set[str]" = set()
 _db_state_guard = threading.Lock()
-
-# One MetaData per database FILE, shared by every AsyncDB pointing at it.
-#
-# It has to be shared, and the reason is foreign keys. SQLAlchemy resolves
-# `ForeignKey("parent.id")` by looking `parent` up in the SAME MetaData as the
-# child, so with a MetaData per AsyncDB — the natural shape here, one instance
-# per table — a cross-table FK could never resolve and DDL died with
-# `NoReferencedTableError`. The `foreign_key` field metadata was effectively
-# undeclarable in the only layout the library encourages.
-#
-# The file is the right boundary and not a compromise: SQLite cannot express a
-# constraint across two database files any more than it can make a transaction
-# atomic across them, so two tables that can reference each other are exactly
-# two tables in one file.
-#
-# Kept while an AsyncDB object of the file exists, open or closed, and no
-# longer (`_sweep_files`): one database per tenant left 40 KB per file in the
-# process for good (found re-running the audit on 0.27.0).
-_metadata_by_path: "dict[str, MetaData]" = {}
-# (path, table_name) → the schema class that registered it, so a second AsyncDB
-# claiming the same table can be told apart from a re-import of the same one.
-_table_owners: "dict[tuple[str, str], type]" = {}
-
-
-# AsyncDB objects alive per file, and the files one of them has just left.
-_objects_by_path: "dict[str, int]" = {}
-_gone_paths: "collections.deque[str]" = collections.deque()
-
-
-def _sweep_files() -> None:
-    """Forget what the process keeps for a file no AsyncDB object refers to
-    any more, and that is closed. Called from `AsyncDB()` and `close()`, not
-    from the finalizer: that one runs wherever the GC does, under the guard
-    too."""
-    while _gone_paths:
-        try:
-            path = _gone_paths.popleft()
-        except IndexError:
-            return
-        with _db_state_guard:
-            left = _objects_by_path.get(path, 0) - 1
-            if left > 0:
-                _objects_by_path[path] = left
-                continue
-            _objects_by_path.pop(path, None)
-            if path in _engines_by_path:
-                continue                # dropped without close(): still open
-            _metadata_by_path.pop(path, None)
-            for key in [k for k in _table_owners if k[0] == path]:
-                del _table_owners[key]
-            if not _users_by_path.get(path, True):
-                _users_by_path.pop(path, None)
-            # Not `_synchronous_by_path`: an AsyncDB made later without a
-            # mode takes the file's, and forgetting a FULL would make it NORMAL.
-            _dates_checked.difference_update([m for m in _dates_checked if m[0] == path])
-
 
 _db_state_by_loop: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict]" = (
     weakref.WeakKeyDictionary()
 )
-
-# The AsyncDB instances using each file: `close()` disposes the file's
-# connections only when the last of them closes. One instance per table is the
-# layout the library encourages, and the engines are one per file: a request
-# doing `async with AsyncDB(...)` used to dispose the writer under every other
-# instance's transaction or batch. Up to 0.22.0 that failed the transaction,
-# from 0.23.0 it committed half of it; a batch in its thread could also commit
-# in part, or crash the process (the 0.23.1 audit, A1). An instance that is
-# garbage collected without `close()` leaves the set by itself.
-_users_by_path: "dict[str, weakref.WeakSet]" = {}
-# (file, table) whose dates this process has looked at, and rewritten if need be;
-# those being looked at (`_Look`), and the tasks that wait for it and rewrite
-# (`AsyncDB._check_dates_once`).
-_dates_checked: "set[tuple[str, str]]" = set()
-
 
 def _db_loop_state() -> dict:
     """Return per-loop lock state.

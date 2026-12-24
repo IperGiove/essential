@@ -21,8 +21,7 @@ from .common import _DONE, _normalise_sql_type, _quoted, _types_equivalent
 from .errors import _in_transaction
 from .threads import _YIELD_EVERY, _a_step, _own_thread_to_the_end, _yielded
 from .state import (
-    _dates_checked, _db_loop_state, _db_state_guard, _initialized_dbs, _migrating,
-    _table_owners, _users_by_path,
+    _db_loop_state, _db_state_guard, _migrating,
 )
 from .values import (
     _DecimalDecorator, _EnumDecorator, _FromJSONText, _UTCDateTimeDecorator,
@@ -36,8 +35,7 @@ from .connections import (
     _WRITE_LOCK_TIMEOUT, _get_engines, _pre_begun, _rollback_quietly, _writer_dbapi,
 )
 from .old_json import (
-    _Look, _OLD_JSON, _aliases_of, _convert_old_json, _dates_looks, _dates_tasks,
-    _from_old_json, _has_old_json_list, _keys_and_triggers_off, _list_old_json,
+    _Look, _OLD_JSON, _aliases_of, _convert_old_json, _from_old_json, _has_old_json_list, _keys_and_triggers_off, _list_old_json,
     _old_json_where, _settle_old_json,
 )
 from .fsync import _timed_fsync
@@ -62,7 +60,7 @@ class _Schema:
 
         When called without `conn` (the normal path), it opens its own
         `writer.begin()` and does the work inside that transaction, then
-        caches the result in `_initialized_dbs` so subsequent calls
+        caches the result in `_Opened.ready` so subsequent calls
         are no-ops.
 
         When called WITH `conn` (the `save(conn=...)` path), it runs on
@@ -76,7 +74,7 @@ class _Schema:
         """
         if conn is not None:
             self._check_same_file(conn)
-        if self._db_key in _initialized_dbs:
+        if self._db_key in self._file.opened.ready:
             self._schema_ready = True
             self._check_dates_once()
             if conn.__class__ is _TransactionConn:
@@ -129,7 +127,7 @@ class _Schema:
         if init_lock is None:
             init_lock = state["init_locks"][key] = asyncio.Lock()
         async with init_lock:
-            if self._db_key in _initialized_dbs:
+            if self._db_key in self._file.opened.ready:
                 self._schema_ready = True
                 return
             # The write lock too: the writer connection may be in use by a
@@ -143,9 +141,9 @@ class _Schema:
                 finally:
                     owners.pop(key, None)
                     state["lock_owners"].pop(key, None)
-            _initialized_dbs.add(self._db_key)
+            self._file.opened.ready.add(self._db_key)
             self._schema_ready = True
-            _forget_moves(key)
+            _forget_moves(self._file)
             self._check_dates_once()
 
     def _schema_now(self, dbapi) -> tuple:
@@ -165,9 +163,9 @@ class _Schema:
         may have undone it and ended well: `conn.rollback()`, a savepoint
         rolled back. Marked as ready all the same, the table did not exist for
         the rest of the process (the audit of 0.30.0)."""
-        _forget_moves(self._path_str)
+        _forget_moves(self._file)
         if self._schema_now(dbapi) == made:
-            _initialized_dbs.add(self._db_key)
+            self._file.opened.ready.add(self._db_key)
             self._check_dates_once()
 
     def _check_dates_once(self) -> None:
@@ -175,11 +173,11 @@ class _Schema:
         whichever path made the table ready: started only on the normal one,
         it never ran where a table's first use was inside a transaction
         (found re-running the audit on 0.27.0)."""
-        mark = (self._path_str, self.table_name)
-        if self._engines is None or mark in _dates_checked or not self._fixable_columns():
+        opened, table = self._file.opened, self.table_name
+        if self._engines is None or table in opened.dates_checked or not self._fixable_columns():
             return              # without engines: `_ensure_engines` calls again
         loop = asyncio.get_running_loop()
-        ref = _dates_tasks.get(mark)
+        ref = opened.dates_tasks.get(table)
         task = None if ref is None else ref()
         if task is not None and not task.done() and (
                 task.get_loop() is loop or task.get_loop().is_running()):
@@ -192,7 +190,7 @@ class _Schema:
         self._datetimes_fixed = asyncio.Task(
             self._fix_stored_values(), loop=loop, context=contextvars.Context(),
         )
-        _dates_tasks[mark] = weakref.ref(self._datetimes_fixed)
+        opened.dates_tasks[table] = weakref.ref(self._datetimes_fixed)
 
     def _fixable_columns(self) -> "list[tuple[str, str]]":
         """The columns `_fix_stored_values` looks at, and how: "datetime" for
@@ -217,20 +215,19 @@ class _Schema:
         every start. The look is a read, in a thread; only values to rewrite,
         if any, take the lock. Returns how many were rewritten.
         """
-        mark = (self._path_str, self.table_name)
+        opened, table = self._file.opened, self.table_name
         look = None
         try:
             fixable = self._fixable_columns()
-            table = self.table_name
 
             def _wrong(c: str, kind: str) -> str:
                 if kind == "datetime":
                     return f"(typeof(\"{c}\") = 'text' AND \"{c}\" NOT GLOB '{_UTC_TEXT_GLOB}')"
                 return f"({_old_json_where(c, kind)})"
 
-            look = _dates_looks.get(mark)
+            look = opened.dates_looks.get(table)
             if look is None:
-                look = _dates_looks[mark] = _Look(self._path_str, [
+                look = opened.dates_looks[table] = _Look(self._path_str, [
                     ((c, kind), f'SELECT 1 FROM "{table}" WHERE {_wrong(c, kind)} LIMIT 1')
                     for c, kind in fixable
                 ])
@@ -241,8 +238,8 @@ class _Schema:
             if look.stopped:            # closed: a rewrite would open it again
                 return 0
             if not found:
-                _dates_checked.add(mark)
-                _dates_looks.pop(mark, None)
+                opened.dates_checked.add(table)
+                opened.dates_looks.pop(table, None)
                 return 0
 
             def _rewrite(conn) -> int:
@@ -268,8 +265,8 @@ class _Schema:
 
             done = await self._locked_write(_rewrite, in_thread=True)
             if not look.stopped:
-                _dates_checked.add(mark)
-            _dates_looks.pop(mark, None)
+                opened.dates_checked.add(table)
+            opened.dates_looks.pop(table, None)
             if done:
                 logger.info(
                     f"{table}: {done} values were dates with an offset other than "
@@ -280,8 +277,8 @@ class _Schema:
         except Exception as e:
             if look is not None and look.stopped:
                 return 0
-            _dates_checked.add(mark)            # not at every call
-            _dates_looks.pop(mark, None)
+            opened.dates_checked.add(table)            # not at every call
+            opened.dates_looks.pop(table, None)
             logger.warning(f"{self.table_name}: stored values not checked: {e}")
             return 0
         except BaseException:
@@ -311,7 +308,7 @@ class _Schema:
         migrations = _discover_migrations(self.migrations_dir)
         if not migrations:
             return
-        writer, _ = _get_engines(self.db_path)
+        writer, _ = _get_engines(self._file)
         dbapi = _writer_dbapi(writer)
         if dbapi.execute("PRAGMA user_version").fetchone()[0] >= migrations[-1].version:
             return
@@ -324,7 +321,7 @@ class _Schema:
         off.execute("PRAGMA foreign_keys=OFF")
         try:
             deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
-            writer, dbapi = await _open_write(self.db_path, deadline)
+            writer, dbapi = await _open_write(self._file, deadline)
             _pre_begun.add(id(dbapi))
             try:
                 with _guarded(dbapi), writer.begin() as conn:
@@ -396,16 +393,14 @@ class _Schema:
             # already in use too: an index a rebuild dropped stayed missing
             # (found re-running the audit on 0.27.0).
             with _db_state_guard:
-                for db in list(_users_by_path.get(self._path_str, ())):
+                for db in list(self._file.users):
                     if db is not self:
                         db._schema_ready = False
-                prefix = f"{self.db_path}:"
-                for k in [k for k in _initialized_dbs if k.startswith(prefix)]:
-                    _initialized_dbs.discard(k)
+                self._file.opened.ready.clear()
 
     async def _init_schema_in_own_transaction(self) -> None:
         deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
-        writer, dbapi = await _open_write(self.db_path, deadline)
+        writer, dbapi = await _open_write(self._file, deadline)
         _pre_begun.add(id(dbapi))
         try:
             with _guarded(dbapi), writer.connect() as own_conn:
@@ -416,7 +411,7 @@ class _Schema:
                     # In a thread: the first commit of a new file creates its
                     # WAL and fsyncs it and the directory, on the loop 0.17 s
                     # with a 100 ms fsync (the audit of 0.27.0, L10).
-                    await _own_thread_to_the_end(_timed_fsync, self._path_str, trans.commit)
+                    await _own_thread_to_the_end(_timed_fsync, self._file, trans.commit)
                 except BaseException:
                     if trans.is_active:
                         trans.rollback()
@@ -635,7 +630,7 @@ class _Schema:
                 if current is not None:
                     self._metadata.remove(current)
                 self._metadata._add_table(self._table.name, self._table.schema, self._table)
-                _table_owners[(self._path_str, self.table_name)] = self.schema_class
+                self._file.owners[self.table_name] = self.schema_class
 
     def _unique_alone(self, name: str) -> bool:
         col = self._table.c[name]

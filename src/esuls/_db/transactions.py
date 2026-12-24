@@ -15,7 +15,7 @@ import sqlalchemy.exc as sa_exc
 
 from .errors import _LOST, _db_closed, _in_transaction, _is_sqlite_busy, _wrap_db_error
 from .threads import _WriterThread
-from .state import _db_loop_state, _initialized_dbs
+from .state import _db_loop_state
 from .values import _INLINE_LIMIT, _changes
 from .connections import (
     _WRITE_LOCK_TIMEOUT, _in_our_transaction, _is_durable, _pre_begun,
@@ -47,7 +47,7 @@ class _Transactions:
         (found re-running the audit on 0.27.0). Its reads run on the
         transaction's connection meanwhile.
         """
-        if self._db_key in _initialized_dbs:
+        if self._db_key in self._file.opened.ready:
             return None
         tx = _transaction_here(self._path_str)
         return None if tx is None else _raw_conn(tx)
@@ -72,7 +72,7 @@ class _Transactions:
         commit's own fsync is shared, and waited for by `transaction()` once
         the lock is released.
         """
-        writer, dbapi = await _open_write(self.db_path, deadline)
+        writer, dbapi = await _open_write(self._file, deadline)
         conn = _TransactionConn(writer, dbapi, self._path_str, thread)
         changes = dbapi.total_changes
 
@@ -110,14 +110,13 @@ class _Transactions:
                 # A long one in the thread too, even without fsync: the COMMIT
                 # writes its pages to the WAL, 60 ms for 50,000 rows on the
                 # loop (found re-running the audit on 0.27.0).
-                key = self._path_str
                 if (_is_durable(writer) or _changes(dbapi) - changes > _INLINE_LIMIT
-                        or _commits_off_loop(key)):
-                    await thread.run(functools.partial(_timed, key, _commit))
+                        or _commits_off_loop(self._file)):
+                    await thread.run(functools.partial(_timed, self._file, _commit))
                 else:
                     t0 = monotonic()
                     _commit()
-                    _note_write_time(key, monotonic() - t0)
+                    _note_write_time(self._file, monotonic() - t0)
             except BaseException as e:
                 conn.done = True
                 cancelled = conn.busy and await conn.settled()
@@ -133,7 +132,7 @@ class _Transactions:
                 if cancelled and not isinstance(e, asyncio.CancelledError):
                     raise asyncio.CancelledError() from e
                 raise
-            _after_commit(self.db_path, dbapi)
+            _after_commit(self._file, dbapi)
             for call in conn.on_commit:
                 call()
         finally:
@@ -232,7 +231,7 @@ class _Transactions:
                                     _open_transaction.reset(token)
                                 except ValueError:      # left in another context
                                     pass
-                        ticket = _ticket_after_commit(self.db_path, conn._writer)
+                        ticket = _ticket_after_commit(self._file, conn._writer)
                     finally:
                         state["lock_owners"].pop(key, None)
                 finally:
@@ -316,7 +315,7 @@ class _Transactions:
         used: list = []
 
         async def _attempt():
-            writer, dbapi = await _open_write(self.db_path, deadline)
+            writer, dbapi = await _open_write(self._file, deadline)
             _pre_begun.add(id(dbapi))
 
             def _run():
@@ -325,7 +324,7 @@ class _Transactions:
                     try:
                         result = fn(conn)
                         _still_open(dbapi, writer.dialect)
-                        _timed(self._path_str, trans.commit)
+                        _timed(self._file, trans.commit)
                     except BaseException:
                         if trans.is_active:
                             trans.rollback()
@@ -333,11 +332,11 @@ class _Transactions:
                     return result
 
             try:
-                if in_thread or _is_durable(writer) or _commits_off_loop(self._path_str):
+                if in_thread or _is_durable(writer) or _commits_off_loop(self._file):
                     result = await lock.thread.run(_run)
                 else:
                     result = _run()
-                _after_commit(self.db_path, dbapi)
+                _after_commit(self._file, dbapi)
                 used.append(writer)
                 return result
             finally:
@@ -348,7 +347,7 @@ class _Transactions:
         await lock.acquire()
         try:
             result = await self._execute_with_retry(_attempt, max_retries=max_retries)
-            ticket = _ticket_after_commit(self.db_path, used[-1])
+            ticket = _ticket_after_commit(self._file, used[-1])
         finally:
             lock.release()
         await _until_durable(ticket)

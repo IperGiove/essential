@@ -19,6 +19,7 @@ from sqlalchemy import text
 
 import esuls.db_cli as db_cli
 from esuls.db_cli import AsyncDB, IdModel
+from esuls.tests._common import as_after_a_restart
 
 
 @dataclass
@@ -137,7 +138,7 @@ async def test_a1_the_last_instance_closes_after_the_writes_in_flight(tmp_path):
     await db.close()
     assert await batch == 20_000
     assert len(_ids_in(path)) == 20_000
-    assert str(db.db_path) not in db_cli._engines_by_path
+    assert db._file.opened.engines is None
 
 
 async def test_a1_the_last_instance_cannot_close_inside_its_own_transaction(tmp_path):
@@ -158,7 +159,7 @@ async def test_a1_a_transaction_never_moves_to_another_connection(tmp_path):
     with pytest.raises(sa_exc.SQLAlchemyError):
         async with db.transaction() as conn:
             await db.save(_Acc(id="debit"), conn=conn, skip_errors=False)
-            db_cli._get_engines(db.db_path)[0].dispose()
+            db_cli._get_engines(db._file)[0].dispose()
             with pytest.raises(sa_exc.ResourceClosedError):
                 await conn.execute(
                     text("INSERT INTO acc (id, email, balance) VALUES ('credit', '', 0)")
@@ -205,9 +206,7 @@ async def _tables_of_a_restarted_service(path):
         await o.save(_Acc(id="seed"), skip_errors=False)
         await w.save(_Wallet(id="w1", name="wallet"), skip_errors=False)
     # Nothing in this process has looked at the tables yet.
-    db_cli._initialized_dbs.difference_update(
-        [k for k in db_cli._initialized_dbs if k.startswith(str(path.resolve()))]
-    )
+    as_after_a_restart()
 
 
 async def test_a5_first_read_of_another_table_inside_a_transaction(tmp_path):
@@ -265,7 +264,7 @@ async def test_a5_first_read_in_a_task_of_the_transaction(tmp_path):
 
 def _fill_the_disk(db, room: int):
     """SQLITE_FULL after `room` more pages: PRAGMA max_page_count stands for the disk."""
-    dbapi = db_cli._writer_dbapi(db_cli._get_engines(db.db_path)[0])
+    dbapi = db_cli._writer_dbapi(db_cli._get_engines(db._file)[0])
     pages = dbapi.execute("PRAGMA page_count").fetchone()[0]
     dbapi.execute(f"PRAGMA max_page_count={pages + room}")
     return lambda: dbapi.execute("PRAGMA max_page_count=1073741823")
@@ -475,7 +474,7 @@ async def test_b5_a_refused_commit_does_not_keep_the_file_locked(tmp_path):
 async def test_b6_an_error_mentioning_closed_does_not_replace_the_engines(tmp_path):
     db = AsyncDB(tmp_path / "x.db", "acc", _Acc, synchronous="FULL")
     await db.count()
-    before = db_cli._engines_by_path[str(db.db_path)]
+    before = db._file.opened.engines
     for msg in ("no price", "market closed"):
         with pytest.raises(ValueError):
             async with db.transaction(read_only=True):
@@ -483,7 +482,7 @@ async def test_b6_an_error_mentioning_closed_does_not_replace_the_engines(tmp_pa
         with pytest.raises(ValueError):
             async with db.transaction():
                 raise ValueError(msg)
-    assert db_cli._engines_by_path[str(db.db_path)] is before
+    assert db._file.opened.engines is before
     await db.close()
 
 
@@ -525,9 +524,9 @@ async def test_b6_the_commit_decides_on_its_own_writer(tmp_path, fsyncs):
     n = len(fsyncs)
     async with db.transaction() as conn:
         await db.save(_Acc(id="t"), conn=conn, skip_errors=False)
-        engines = db_cli._engines_by_path.pop(str(db.db_path))
+        engines, db._file.opened.engines = db._file.opened.engines, None
     assert len(fsyncs) > n
-    db_cli._engines_by_path.setdefault(str(db.db_path), engines)    # for close()
+    db._file.opened.engines = db._file.opened.engines or engines     # for close()
     await db.close()
 
 
@@ -609,7 +608,7 @@ def test_b10_one_instance_many_asyncio_runs(tmp_path):
     for i in range(12):
         asyncio.run(work(i))
     assert time.monotonic() - started < 10
-    reader = db_cli._get_engines(db.db_path)[1]
+    reader = db_cli._get_engines(db._file)[1]
     assert reader.pool.checkedout() == 0
     gc.collect()
     assert [r for r in loops if r() is not None] == []

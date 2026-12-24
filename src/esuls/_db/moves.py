@@ -2,13 +2,14 @@
 long.
 """
 import sqlite3
-from typing import Callable, Optional
+from typing import Callable, Optional, TYPE_CHECKING
 
 from .common import _quoted
 
+if TYPE_CHECKING:
+    from .files import _File
 
-# By file and table, in lower case: what else a write to it moves (`_moves`).
-_moved: "dict[tuple[str, str], _Moves]" = {}
+
 # A row deleted with more children than this goes in a thread.
 _FEW_CHILDREN = 100
 
@@ -43,30 +44,31 @@ class _Moves:
 _UNKNOWN_MOVES = _Moves(True, (), frozenset(("?",)), stale=True)
 
 
-def _forget_moves(path: str) -> None:
+def _forget_moves(file: "_File") -> None:
     """The file's schema has changed, or nobody here uses it any more."""
-    for key in [k for k in list(_moved) if k[0] == path]:
-        gone = _moved.pop(key, None)
+    known = file.opened.moves
+    for table in list(known):
+        gone = known.pop(table, None)
         if gone is not None:
-            gone.stale = True
+            gone.stale = True           # for the instances that hold it
 
 
-def _moves(dbapi, path: str, table: str, above: "tuple[str, ...]" = ()) -> _Moves:
+def _moves(dbapi, file: "_File", table: str, above: "tuple[str, ...]" = ()) -> _Moves:
     name = table.lower()
-    known = _moved.get((path, name))
+    known = file.opened.moves.get(name)
     if known is not None and not known.stale:
         return known
     if name in above:           # refers to itself, or to one that refers to it
         return _UNKNOWN_MOVES
     try:
-        known = _look_for_moves(dbapi, path, table, (*above, name))
+        known = _look_for_moves(dbapi, file, table, (*above, name))
     except sqlite3.Error:
         return _UNKNOWN_MOVES
-    _moved[path, name] = known
+    file.opened.moves[name] = known
     return known
 
 
-def _look_for_moves(dbapi, path: str, table: str, above: "tuple[str, ...]") -> _Moves:
+def _look_for_moves(dbapi, file: "_File", table: str, above: "tuple[str, ...]") -> _Moves:
     probes, columns = [], set()
     many = ("CASCADE", "SET NULL", "SET DEFAULT")
     blind = dbapi.execute(
@@ -92,7 +94,7 @@ def _look_for_moves(dbapi, path: str, table: str, above: "tuple[str, ...]") -> _
             # Countable: children found by an index, by the key of the row
             # deleted, that take none with them.
             blind = (blind or scan or width > 1 or not _is_key(dbapi, table, to)
-                     or on_delete == "CASCADE" and _moves(dbapi, path, child, above).deleting)
+                     or on_delete == "CASCADE" and _moves(dbapi, file, child, above).deleting)
     return _Moves(blind or bool(probes), () if blind else tuple(probes), frozenset(columns))
 
 

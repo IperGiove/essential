@@ -10,8 +10,7 @@ import uuid
 from dataclasses import fields, is_dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
-from pathlib import Path
-from typing import Literal, Optional, get_args, get_origin, get_type_hints
+from typing import Literal, Optional, get_args, get_origin, get_type_hints, TYPE_CHECKING
 
 from loguru import logger
 from sqlalchemy import (
@@ -23,16 +22,19 @@ from sqlalchemy.engine import Connection
 from .common import (
     _get_union_origin, _resolve_alias, _unwrap_optional, _validate_identifier,
 )
-from .state import _db_state_guard, _metadata_by_path, _table_owners
+from .state import _db_state_guard
 from .values import (
     _BytesFromJSON, _DateText, _DecimalDecorator, _EnumDecorator, _FromJSONText,
     _JSONDecorator, _NUMBERS, _TimeDecorator, _UTCDateTimeDecorator, _UUIDDecorator,
     _coercion_for_key_type, _json_reader, _literal_type,
 )
 
+if TYPE_CHECKING:
+    from .files import _File
 
-def _shared_table(db_path: Path, table_name: str, schema_class: type) -> tuple[MetaData, Table]:
-    """The MetaData for `db_path` and this schema's Table inside it.
+
+def _shared_table(file: "_File", table_name: str, schema_class: type) -> tuple[MetaData, Table]:
+    """The MetaData of the file and this schema's Table inside it.
 
     Re-declaring a table is normal and has two shapes, both supported:
 
@@ -53,15 +55,11 @@ def _shared_table(db_path: Path, table_name: str, schema_class: type) -> tuple[M
     describes the table" is what the library already did — only now the other
     tables on this file can see it, which is the whole point.
     """
-    key = str(db_path)
     with _db_state_guard:
-        metadata = _metadata_by_path.get(key)
-        if metadata is None:
-            metadata = _metadata_by_path[key] = MetaData()
-
+        metadata = file.metadata
         existing = metadata.tables.get(table_name)
         if existing is not None:
-            if _table_owners.get((key, table_name)) is schema_class:
+            if file.owners.get(table_name) is schema_class:
                 return metadata, existing
             # A DIFFERENT class: rebuild, always. Comparing the two by column
             # names would look like a safe shortcut and is not — v1 and v2 of a
@@ -71,13 +69,13 @@ def _shared_table(db_path: Path, table_name: str, schema_class: type) -> tuple[M
             # the declared index is never created and the constraint reads as
             # enforced while duplicates keep being accepted.
             logger.debug(
-                f"table {table_name!r} on {key} re-declared by "
+                f"table {table_name!r} on {file.path} re-declared by "
                 f"{schema_class.__name__}; the previous declaration is replaced"
             )
             metadata.remove(existing)
 
         table = _table_from_schema(metadata, table_name, schema_class)
-        _table_owners[(key, table_name)] = schema_class
+        file.owners[table_name] = schema_class
         return metadata, table
 
 

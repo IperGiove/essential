@@ -14,9 +14,8 @@ from pathlib import Path
 import pytest
 from sqlalchemy import text
 
-from esuls.db_cli import (
-    AsyncDB, BaseModel, _discover_migrations, _engines_by_path, _initialized_dbs,
-)
+from esuls.db_cli import AsyncDB, BaseModel, _discover_migrations
+from esuls.tests._common import as_after_a_restart
 
 
 @dataclass
@@ -170,7 +169,7 @@ async def test_pending_migrations_applied(tmp_path):
                      description="create side table")
 
     # Force schema re-init in this loop.
-    _initialized_dbs.clear()
+    as_after_a_restart()
 
     db2 = AsyncDB(db_path, "items", _Row)
     try:
@@ -207,7 +206,7 @@ async def test_a_new_table_does_not_burn_the_other_tables_migrations(tmp_path):
                      "    await conn.execute(text(\"ALTER TABLE items "
                      "ADD COLUMN extra TEXT\"))",
                      description="add items.extra")
-    _initialized_dbs.clear()
+    as_after_a_restart()
 
     # The NEW table's init is what runs first — the path that used to leap-frog.
     second = AsyncDB(db_path, "other", _Other)
@@ -234,7 +233,7 @@ async def test_a_brand_new_database_still_leapfrogs(tmp_path):
                      "    await conn.execute(text(\"ALTER TABLE items "
                      "ADD COLUMN name TEXT\"))",
                      description="would duplicate an existing column")
-    _initialized_dbs.clear()
+    as_after_a_restart()
 
     db = AsyncDB(db_path, "items", _Row)
     try:
@@ -271,7 +270,7 @@ async def test_already_applied_migrations_are_skipped(tmp_path):
         "    raise RuntimeError('this migration was already applied!')\n"
     )
 
-    _initialized_dbs.clear()
+    as_after_a_restart()
 
     db2 = AsyncDB(db_path, "items", _Row)
     try:
@@ -304,7 +303,7 @@ async def test_failing_migration_rolls_back(tmp_path):
                      "    raise RuntimeError('boom')",
                      description="boom")
 
-    _initialized_dbs.clear()
+    as_after_a_restart()
 
     db2 = AsyncDB(db_path, "items", _Row)
     try:
@@ -318,7 +317,7 @@ async def test_failing_migration_rolls_back(tmp_path):
 
     # Verify rollback: user_version still 0, `attempted` table not present,
     # seed row still there.
-    _initialized_dbs.clear()
+    as_after_a_restart()
 
     # Remove the failing migration so the next open succeeds.
     (mdir / "001_test_v1.py").unlink()

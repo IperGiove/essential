@@ -45,16 +45,16 @@ class _Spy:
         self.together = self._now = 0
         real = db_cli._fsync_wal
 
-        def _fsync_wal(path, sync_dir):
+        def _fsync_wal(opened, sync_dir):
             self._now += 1
             self.together = max(self.together, self._now)
-            self.started.append(_pages(path))
+            self.started.append(_pages(opened.path))
             self.threads.append(threading.current_thread())
             try:
                 time.sleep(self.hold)
                 if self.error is not None:
                     raise self.error
-                real(path, sync_dir)
+                real(opened, sync_dir)
                 self.finished += 1
             finally:
                 self._now -= 1
@@ -84,8 +84,8 @@ async def db(tmp_path, spy):
 
 
 def _join(db):
-    sync = db_cli._wal_syncs.get(str(db.db_path))
-    if sync is not None and sync.thread is not None:
+    sync = db._file.opened.wal_sync
+    if sync.thread is not None:
         sync.thread.join(5)
 
 
@@ -193,7 +193,7 @@ async def test_close_waits_for_it(tmp_path, spy):
         await db.save(_Row(name="x"), skip_errors=False)
     await db.close()
     assert spy.finished == 1
-    assert str(db.db_path) not in db_cli._wal_syncs
+    assert db._file.opened.wal_sync.thread is None
 
 
 async def test_no_thread_is_left_behind(db, spy):

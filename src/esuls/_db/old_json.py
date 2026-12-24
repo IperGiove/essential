@@ -9,8 +9,7 @@ import contextlib
 import sqlite3
 import threading
 import urllib.parse
-import weakref
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, TYPE_CHECKING
 
 from loguru import logger
 from sqlalchemy import Table
@@ -19,9 +18,10 @@ from .common import _B64_PREFIX
 from .threads import _own_thread_to_the_end
 from .values import _unquoted
 
+if TYPE_CHECKING:
+    from .files import _Opened
 
-_dates_looks: "dict[tuple[str, str], _Look]" = {}
-_dates_tasks: "dict[tuple[str, str], weakref.ref]" = {}
+
 # What the last `close()` waits for them before it stops them.
 _DATES_GRACE = 0.02
 
@@ -77,14 +77,14 @@ class _Look:
             self.thread.join(0.01)
 
 
-async def _end_date_checks(key: str) -> None:
+async def _end_date_checks(opened: "_Opened") -> None:
     """Before the last `close()`: nothing of them may use the file after it.
     They get a moment first: in a program that opens, writes and closes they
     would never finish."""
     here = asyncio.get_running_loop()
     tasks = []
-    for mark in [m for m in list(_dates_tasks) if m[0] == key]:
-        ref = _dates_tasks.pop(mark, None)
+    for table in list(opened.dates_tasks):
+        ref = opened.dates_tasks.pop(table, None)
         task = None if ref is None else ref()
         if task is not None and not task.done():
             tasks.append(task)
@@ -99,8 +99,8 @@ async def _end_date_checks(key: str) -> None:
                 task.get_loop().call_soon_threadsafe(task.cancel)
     for task in mine:
         task.cancel()
-    for mark in [m for m in list(_dates_looks) if m[0] == key]:
-        look = _dates_looks.pop(mark, None)
+    for table in list(opened.dates_looks):
+        look = opened.dates_looks.pop(table, None)
         if look is not None:
             look.stopped = True
             if look.thread.is_alive():

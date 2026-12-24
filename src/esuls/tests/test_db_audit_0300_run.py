@@ -247,11 +247,10 @@ async def test_loops_keep_excluding_each_other_when_the_file_is_forgotten(tmp_pa
     db = AsyncDB(tmp_path / "a.db", "rows", _Row)
     await db.save(_Row(id="a"), skip_errors=False)
     key = str(db.db_path)
-    elsewhere = db_cli._WriteLock(key)          # another loop's, still referred to
+    elsewhere = db_cli._WriteLock(db._file)          # another loop's, still referred to
     await db.close()
     del db
     gc.collect()
-    db_cli._sweep_files()
     db = AsyncDB(tmp_path / "a.db", "rows", _Row)
     await db.save(_Row(id="b"), skip_errors=False)
     assert db_cli._db_loop_state()["locks"][key].baton is elsewhere.baton
@@ -338,7 +337,7 @@ def test_a_checkpoint_ends_although_its_loop_has_stopped(tmp_path, monkeypatch):
     async def _start():
         await db.save(_Row(id="a"), skip_errors=False)
         cp = db_cli._Checkpoints()
-        cp.task = asyncio.ensure_future(db_cli._run_checkpoint(cp, db.db_path))
+        cp.task = asyncio.ensure_future(db_cli._run_checkpoint(cp, db._file))
         await asyncio.sleep(0.03)
         return cp
 
@@ -398,7 +397,7 @@ async def test_a_table_first_used_in_what_is_undone(db, undone_by):
     async with db.transaction() as conn:        # and one that is not undone
         third = AsyncDB(db.db_path, "third", _Other)
         await third.save(_Other(id="z"), conn=conn)
-    assert third._db_key in db_cli._initialized_dbs
+    assert third._db_key in db._file.opened.ready
     await other.close()
     await third.close()
 
@@ -438,11 +437,11 @@ async def test_a_result_half_read_does_not_lock_the_file(db):
 
 
 async def test_update_many_by_key_leaves_the_loop_on_a_slow_disk(db, monkeypatch):
-    monkeypatch.setattr(db_cli, "_commits_off_loop", lambda key: True)
+    monkeypatch.setattr(db_cli, "_commits_off_loop", lambda file: True)
     threads = []
     timed = db_cli._timed
-    monkeypatch.setattr(db_cli, "_timed", lambda key, fn, *a: (
-        threads.append(threading.current_thread()), timed(key, fn, *a))[1])
+    monkeypatch.setattr(db_cli, "_timed", lambda file, fn, *a: (
+        threads.append(threading.current_thread()), timed(file, fn, *a))[1])
     assert await db.update_many({"n": 3}, id="0") == 1
     assert threads and threading.main_thread() not in threads
 
@@ -464,22 +463,22 @@ async def test_a_failed_fsync_is_remembered_until_the_wal_is_emptied(tmp_path):
     """A close() that another process's read kept from copying the WAL forgot it."""
     db = AsyncDB(tmp_path / "a.db", "rows", _Row, synchronous="FULL")
     await db.save(_Row(id="a"), skip_errors=False)
-    key = str(db.db_path)
+    file = db._file
     reader = sqlite3.connect(db.db_path, isolation_level=None)
     reader.execute("BEGIN")
     reader.execute("SELECT * FROM rows").fetchall()
     await db.save(_Row(id="b"), skip_errors=False)
-    db_cli._fsync_failed[key] = OSError(5, "Input/output error")
+    file.fsync_failed = OSError(5, "Input/output error")
     try:
         await db.close()
-        assert key in db_cli._fsync_failed
+        assert file.fsync_failed is not None
         assert not await db.save(_Row(id="c"))
         reader.close()
         await db.close()
-        assert key not in db_cli._fsync_failed
+        assert file.fsync_failed is None
         assert await db.save(_Row(id="c"), skip_errors=False)
     finally:
-        db_cli._fsync_failed.pop(key, None)
+        file.fsync_failed = None
         await db.close()
 
 

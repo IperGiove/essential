@@ -7,8 +7,6 @@ import contextlib
 import contextvars
 import sqlite3
 import threading
-import weakref
-from pathlib import Path
 from time import monotonic
 from typing import Any, Callable, Optional, TYPE_CHECKING
 
@@ -26,6 +24,7 @@ from .fsync import _timed_fsync
 from .turns import _AGAIN, _Turn, _WAIT
 
 if TYPE_CHECKING:
+    from .files import _File
     from .block import _TransactionConn
 
 
@@ -208,21 +207,6 @@ class _Baton:
             return
 
 
-# For as long as a `_WriteLock` refers to it: forgotten with the file's last
-# AsyncDB, while the lock of another loop kept it, the next lock got a new one,
-# and two loops wrote on the one connection together (the audit of 0.30.0:
-# confirmed rows missing, rows of failed transactions in the file).
-_batons: "weakref.WeakValueDictionary[str, _Baton]" = weakref.WeakValueDictionary()
-
-
-def _baton_of(path: str) -> _Baton:
-    with _db_state_guard:
-        baton = _batons.get(path)
-        if baton is None:
-            baton = _batons[path] = _Baton()
-        return baton
-
-
 # A write that asks for the lock this soon after the last one gave it back is
 # one of a series; and after this many that did not, there are no series.
 _IN_A_ROW = 0.001
@@ -238,11 +222,11 @@ class _WriteLock(asyncio.Lock):
     file's `_Baton` as well, so no other event loop of the process writes.
     """
 
-    def __init__(self, path: str):
+    def __init__(self, file: "_File"):
         super().__init__()
-        self.path = path
-        self.turn = _Turn(path)
-        self.baton = _baton_of(path)
+        self.file = file
+        self.turn = _Turn(file)
+        self.baton = file.baton
         self.waiting = 0
         self._lingering = False
         self._idle_steps = 0
@@ -323,10 +307,10 @@ class _WriteLock(asyncio.Lock):
             self.turn.end()
 
 
-def _write_lock(state: dict, key: str) -> _WriteLock:
-    lock = state["locks"].get(key)
+def _write_lock(state: dict, file: "_File") -> _WriteLock:
+    lock = state["locks"].get(file.path)
     if lock is None:
-        lock = state["locks"][key] = _WriteLock(key)
+        lock = state["locks"][file.path] = _WriteLock(file)
     return lock
 
 
@@ -387,7 +371,7 @@ async def _retry_while_busy(
 
 
 async def _begin_immediate(
-    db_path: Path, writer: Engine, dbapi, deadline: float,
+    file: "_File", writer: Engine, dbapi, deadline: float,
 ) -> None:
     """`BEGIN IMMEDIATE` on the writer, waiting for the lock ON THE LOOP.
 
@@ -399,7 +383,7 @@ async def _begin_immediate(
     The caller holds the file's `_WriteLock`, whose release ends the turn.
     """
     loop = asyncio.get_running_loop()
-    lock = _write_lock(_db_loop_state(), str(db_path))
+    lock = _write_lock(_db_loop_state(), file)
     turn = lock.turn
     step = 0
     while True:
@@ -440,12 +424,7 @@ async def _begin_immediate(
         step += 1
 
 
-# Files this process has seen in WAL mode: `_ensure_wal` checks each one once
-# per engine lifetime (`close()` forgets it).
-_wal_files: "set[str]" = set()
-
-
-async def _ensure_wal(db_path: Path) -> None:
+async def _ensure_wal(file: "_File") -> None:
     """Put the file in WAL mode before the engines' first connection opens it.
 
     The `connect` listener runs `PRAGMA journal_mode=WAL` on every connection.
@@ -470,14 +449,13 @@ async def _ensure_wal(db_path: Path) -> None:
     then believed it was the last one and deleted the -wal still in use, with
     every later commit in it.
     """
-    key = str(db_path)
-    with _db_state_guard:
-        if key in _wal_files:
-            return
+    opened = file.opened
+    if opened.in_wal:               # once from the first use to `close()`
+        return
     deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
     try:
         probe = sqlite3.connect(
-            key, timeout=0, isolation_level=None, check_same_thread=False,
+            file.path, timeout=0, isolation_level=None, check_same_thread=False,
         )
     except sqlite3.Error:
         return
@@ -490,18 +468,17 @@ async def _ensure_wal(db_path: Path) -> None:
         # the loop 0.3 s with a 100 ms fsync; a CI runner's disk froze it
         # 0.5 s (the audit of 0.27.0, L10).
         await _retry_while_busy(
-            lambda: _timed_fsync(key, lambda: probe.execute("PRAGMA journal_mode=WAL").fetchone()),
+            lambda: _timed_fsync(file, lambda: probe.execute("PRAGMA journal_mode=WAL").fetchone()),
             deadline, in_thread=True,
         )
     except sqlite3.Error:
         return
     finally:
         probe.close()
-    with _db_state_guard:
-        _wal_files.add(key)
+    opened.in_wal = True
 
 
-async def _open_write(db_path: Path, deadline: float) -> "tuple[Engine, sqlite3.Connection]":
+async def _open_write(file: "_File", deadline: float) -> "tuple[Engine, sqlite3.Connection]":
     """Take the file's write lock: the current writer, with its transaction open.
 
     Resolves the writer through `_get_engines` on every call, not through an
@@ -509,10 +486,10 @@ async def _open_write(db_path: Path, deadline: float) -> "tuple[Engine, sqlite3.
     `close()` is replaced instead of reused. Errors are SQLAlchemy's.
     """
     for attempt in range(3):
-        writer, _ = _get_engines(db_path)
+        writer, _ = _get_engines(file)
         dbapi = _writer_dbapi(writer)
         try:
-            await _begin_immediate(db_path, writer, dbapi, deadline)
+            await _begin_immediate(file, writer, dbapi, deadline)
             return writer, dbapi
         except sqlite3.Error as e:
             if (
