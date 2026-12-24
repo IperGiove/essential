@@ -1,5 +1,57 @@
 # Changelog
 
+## Unreleased
+
+### Data loss since 0.28.0: tasks of one `transaction()` beside a long batch
+
+- In a block that runs its writes together (`gather`, `create_task`), a
+  `save_batch(conn=)` of more than 1000 rows, a `save_each` of more than 10 or an
+  `update_many` runs in a thread, and the other tasks went on writing on the same
+  connection meanwhile. A `save(conn=)` that had returned True was undone with the
+  batch when that failed (1-5 of 300), and a batch with nothing wrong failed with
+  "bad parameter or other API misuse". Under a mixed load 189 blocks of 2,617
+  held other rows than they had been told; now none of 9,000. One statement at a
+  time now: the others wait, and so does the end of the block. Blocks that `await`
+  one write after the other were never touched by it.
+- The same for a table first used inside a block, prepared partly in a thread.
+
+### The event loop
+
+- `await conn.execute(...)` in a `transaction()`, `read_only` or not, runs in a
+  thread, unless SQLite plans to answer it from single rows: an UPDATE of
+  300,000 rows read one by one held the loop 19 ms, now 2; `SELECT *` still costs
+  what making its rows does. A long run of short ones gives the loop a step
+  every 10 ms.
+- `delete()` of a row with many children in `on_delete="CASCADE"` runs in the
+  thread: 100,000 of them held the loop 100-230 ms, now 2. With few it costs a
+  look more (9 to 12 µs in a block).
+- Rows of a megabyte: the WAL was looked at every 32 rows, 40 MB, and SQLite then
+  checkpointed it inside a COMMIT, 91 ms on the loop; now at most 14, and the WAL
+  stays at 16 MB. Nor was it fsynced in the background meanwhile: a power cut
+  could undo all 40 MB under `NORMAL`, now ~4.
+
+### The queue
+
+- A process with several event loops queued again at each change of loop: four
+  loops wrote 238 transactions in 2.5 s while a process with one wrote 31,729.
+  The turn now goes from loop to loop: 7,000-9,800. Not to loops slow to answer.
+- Behind a process stopped inside a transaction, each `asyncio.run(db.save())` that
+  timed out left a thread asleep and a descriptor: 301 after 300, now 2.
+- `close()` with a `stream()` left open waited 5 s; now 1.
+- No more "Task exception was never retrieved" after a queued write failed.
+
+### The schema
+
+- **A CHECK declared for a table that exists** was never enforced, and nothing said
+  so. SQLite 3.53 can add it, and esuls does, if no row breaks it; otherwise it is
+  reported (an error with `strict_schema=True`).
+- A column that esuls up to 0.28 added with its default has the JSON of it in the
+  table (`DEFAULT '"EUR"'`), and a process of the application's older version, which
+  does not name the column, still wrote it. The table's definition is corrected.
+
+Speed: `save` +0.9% of CPU instructions, a transaction of three writes +2%, reads
+the same; `conn.execute(text(...))` on one row 1-2 µs more.
+
 ## 0.31.0 — 2026-12-24
 
 ### Data loss in 0.29.0 and 0.30.0: aliases over `str`

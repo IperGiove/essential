@@ -187,6 +187,9 @@ use the public `utcnow()` clock (always timezone-aware UTC).
   dates for keys. `like` on a JSON column matches its text.
 - `update_fields(id, n=db.col("n") + 1)` takes SQL expressions, as
   `update_many` does.
+- A `float` NaN is stored as NULL, SQLite has none, and comes back as None; in a
+  field with no default and not Optional, so NOT NULL, it is an error. Infinity
+  is kept.
 - `save(..., on_conflict="email")` updates the existing row and keeps its id.
 - A column named like a keyword of the method (`max_retries`, `conn`, `limit`)
   is filtered with `name__eq=...`; the write methods take `max_retries=` and a
@@ -223,9 +226,11 @@ forward-only.
 
 After the migrations, the table is checked against the dataclass: missing
 columns are added (with the field's default, when it is a constant, for the
-rows already there), missing indexes created, and what only a rebuild can
-change is reported — a type, a foreign key, NOT NULL, a column the dataclass no
-longer has. `strict_schema=True` makes those reports errors.
+rows already there), missing indexes created, missing CHECKs added (with
+SQLite 3.53 or newer, and if no row breaks them), and what only a rebuild can
+change is reported — a type, a foreign key, NOT NULL, a CHECK elsewhere, a
+column the dataclass no longer has. `strict_schema=True` makes those reports
+errors.
 
 ```python
 # Inspect without opening a db:
@@ -240,12 +245,17 @@ print(await db.list_migrations())
 
 - Writes serialise through a per-loop, per-db-path `asyncio.Lock` + a
   single physical writer connection. Event loops of one process running in
-  different threads take turns on it too, in order of arrival.
+  different threads take turns on it too, in order of arrival, and share the
+  process's turn on the file.
 - Inside `transaction()` every write to the same file goes through `conn=conn`.
   A write without it, from the block's own task, would wait for the block
   forever: it raises `RuntimeError` at once. A table used for the first time
   inside the block (a read of another table, say) prepares its schema in the
   block's transaction.
+- The tasks of a block (`gather`, `create_task`) take turns on its connection, a
+  statement at a time: beside a batch that runs in the thread, the others wait.
+  `conn.commit()` meanwhile raises. The block's end waits for a statement under
+  way; what a task has not started by then is refused.
 - Waiting for ANOTHER process's write lock (more uvicorn workers, a cron
   job) happens on the event loop, not inside SQLite: the worker keeps
   serving everything else meanwhile. The wait gives up 30 s after the call
@@ -305,7 +315,11 @@ print(await db.list_migrations())
   unindexed one, a long LIMIT or OFFSET, batches,
   `update_many` / `delete_many` that may touch many rows, and inside
   `transaction()` a `conn=` batch of more than 1000 rows, `save_each` of more
-  than 10, and a COMMIT after more than 1000 changed rows. A long run of
+  than 10, and a COMMIT after more than 1000 changed rows. Also a `delete` that
+  takes more than 100 rows of other tables with it (`on_delete="CASCADE"`), and
+  `conn.execute(...)`, in a block of either kind, unless SQLite plans to answer
+  it from single rows (`EXPLAIN QUERY PLAN`, once per SQL text): in the thread it
+  also reads the first 100,000 rows, or ~32 MB; for more, `stream()`. A long run of
   inline calls (`for x in xs: await db.save(x)`, with or without `conn=`)
   gives the loop a step every 10 ms.
 - `get_by_id`, `find`, `find_one`, `count` and `exists` with plain

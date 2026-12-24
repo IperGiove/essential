@@ -84,10 +84,12 @@ from sqlalchemy import create_engine
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.dialects.sqlite import dialect as _sqlite_dialect
 from sqlalchemy.engine import URL, Connection, Engine
-from sqlalchemy.engine.cursor import CursorFetchStrategy, FullyBufferedCursorFetchStrategy
+from sqlalchemy.engine.cursor import (
+    BufferedRowCursorFetchStrategy, CursorFetchStrategy, FullyBufferedCursorFetchStrategy,
+)
 from sqlalchemy.pool import StaticPool
 from sqlalchemy.sql import operators as sa_operators
-from sqlalchemy.sql.elements import BindParameter, ClauseElement, ColumnElement
+from sqlalchemy.sql.elements import BindParameter, ClauseElement, ColumnElement, TextClause
 from sqlalchemy.types import NullType, TypeDecorator
 import sqlalchemy.exc as sa_exc
 
@@ -679,17 +681,46 @@ class _AwaitableConn:
 _LOST = "this transaction was rolled back after an earlier error"
 
 
+# What a statement run in a thread reads there of its rows, at most: they stay
+# in memory until the caller takes them. The rest is read as the caller goes.
+_ROWS_AHEAD = 100_000
+_TEXT_AHEAD = 32 << 20
+
+
 class _FetchInBlock(CursorFetchStrategy):
-    """How the results of a `transaction()` block are read: as they were, and
-    from memory once the block has ended (`_TransactionConn.buffer_results`)."""
+    """How the results of a `transaction()` block are read: as they were, but
+    first the rows `read_ahead()` in a thread, and all from memory once the block
+    has ended (`_TransactionConn.buffer_results`)."""
 
     def __init__(self, cursor, how: CursorFetchStrategy):
-        self.cursor, self.how = cursor, how
+        # Not SQLAlchemy's own buffer (`yield_per`), still empty here: rows in
+        # two places, and one of them forgotten.
+        self.how = (CursorFetchStrategy() if isinstance(how, BufferedRowCursorFetchStrategy)
+                    else how)
+        self.cursor = cursor
+        self.ahead: "collections.deque" = collections.deque()
 
     def buffer(self) -> None:
+        self._have_all([*self.ahead, *self.cursor.fetchall()])
+
+    def _have_all(self, rows: list) -> None:
         cursor = self.cursor
-        self.how = FullyBufferedCursorFetchStrategy(cursor, initial_buffer=cursor.fetchall())
+        self.ahead = collections.deque()
+        self.how = FullyBufferedCursorFetchStrategy(cursor, initial_buffer=rows)
         cursor.close()
+
+    def read_ahead(self) -> None:
+        rows: list = []
+        size, many = 0, 1
+        while len(rows) < _ROWS_AHEAD and size < _TEXT_AHEAD:
+            more = self.cursor.fetchmany(many)
+            rows += more
+            if len(more) < many:
+                return self._have_all(rows)
+            # By the last one: the length of each took as long as reading them.
+            size += many * sum(len(v) for v in more[-1] if isinstance(v, (str, bytes)))
+            many = min(many * 2, 1000)
+        self.ahead = collections.deque(rows)
 
     def soft_close(self, result, dbapi_cursor):
         self.how.soft_close(result, dbapi_cursor)
@@ -698,22 +729,295 @@ class _FetchInBlock(CursorFetchStrategy):
         self.how.hard_close(result, dbapi_cursor)
 
     def yield_per(self, result, dbapi_cursor, num):
-        self.how.yield_per(result, dbapi_cursor, num)
+        pass                            # one at a time already
 
     def fetchone(self, result, dbapi_cursor, hard_close=False):
+        if self.ahead:
+            return self.ahead.popleft()
         return self.how.fetchone(result, dbapi_cursor, hard_close)
 
     def fetchmany(self, result, dbapi_cursor, size=None):
-        return self.how.fetchmany(result, dbapi_cursor, size)
+        if not self.ahead:
+            return self.how.fetchmany(result, dbapi_cursor, size)
+        size = size or 1
+        rows = [self.ahead.popleft() for _ in range(min(size, len(self.ahead)))]
+        if len(rows) < size:
+            rows += self.how.fetchmany(result, dbapi_cursor, size - len(rows))
+        return rows
 
     def fetchall(self, result, dbapi_cursor):
-        return self.how.fetchall(result, dbapi_cursor)
+        rows, self.ahead = list(self.ahead), collections.deque()
+        return rows + list(self.how.fetchall(result, dbapi_cursor))
 
     def handle_exception(self, result, dbapi_cursor, err):
         self.how.handle_exception(result, dbapi_cursor, err)
 
 
-class _TransactionConn(_AwaitableConn):
+class _AnyNulls(dict):
+    """NULL for whatever parameter a statement has."""
+    def __missing__(self, _name):
+        return None
+
+
+# A step of a query plan that reads one row, or reads no table by itself.
+_ONE_ROW = re.compile(
+    r"SEARCH .+ USING INTEGER PRIMARY KEY \(rowid=\?\)( LEFT-JOIN)?$"
+    r"|SCAN CONSTANT ROW$|USE TEMP B-TREE |((CORRELATED )?SCALAR|LIST) SUBQUERY "
+)
+_BY_INDEX = re.compile(r"SEARCH .+ USING (?:COVERING )?INDEX (\S+) \(([^()]*)\)( LEFT-JOIN)?$")
+_DELETES_FROM = re.compile(r"\s+FROM\s+[\"\[`]?(\w+)[\"\]`]?\s", re.IGNORECASE)
+_FIRST_WORD = re.compile(r"(?:\s+|--[^\n]*(?:\n|$)|/\*.*?\*/)*(\w+)", re.DOTALL)
+
+# By file and SQL: whether the statement may read or write many rows.
+_long_sql: "dict[tuple[str, str], bool]" = {}
+# By file and table, in lower case: what else a write to it moves (`_moves`).
+_moved: "dict[tuple[str, str], _Moves]" = {}
+# A row deleted with more children than this goes in a thread.
+_FEW_CHILDREN = 100
+
+
+class _Moves:
+    """What writing one row of a table does to the tables that refer to it:
+    100,000 children gone by CASCADE held the loop 230 ms (the audit of 0.30.0)."""
+    __slots__ = ("deleting", "probes", "columns", "stale")
+
+    def __init__(self, deleting: bool, probes: tuple, columns: frozenset, stale: bool = False):
+        self.stale = stale              # the schema has changed: ask again
+        self.deleting = deleting        # deleting it may move many rows...
+        self.probes = probes            # ...only if one of these finds a row
+        self.columns = columns          # changing these may; "": the primary key
+
+    def by_delete(self, dbapi, key: tuple) -> bool:
+        if not self.deleting:
+            return False
+        return not self.probes or any(
+            dbapi.execute(probe, key).fetchone() is not None for probe in self.probes)
+
+
+_UNKNOWN_MOVES = _Moves(True, (), frozenset(("?",)), stale=True)
+
+
+def _forget_plans(path: str) -> None:
+    """The file's schema has changed."""
+    for known in (_long_sql, _moved):
+        for key in [k for k in list(known) if k[0] == path]:
+            gone = known.pop(key, None)
+            if isinstance(gone, _Moves):
+                gone.stale = True
+
+
+def _moves(dbapi, path: str, table: str) -> _Moves:
+    key = (path, table.lower())
+    known = _moved.get(key)
+    if known is not None:
+        return known
+    # Until known, for a table that refers to itself, or to one that refers to it.
+    _moved[key] = _Moves(True, (), frozenset())
+    try:
+        probes, columns = [], set()
+        many = ("CASCADE", "SET NULL", "SET DEFAULT")
+        blind = dbapi.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND tbl_name = ? "
+            "COLLATE NOCASE AND sql LIKE '%DELETE%'", (table,)).fetchone() is not None
+        for child, of, to, on_update, on_delete, width in dbapi.execute(
+            'SELECT m.name, f."from", f."to", f.on_update, f.on_delete, '
+            "(SELECT count(*) FROM pragma_foreign_key_list(m.name) g WHERE g.id = f.id) "
+            "FROM sqlite_master m, pragma_foreign_key_list(m.name) f "
+            "WHERE m.type = 'table' AND f.\"table\" = ? COLLATE NOCASE", (table,)
+        ).fetchall():
+            # With no action one child is looked for: a scan, if by no index.
+            scan = dbapi.execute(
+                "SELECT 1 FROM pragma_index_list(?1) l, pragma_index_info(l.name) i "
+                "WHERE i.seqno = 0 AND i.name = ?2 COLLATE NOCASE UNION ALL "
+                "SELECT 1 FROM pragma_table_info(?1) WHERE pk = 1 AND name = ?2 COLLATE NOCASE",
+                (child, of)).fetchone() is None
+            if scan or on_update in many:
+                columns.add((to or "").lower())
+            if scan or on_delete in many:
+                probes.append(f'SELECT 1 FROM "{child}" WHERE "{of}" = ? '
+                              f"LIMIT 1 OFFSET {_FEW_CHILDREN}")
+                # Countable: children found by an index, by the key of the row
+                # deleted, that take none with them.
+                blind = (blind or scan or width > 1 or not _is_key(dbapi, table, to)
+                         or on_delete == "CASCADE" and _moves(dbapi, path, child).deleting)
+        known = _moved[key] = _Moves(
+            blind or bool(probes), () if blind else tuple(probes), frozenset(columns))
+        return known
+    finally:
+        if known is None:
+            _moved.pop(key, None)
+
+
+def _is_key(dbapi, table: str, column: "Optional[str]") -> bool:
+    keys = [r[1].lower() for r in dbapi.execute(f'PRAGMA table_info("{table}")') if r[5]]
+    return len(keys) == 1 and (column is None or column.lower() == keys[0])
+
+
+def _may_be_long(conn: Connection, path: str, statement, params) -> bool:
+    """Whether what a block gives to `execute()` goes in a thread: all of it but
+    the statements SQLite plans to answer from single rows.
+
+    On the loop, an `execute(text("SELECT ... "))` without an index held it as long
+    as the table is (160 ms for 300,000 rows): the reads and writes esuls makes
+    itself have been in a thread since 0.20."""
+    if isinstance(params, (list, tuple)) and len(params) > _INLINE_LIMIT:
+        return True
+    if not isinstance(statement, TextClause):
+        # Not compiled here, for it would be twice: a thread costs less.
+        return not (getattr(statement, "is_insert", False) and statement.select is None)
+    sql = statement.text
+    key = (path, sql)
+    long = _long_sql.get(key)
+    if long is None:
+        if len(_long_sql) >= 1000:      # values written in the SQL: never the same
+            _long_sql.clear()
+        long = _long_sql[key] = _plans_many_rows(conn.connection.dbapi_connection, path, sql)
+    return long
+
+
+def _plans_many_rows(dbapi, path: str, sql: str) -> bool:
+    word = _FIRST_WORD.match(sql)
+    end = word.end() if word else 0
+    word = word and word[1].upper()
+    if word in ("SAVEPOINT", "RELEASE", "ROLLBACK"):
+        return False
+    if word not in ("SELECT", "WITH", "INSERT", "REPLACE", "UPDATE", "DELETE") or len(sql) > 10_000:
+        if word in ("CREATE", "DROP", "ALTER"):
+            _forget_plans(path)
+        return True
+    try:
+        if word == "DELETE":            # the plan says nothing of the CASCADEs
+            table = _DELETES_FROM.match(sql, end)
+            if table is None or _moves(dbapi, path, table[1]).deleting:
+                return True
+        for *_, step in dbapi.execute("EXPLAIN QUERY PLAN " + sql, _AnyNulls()).fetchall():
+            if _ONE_ROW.match(step):
+                continue
+            by = _BY_INDEX.match(step)
+            if by is None or not _is_whole_key(dbapi, by[1], by[2]):
+                return True
+        return False
+    except sqlite3.Error:               # it will say so itself, or `?` parameters
+        return True
+
+
+def _is_whole_key(dbapi, index: str, terms: str) -> bool:
+    """`a=? AND b=?`: every column of a UNIQUE index?"""
+    terms = terms.split(" AND ")
+    if not all(t.endswith("=?") for t in terms):
+        return False
+    row = dbapi.execute(
+        "SELECT l.\"unique\", (SELECT count(*) FROM pragma_index_info(m.name)) "
+        "FROM sqlite_master m, pragma_index_list(m.tbl_name) l "
+        "WHERE m.type = 'index' AND m.name = ? AND l.name = m.name", (index,)).fetchone()
+    return row is not None and bool(row[0]) and row[1] == len(terms)
+
+
+class _BlockConn(_AwaitableConn):
+    """The connection of a `transaction()` block, one statement at a time.
+
+    What may be long runs in a thread (`off_loop`), and the tasks of the block
+    wait for it. Beside it on the one connection, a `save(conn=)` landed in the
+    SAVEPOINT of a batch that then failed: undone, after it had been told True;
+    and the batch, though right, failed with "bad parameter or other API misuse"
+    (since 0.28.0, found after the audit of 0.30.0)."""
+
+    __slots__ = ("path", "done", "_busy", "_user")
+
+    def __init__(self, path: str):
+        self.path = path
+        self.done = False
+        # Pending while one task keeps the connection over an `await`, and the
+        # thread that uses it then, if one of ours does.
+        self._busy: "Optional[asyncio.Future]" = None
+        self._user: Optional[int] = None
+
+    def _in_thread(self, fn):
+        raise NotImplementedError
+
+    def _refuse_if_busy(self) -> None:
+        """For `conn.commit()`, and anything else that cannot wait."""
+        if self._busy is not None and self._user != threading.get_ident():
+            raise sa_exc.InvalidRequestError(
+                "another task of this transaction() is running a statement: await it first")
+
+    async def free(self) -> None:
+        """Wait until nobody keeps the connection. The caller must go on
+        without another await."""
+        while self._busy is not None:
+            await asyncio.wait((self._busy,))
+
+    @contextlib.asynccontextmanager
+    async def alone(self):
+        """Keep the connection from the block's other tasks, over an `await`."""
+        await self.free()
+        if self.done:
+            raise sa_exc.ResourceClosedError("This Connection is closed")
+        busy = self._busy = asyncio.get_running_loop().create_future()
+        try:
+            yield
+        finally:
+            self._busy = None
+            busy.set_result(None)
+
+    async def off_loop(self, fn):
+        """`fn()` in a thread, alone on the connection."""
+        def _run():
+            self._user = threading.get_ident()
+            try:
+                return fn()
+            finally:
+                self._user = None
+        async with self.alone():
+            return await self._in_thread(_run)
+
+    async def execute(self, statement, *args, **kwargs):
+        if monotonic() - _yielded.t > _YIELD_EVERY:
+            await _a_step()
+        if self._busy is not None:
+            await self.free()
+        conn = self._conn
+        params = args[0] if args else kwargs.get("parameters")
+        if not _may_be_long(conn, self.path, statement, params):
+            return self._kept(conn.execute(statement, *args, **kwargs))
+
+        def _run():
+            result = self._kept(conn.execute(statement, *args, **kwargs))
+            how = result.cursor_strategy
+            if isinstance(how, _FetchInBlock):
+                how.read_ahead()
+            return result
+        return await self.off_loop(_run)
+
+    async def run_sync(self, fn, *args, **kwargs):
+        await self.free()
+        return fn(self._conn, *args, **kwargs)
+
+    def _kept(self, result):
+        if result.returns_rows and result.cursor is not None:
+            result.cursor_strategy = _FetchInBlock(result.cursor, result.cursor_strategy)
+        return result
+
+
+class _ReadConn(_BlockConn):
+    """The connection of a `transaction(read_only=True)`."""
+
+    __slots__ = ("_reader",)
+
+    def __init__(self, conn: Connection, path: str):
+        super().__init__(path)
+        self._reader = conn
+
+    @property
+    def _conn(self) -> Connection:
+        self._refuse_if_busy()
+        return self._reader
+
+    def _in_thread(self, fn):
+        return _in_thread_to_the_end(fn)
+
+
+class _TransactionConn(_BlockConn):
     """The connection of a write `transaction()`: SQLAlchemy's only if asked for.
 
     `BEGIN IMMEDIATE` has already run on the sqlite3 connection. Point writes
@@ -730,12 +1034,15 @@ class _TransactionConn(_AwaitableConn):
     """
 
     __slots__ = (
-        "_writer", "_dbapi", "_sa", "_trans", "_lost", "path", "loop", "done", "on_commit",
-        "_results",
+        "_writer", "_dbapi", "_sa", "_trans", "_lost", "loop", "on_commit", "_results",
+        "_thread",
     )
 
-    def __init__(self, writer: Engine, dbapi: sqlite3.Connection, path: str):
+    def __init__(self, writer: Engine, dbapi: sqlite3.Connection, path: str,
+                 thread: "_WriterThread"):
+        self.path, self.done, self._busy, self._user = path, False, None, None
         self._writer = writer
+        self._thread = thread           # free: the block holds the write lock
         # None once SQLAlchemy has taken over, or the transaction is over: a
         # late `save(conn=)` must not land in somebody else's.
         self._dbapi: Optional[sqlite3.Connection] = dbapi
@@ -746,23 +1053,21 @@ class _TransactionConn(_AwaitableConn):
         # own, and `save()` may have swallowed the error: nothing runs any more,
         # and the block ends in an error.
         self._lost = False
-        self.path = path
         self.loop = asyncio.get_running_loop()
-        self.done = False
         # Run once the transaction has committed.
         self.on_commit: list = []
         self._results: list = []        # by weak reference: what `execute` returned
 
-    async def execute(self, *args, **kwargs):
-        return self._kept(self._conn.execute(*args, **kwargs))
+    def _in_thread(self, fn):
+        return self._thread.run(fn)
 
     def exec_driver_sql(self, *args, **kwargs):
         return self._kept(self._conn.exec_driver_sql(*args, **kwargs))
 
     def _kept(self, result):
-        if result.returns_rows and result.cursor is not None:
-            how = result.cursor_strategy = _FetchInBlock(result.cursor, result.cursor_strategy)
-            self._results.append(weakref.ref(how))
+        super()._kept(result)
+        if isinstance(result.cursor_strategy, _FetchInBlock):
+            self._results.append(weakref.ref(result.cursor_strategy))
         return result
 
     def buffer_results(self) -> None:
@@ -781,6 +1086,8 @@ class _TransactionConn(_AwaitableConn):
 
     @property
     def _conn(self) -> Connection:
+        if self._busy is not None:
+            self._refuse_if_busy()
         if self._lost:
             raise sa_exc.ResourceClosedError(_LOST)
         if self._sa is None:
@@ -1575,9 +1882,11 @@ def _changes(dbapi) -> int:
         return 0
 
 
-async def _a_step() -> None:
+async def _a_step(conn: "Optional[_BlockConn]" = None) -> None:
     _yielded.t = monotonic()
     await asyncio.sleep(0)
+    if conn is not None:
+        await conn.free()
 _SQLITE = _sqlite_dialect()
 # The largest LIMIT a read may run with on the event loop (`AsyncDB._bounded`).
 _INLINE_LIMIT = 1000
@@ -2265,6 +2574,94 @@ def _python_to_sa_type(ftype):
 
 _CHECK_TEXT = re.compile(r"^\s*CHECK\s*\((.*)\)\s*$", re.IGNORECASE | re.DOTALL)
 _UNIQUE_TEXT = re.compile(r"^\s*UNIQUE\s*\((.*)\)\s*$", re.IGNORECASE | re.DOTALL)
+
+
+_SQL_TOKEN = re.compile(
+    r"--[^\n]*|/\*.*?\*/|('(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|`[^`]*`|\[[^\]]*\]"
+    r"|[\w.]+|[<>=!|]+|\S)", re.DOTALL)
+
+
+def _sql_tokens(sql: str) -> "tuple[str, ...]":
+    """SQL as its tokens, to compare: without comments, spaces, the case and the
+    quotes of names, and the parentheses around it all."""
+    out = []
+    for token in _SQL_TOKEN.findall(sql):           # "" for a comment
+        if token[:1] in ('"', "`", "[") and token[1:-1].lower() != "check":
+            token = token[1:-1]
+        if token:
+            out.append(token if token[:1] == "'" else token.lower())
+    while out[:1] == ["("] and _closes(out, 0) == len(out) - 1:
+        out = out[1:-1]
+    return tuple(out)
+
+
+def _closes(tokens, at: int) -> int:
+    """Where the parenthesis open at `at` closes."""
+    depth = 0
+    for i in range(at, len(tokens)):
+        depth += (tokens[i] == "(") - (tokens[i] == ")")
+        if not depth:
+            return i
+    return len(tokens)
+
+
+def _checks_in(ddl: str) -> "list[tuple[str, ...]]":
+    """The CHECKs of a CREATE TABLE."""
+    tokens = _sql_tokens(ddl)
+    return [_sql_tokens(" ".join(tokens[i + 1:_closes(tokens, i + 1) + 1]))
+            for i in range(len(tokens) - 1) if tokens[i] == "check" and tokens[i + 1] == "("]
+
+
+def _sql_literal(stored) -> str:
+    """A stored value as SQL, or "" if there is no constant for it."""
+    if isinstance(stored, memoryview):
+        stored = bytes(stored)
+    if isinstance(stored, bool):
+        return str(int(stored))
+    if isinstance(stored, int) or (isinstance(stored, float) and stored == stored
+                                   and abs(stored) != float("inf")):
+        return repr(stored)
+    if isinstance(stored, str):
+        return "'" + stored.replace("'", "''") + "'"
+    if isinstance(stored, bytes):
+        return f"X'{stored.hex()}'"
+    return ""
+
+
+def _change_default(dbapi, table: str, column: str, old: str, new: str) -> None:
+    """Change the DEFAULT of a column added by esuls, in the table's definition:
+    SQLite has no ALTER for it, and documents this way for what does not touch
+    the rows (https://sqlite.org/lang_altertable.html#otheralter). In a savepoint,
+    undone unless the table is then the same but for that default."""
+    def _columns():
+        return [tuple(r) for r in dbapi.execute(f'PRAGMA table_info("{table}")')]
+    name, ddl = dbapi.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
+        (table,)).fetchone()
+    found = re.findall(rf'"{re.escape(column)}" \w+ DEFAULT {re.escape(old)}(?=\s*[,)])', ddl,
+                       re.IGNORECASE)
+    if len(found) != 1:
+        return                          # not as esuls writes it
+    wanted = [(*r[:4], new, *r[5:]) if r[1].lower() == column.lower() else r for r in _columns()]
+    dbapi.execute("SAVEPOINT esuls_default")
+    try:
+        (version,) = dbapi.execute("PRAGMA schema_version").fetchone()
+        dbapi.execute("PRAGMA writable_schema=ON")
+        dbapi.execute(
+            "UPDATE sqlite_master SET sql = ? WHERE type = 'table' AND name = ?",
+            (ddl.replace(found[0], found[0][:len(found[0]) - len(old)] + new), name))
+        dbapi.execute(f"PRAGMA schema_version = {version + 1}")
+        dbapi.execute("PRAGMA writable_schema=RESET")
+        if _columns() != wanted:
+            raise sqlite3.DatabaseError("the table came out different")
+        logger.info(f"{table}.{column}: DEFAULT {old}, the JSON esuls up to 0.28 wrote, "
+                    f"is now {new}")
+    except sqlite3.Error as e:
+        dbapi.execute("ROLLBACK TO esuls_default")
+        logger.warning(f"{table}.{column}: DEFAULT {old} left as it is: {e}")
+    finally:
+        dbapi.execute("PRAGMA writable_schema=RESET")
+        dbapi.execute("RELEASE esuls_default")
 
 
 def _constraint(c, schema_class: type):
@@ -3272,23 +3669,46 @@ class _Place:
 
     Of its own so that it can be given up: the request asleep in the kernel
     cannot be taken back, but whatever it gets goes with the descriptor, which
-    the thread closes as soon as it wakes.
+    the thread closes as soon as it wakes. Until then the next one of this
+    process to queue takes it over (`_place_given_up`).
     """
-    __slots__ = ("fd", "gen", "future", "mutex", "answered", "has_next", "next_since",
-                 "got", "dropped", "over", "born", "looked", "suspect", "next_try",
-                 "tries")
+    __slots__ = ("path", "fd", "gen", "loop", "future", "arrived", "mutex", "answered",
+                 "has_next", "next_since", "got", "dropped", "over", "born", "looked",
+                 "suspect", "next_try", "tries")
 
-    def __init__(self, fd: int, gen: _Generation, future: "asyncio.Future"):
-        self.fd, self.gen, self.future = fd, gen, future
+    def __init__(self, path: str, fd: int, gen: _Generation, loop,
+                 arrived: "Callable[[_Place], None]"):
+        self.path, self.fd, self.gen = path, fd, gen
         self.mutex = threading.Lock()
         self.answered = threading.Event()
         self.has_next = self.got = self.dropped = False
         self.over = False               # the thread has nothing left to do
+        self._begin(loop, arrived)
+
+    def _begin(self, loop, arrived) -> None:
+        self.loop, self.arrived, self.future = loop, arrived, loop.create_future()
         self.born = self.next_since = monotonic()
         self.looked = False
         self.suspect = 0                # looks in a row that found the queue stuck
         self.next_try = self.born + _TURN_PATIENCE
         self.tries = 0                  # of `BEGIN`, as the next in line
+
+    def take_over(self, loop, arrived) -> bool:
+        """Wait in it again, for somebody else, if its thread is still asleep."""
+        with self.mutex:
+            if not self.dropped or self.fd is None or self.got or self.over:
+                return False
+            try:
+                wal, mine = os.stat(self.path + "-wal"), os.fstat(self.fd)
+                if (wal.st_dev, wal.st_ino) != (mine.st_dev, mine.st_ino):
+                    return False        # of a database since replaced
+                if self.has_next:       # let go by `drop()`
+                    fcntl.fcntl(self.fd, _OFD_SETLK, self.gen.take_next)
+            except OSError:
+                return False            # another is next now
+            self.dropped = False
+            self._begin(loop, arrived)
+            return True
 
     def close(self) -> None:
         """Once, under `mutex`: the number may be another file's by the second."""
@@ -3312,9 +3732,39 @@ class _Place:
             elif self.has_next:
                 with contextlib.suppress(OSError):
                     fcntl.fcntl(self.fd, _OFD_SETLK, self.gen.free_next)
+            self.loop = self.arrived = self.future = None
+            if self.fd is None:
+                return
+        with _turn_fds_guard:
+            others = _given_up.get(self.path, ())
+            _given_up[self.path] = [p for p in others if p.fd is not None] + [self]
 
 
-def _line_up(place: _Place, loop, arrived: Callable[[_Place], None]) -> None:
+# Places given up whose thread was still asleep, by file. Behind a process
+# stopped inside a transaction every `asyncio.run(db.save())` that timed out
+# left one more thread and descriptor (the audit of 0.30.0).
+_given_up: "dict[str, list[_Place]]" = {}
+
+
+def _place_given_up(path: str, gen: _Generation, loop, arrived) -> Optional[_Place]:
+    if path not in _given_up:
+        return None
+    with _turn_fds_guard:
+        places = _given_up.pop(path, [])
+    found = None
+    kept = []
+    for place in places:
+        if found is None and place.gen is gen and place.take_over(loop, arrived):
+            found = place
+        elif place.fd is not None:
+            kept.append(place)
+    if kept:
+        with _turn_fds_guard:
+            _given_up.setdefault(path, []).extend(kept)
+    return found
+
+
+def _line_up(place: _Place) -> None:
     """In a thread: sleep until the turn is ours, then tell the loop."""
     fd, gen = place.fd, place.gen
     got = False
@@ -3336,6 +3786,7 @@ def _line_up(place: _Place, loop, arrived: Callable[[_Place], None]) -> None:
             place.close()
             return
         place.got, place.over = got, not got
+        loop, arrived = place.loop, place.arrived
     try:
         loop.call_soon_threadsafe(arrived, place)
     except RuntimeError:                # the loop is closed
@@ -3459,6 +3910,36 @@ class _Turn:
                 let_go()                # the place's descriptor, and its lock with it
             self.holder = None
 
+    def pass_on(self) -> "Optional[tuple]":
+        """Give the turn up without letting it go: for the loop of this process
+        that writes next (`take_over`)."""
+        if not self.held:
+            return None
+        if self.expired():
+            self.end()
+            return None
+        fd, self.held, self.holder = self.holder, False, None
+        if fd == self.fd:
+            _detach(self._close)
+            self.fd = self._close = None
+        else:
+            _detach(self._let_go)
+            self._let_go = None
+        return fd, self.gen, self.since
+
+    def take_over(self, passed: "Optional[tuple]") -> None:
+        if passed is None:
+            return
+        fd, gen, since = passed
+        if self.held:                   # cannot be: one turn, one file
+            _close_turn_fd(fd)
+            return
+        self.drop()
+        self.held, self.holder, self.since, self.gen = True, fd, since, gen
+        self.passed = 0
+        self._free = gen.free_turn
+        self._let_go = weakref.finalize(self, _close_turn_fd, fd)
+
     async def queue(self, lock: "_WriteLock", deadline: float) -> bool:
         """Wait for the turn until the next look at the queue, at most until
         `deadline` (loop time); `held` tells if it came. False: this process
@@ -3469,16 +3950,18 @@ class _Turn:
         loop = asyncio.get_running_loop()
         place = self.place
         if place is None:
+            arrived = functools.partial(self._arrived, lock)
+            place = self.place = _place_given_up(self.path, self.gen, loop, arrived)
+        if place is None:
             fd = _open_turn_fd(self.path)
             if fd is None:
                 return False
-            place = self.place = _Place(fd, self.gen, loop.create_future())
+            place = self.place = _Place(self.path, fd, self.gen, loop, arrived)
             try:
                 # Daemon: it sleeps in the kernel until another process is
                 # done, and this one must be able to exit meanwhile.
                 threading.Thread(
-                    target=_line_up, args=(place, loop, functools.partial(self._arrived, lock)),
-                    name="esuls-turn", daemon=True,
+                    target=_line_up, args=(place,), name="esuls-turn", daemon=True,
                 ).start()
             except RuntimeError as e:
                 # No more threads, or memory. Left there, a place nobody waits
@@ -3688,6 +4171,7 @@ def _leave_turns_to_the_parent() -> None:
         with contextlib.suppress(OSError):
             os.close(fd)
     _turn_fds.clear()
+    _given_up.clear()
     for turn in list(_open_turns):
         _detach(turn._close)
         _detach(turn._let_go)
@@ -3720,13 +4204,15 @@ if hasattr(os, "register_at_fork"):
 # taking it costs a lock of the threading module.
 
 
-def _wake(fut: "asyncio.Future") -> None:
-    if not fut.done():
+def _wake(fut: "Optional[asyncio.Future]") -> None:
+    if fut is not None and not fut.done():
         fut.set_result(None)
 
 
 # How long a loop handed the baton has to take it, before it passes on.
 _BATON_ANSWER = 0.1
+# And how soon for the process's turn to go with it.
+_BATON_QUICK = 0.0005
 
 
 class _Baton:
@@ -3739,8 +4225,15 @@ class _Baton:
     So the waiting loops look every `_BATON_ANSWER`, and take back a baton
     handed over longer ago than that and not yet taken. The slow loop's writer
     finds it gone when its loop runs, and waits again.
+
+    The process's turn goes with it. Each loop queued for one of its own, a whole
+    turn of every other process at each change of loop: four loops wrote 238
+    transactions while another process wrote 31,729 (the audit of 0.30.0). But not
+    to loops that take their time (work on the CPU, or the GIL): the file would
+    lie idle meanwhile, and the other processes wrote a sixth of what they could.
     """
-    __slots__ = ("_mutex", "_holder", "_waiting", "_handed", "__weakref__")
+    __slots__ = ("_mutex", "_holder", "_waiting", "_handed", "_turn", "_answer",
+                 "__weakref__")
 
     def __init__(self):
         self._mutex = threading.Lock()
@@ -3748,6 +4241,26 @@ class _Baton:
         self._waiting: "collections.deque" = collections.deque()
         # When the holder was handed the baton, until it takes it.
         self._handed: Optional[float] = None
+        # What `_Turn.pass_on()` gave with it, until then.
+        self._turn: "Optional[tuple]" = None
+        # How long a loop takes to take it: the average of the last ones.
+        self._answer = 0.0
+
+    def quick(self) -> bool:
+        """Whether the loop that waits for it is likely to take it at once."""
+        return self._answer < _BATON_QUICK
+
+    def _taken(self, holder) -> None:
+        """Under `_mutex`."""
+        if self._handed is not None and self._holder is holder:
+            self._answer += (monotonic() - self._handed - self._answer) / 4
+        self._holder, self._handed = holder, None
+
+    def turn(self) -> "Optional[tuple]":
+        """For the new holder: the turn that came with the baton, if any."""
+        with self._mutex:
+            turn, self._turn = self._turn, None
+            return turn
 
     def try_take(self, holder) -> bool:
         with self._mutex:
@@ -3767,7 +4280,7 @@ class _Baton:
             while True:
                 with self._mutex:
                     if self._holder is None or self._holder is holder:
-                        self._holder, self._handed = holder, None
+                        self._taken(holder)
                         if entry is not None:
                             with contextlib.suppress(ValueError):
                                 self._waiting.remove(entry)
@@ -3818,12 +4331,19 @@ class _Baton:
     def taken_by_another(self, holder) -> bool:
         return self._holder is not None and self._holder is not holder
 
-    def give(self, holder) -> None:
+    def give(self, holder, turn: "Optional[tuple]" = None) -> None:
         with self._mutex:
             if self._holder is not holder:
-                return
-            self._holder = self._handed = None
-            self._hand_on()
+                turn, left = None, turn
+            else:
+                left = None
+                self._holder = self._handed = None
+                self._turn = turn or self._turn
+                self._hand_on()
+                if self._holder is None:        # nobody took it
+                    left, self._turn = self._turn, None
+        if left is not None:
+            _close_turn_fd(left[0])
 
     def _hand_on(self) -> None:
         """To the first waiting loop still open; under `_mutex`."""
@@ -3903,10 +4423,20 @@ class _WriteLock(asyncio.Lock):
                 super().release()
                 self.settle()
                 raise
+            self.turn.take_over(self.baton.turn())
         return True
 
+    def give_baton(self) -> None:
+        turn = None
+        if self.baton._waiting:
+            if self.baton.quick():
+                turn = self.turn.pass_on()
+            else:
+                self.turn.end()         # before the next loop queues behind it
+        self.baton.give(self, turn)
+
     def release(self) -> None:
-        self.baton.give(self)
+        self.give_baton()
         super().release()
         self._released = monotonic()
         self.settle()
@@ -4419,6 +4949,13 @@ _off_loop_until: "dict[str, float]" = {}
 _SLOW_DISK = 0.050
 _DISK_CALM = 10.0
 
+# A write that takes this long, ten times the usual one, may have been of many
+# pages, and the next one looks at the WAL (`_after_commit`) however few rows
+# it adds. 32 rows of 1.2 MB made it 40 MB long between two looks, and the
+# writer checkpointed it inside a COMMIT, 91 ms on the loop (the audit of 0.30.0).
+_BIG_WRITE = 0.0003
+_wrote_much: "set[str]" = set()
+
 
 def _commits_off_loop(key: str) -> bool:
     now = monotonic()
@@ -4430,8 +4967,10 @@ def _commits_off_loop(key: str) -> bool:
 
 def _note_write_time(key: str, took: float) -> None:
     """A COMMIT that took longer than a step of the loop: the disk is slow."""
-    if took > _YIELD_EVERY:
-        _off_loop_until[key] = monotonic() + _DISK_CALM
+    if took > _BIG_WRITE:
+        _wrote_much.add(key)
+        if took > _YIELD_EVERY:
+            _off_loop_until[key] = monotonic() + _DISK_CALM
 
 
 def _note_fsync_time(key: str, took: float) -> None:
@@ -4443,6 +4982,7 @@ def _forget_the_disk(key: str) -> None:
     _flushing.pop(key, None)
     _disk_fast.discard(key)
     _off_loop_until.pop(key, None)
+    _wrote_much.discard(key)
 
 
 def _timed(key: str, fn, *args):
@@ -4553,9 +5093,10 @@ def _after_commit(db_path: Path, dbapi) -> None:
     cp = checkpoints.get(key)
     if cp is None:
         cp = checkpoints[key] = _Checkpoints()
-    if cp.rows is not None and 0 <= rows - cp.rows < _LOOK_EVERY:
+    if cp.rows is not None and 0 <= rows - cp.rows < _LOOK_EVERY and key not in _wrote_much:
         return
     cp.rows = rows
+    _wrote_much.discard(key)
     sync = _wal_syncs.get(key)
     if sync is None:
         sync = _wal_syncs[key] = _WalSync()
@@ -4871,10 +5412,10 @@ def _try_inline_write(db_path: Path, lock: _WriteLock, stmt: _FastStmt, params: 
         try:
             return _inline_write(db_path, writer, dbapi, stmt, params)
         finally:
-            lock.turn.end()
             _note_write_time(lock.path, monotonic() - t0)
     finally:
-        lock.baton.give(lock)
+        lock.give_baton()               # and the turn, if another loop waits
+        lock.turn.end()
 
 
 def _inline_write(db_path: Path, writer: Engine, dbapi, stmt: _FastStmt, params: tuple):
@@ -5079,7 +5620,8 @@ async def _drain_writes(queue: _WriteQueue, db_path: Path, lock: _WriteLock) -> 
                     continue
                 cancelled = False
                 try:
-                    if _is_durable(writer) or _commits_off_loop(lock.path):
+                    if (_is_durable(writer) or _commits_off_loop(lock.path)
+                            or any(item[4] for item in batch)):
                         fut = lock.thread.submit(
                             functools.partial(_timed, lock.path, _run_group, dbapi, batch)
                         )
@@ -5124,7 +5666,8 @@ async def _drain_writes(queue: _WriteQueue, db_path: Path, lock: _WriteLock) -> 
             else:
                 fut.cancel()
         queue.pending.clear()
-        raise
+        if not isinstance(e, Exception):
+            raise                       # else its callers have it; nobody awaits this task
     finally:
         if queue.timer is not None:
             queue.timer.cancel()
@@ -5703,6 +6246,7 @@ class AsyncDB(Generic[SchemaType]):
         # Of the class, not of its name: a second `Order` from another module,
         # or the same with strict_schema, found the table "ready" and was
         # never checked against it (the audit of 0.30.0).
+        self._last_moves = _UNKNOWN_MOVES
         self._db_key = (f"{self.db_path}:{self.table_name}:{_class_number(schema_class)}"
                         f"{':strict' if strict_schema else ''}")
 
@@ -6062,11 +6606,16 @@ class AsyncDB(Generic[SchemaType]):
             # holds the write lock, and taking the init lock under it would
             # invert the order the normal path takes them in (init, then
             # write) — two tasks, each holding the lock the other waits for.
-            await self._init_or_migrate_schema(_raw_conn(conn))
-            if isinstance(conn, _TransactionConn):
-                dbapi = _raw_conn(conn).connection.dbapi_connection
-                conn.on_commit.append(functools.partial(
-                    self._ready_after, dbapi, self._schema_now(dbapi)))
+            if not isinstance(conn, _TransactionConn):
+                await self._init_or_migrate_schema(_raw_conn(conn))
+                return
+            await conn.free()
+            raw = _raw_conn(conn)
+            async with conn.alone():        # part of it runs in a thread
+                await self._init_or_migrate_schema(raw)
+            dbapi = raw.connection.dbapi_connection
+            conn.on_commit.append(functools.partial(
+                self._ready_after, dbapi, self._schema_now(dbapi)))
             return
         state = _db_loop_state()
         key = self._path_str
@@ -6102,6 +6651,7 @@ class AsyncDB(Generic[SchemaType]):
                     state["lock_owners"].pop(key, None)
             _initialized_dbs.add(self._db_key)
             self._schema_ready = True
+            _forget_plans(key)
             self._check_dates_once()
 
     def _schema_now(self, dbapi) -> tuple:
@@ -6121,6 +6671,7 @@ class AsyncDB(Generic[SchemaType]):
         may have undone it and ended well: `conn.rollback()`, a savepoint
         rolled back. Marked as ready all the same, the table did not exist for
         the rest of the process (the audit of 0.30.0)."""
+        _forget_plans(self._path_str)
         if self._schema_now(dbapi) == made:
             _initialized_dbs.add(self._db_key)
             self._check_dates_once()
@@ -6486,13 +7037,15 @@ class AsyncDB(Generic[SchemaType]):
         info = conn.execute(
             text(f'PRAGMA table_info("{self.table_name}")')
         )
-        existing = {row[1].lower() for row in info.fetchall()}
+        columns = info.fetchall()
+        existing = {row[1].lower() for row in columns}
         # Values of a NewType or alias an older esuls wrote as JSON (the audit
         # of 0.27.0, V4). Before the new columns: those hold none. In a
         # thread: the first time it reads the column, the whole of it.
         with _db_state_guard:
             declared = list(self._metadata.tables.values())
         await _own_thread_to_the_end(_settle_old_json, conn, self._table, declared)
+        self._settle_json_defaults(conn, {row[1].lower(): row[4] for row in columns})
         retrofit_names: set[str] = set()
         for col in self._table.columns:
             if col.name.lower() in existing:        # as SQLite compares them
@@ -6517,7 +7070,7 @@ class AsyncDB(Generic[SchemaType]):
             )
 
         # Drift detection: surface mismatches the retrofit cannot fix.
-        await self._check_schema_drift(conn, retrofit_names)
+        await self._check_schema_drift(conn, retrofit_names, await self._ensure_checks(conn))
 
     def _ready_on(self, conn: "ConnLike"):
         """`_ensure_schema_initialized(conn)`, as an awaitable that costs
@@ -6526,13 +7079,15 @@ class AsyncDB(Generic[SchemaType]):
         transaction is a good part of what esuls adds to SQLite there."""
         if (self._schema_ready and conn.__class__ is _TransactionConn
                 and conn.path == self._path_str):
+            if conn._busy is not None:
+                return conn.free()
             if monotonic() - _yielded.t <= _YIELD_EVERY:
                 return _DONE
             # A step for the loop every `_YIELD_EVERY`, as `_ensure_engines`
             # gives one: 10,000 save(conn=) held it 185 ms (found re-running
             # the audit on 0.27.0). Nothing else writes meanwhile: the block
             # holds the lock.
-            return _a_step()
+            return _a_step(conn)
         return self._ensure_schema_initialized(conn)
 
     async def _on_conn(self, conn: "ConnLike", fn, long: bool):
@@ -6541,7 +7096,7 @@ class AsyncDB(Generic[SchemaType]):
         loop 959 ms, `save_each` of 20,000 5.7 s (found re-running the audit
         on 0.27.0). The transaction holds the lock, so the thread is free."""
         if long and conn.__class__ is _TransactionConn:
-            return await self._write_lock_in(_db_loop_state()).thread.run(fn)
+            return await conn.off_loop(fn)
         return fn()
 
     def _check_same_file(self, conn: "ConnLike") -> None:
@@ -6629,19 +7184,67 @@ class AsyncDB(Generic[SchemaType]):
         if value is None:
             return ""
         processor = col.type.dialect_impl(dialect).bind_processor(dialect)
-        stored = processor(value) if processor else value
-        if isinstance(stored, memoryview):
-            stored = bytes(stored)
-        if isinstance(stored, bool):
-            return f" DEFAULT {int(stored)}"
-        if isinstance(stored, int) or (isinstance(stored, float) and stored == stored
-                                         and abs(stored) != float("inf")):
-            return f" DEFAULT {stored!r}"
-        if isinstance(stored, str):
-            return " DEFAULT '" + stored.replace("'", "''") + "'"
-        if isinstance(stored, bytes):
-            return f" DEFAULT X'{stored.hex()}'"
-        return ""
+        literal = _sql_literal(processor(value) if processor else value)
+        return f" DEFAULT {literal}" if literal else ""
+
+    def _settle_json_defaults(self, conn: Connection, defaults: "dict[str, str]") -> None:
+        """A column esuls up to 0.28 added with its default has the JSON of it in
+        the table, `DEFAULT '"EUR"'`: a process of an older version of the
+        application, which does not know the column, still wrote it, and it was
+        read with its quotes (the audit of 0.30.0)."""
+        dbapi = conn.connection.dbapi_connection
+        for col in self._table.columns:
+            kind, old = col.info.get("esuls_was_json"), defaults.get(col.name.lower())
+            if not kind or not old:
+                continue
+            (value,) = dbapi.execute(f"SELECT {old}").fetchone()
+            new = _from_old_json(kind, col.type, conn.dialect)(value)
+            literal = _sql_literal(new)
+            if new == value or not literal:
+                continue
+            if kind == "str" and self._default_sql(col, conn.dialect) != f" DEFAULT {literal}":
+                continue                # quotes of its own, for all we know
+            _change_default(dbapi, self.table_name, col.name, old, literal)
+
+    async def _ensure_checks(self, conn: Connection) -> list[str]:
+        """Add the CHECKs declared since the table was made: they were never
+        enforced, and nothing said so. Returns what cannot be, for the drift."""
+        declared = [c for c in self._table.constraints if isinstance(c, CheckConstraint)]
+        if not declared:
+            return []
+        (ddl,) = conn.exec_driver_sql(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
+            (self.table_name,)).fetchone()
+        live = _checks_in(ddl)
+        issues = []
+        for check in declared:
+            sql = str(check.sqltext.compile(
+                dialect=conn.dialect, compile_kwargs={"literal_binds": True}))
+            tokens = _sql_tokens(sql)
+            if tokens in live:
+                continue
+            others = [" ".join(t) for t in live
+                      if t not in [_sql_tokens(str(c.sqltext)) for c in declared]]
+            also = f" The table has CHECK ({'), CHECK ('.join(others)}) too." if others else ""
+            if sqlite3.sqlite_version_info < (3, 53):
+                issues.append(
+                    f"table {self.table_name}: CHECK ({sql}) declared but not in the table, so "
+                    f"not enforced. SQLite before 3.53 adds it only by rebuilding the table, in "
+                    f"a migration.{also}")
+                continue
+            named = f'CONSTRAINT "{check.name}" ' if check.name else ""
+            try:                        # it reads the whole table
+                await _own_thread_to_the_end(
+                    conn.exec_driver_sql, f'ALTER TABLE "{self.table_name}" ADD {named}CHECK ({sql})')
+            except sa_exc.DBAPIError as e:
+                if not _in_transaction(conn.connection.dbapi_connection):
+                    raise
+                issues.append(
+                    f"table {self.table_name}: CHECK ({sql}) declared but not enforced: "
+                    f"{e.orig}. If rows of the table break it, correct them and restart.{also}")
+            else:
+                logger.info(f"{self.table_name}: added missing CHECK ({sql}).{also}")
+        return issues
 
     async def _ensure_indexes(self, conn: Connection) -> list[str]:
         """Create every declared index the live table is missing.
@@ -6747,6 +7350,7 @@ class AsyncDB(Generic[SchemaType]):
         self,
         conn: Connection,
         retrofit_names: set[str],
+        issues: "Optional[list[str]]" = None,
     ) -> None:
         """Diff live schema against dataclass and surface issues.
 
@@ -6764,7 +7368,7 @@ class AsyncDB(Generic[SchemaType]):
         Each is `logger.warning` by default; with `strict_schema=True`,
         the first issue is raised as `RuntimeError` to stop the world.
         """
-        issues: list[str] = []
+        issues = list(issues or ())
 
         info = conn.execute(
             text(f'PRAGMA table_info("{self.table_name}")')
@@ -7055,7 +7659,10 @@ class AsyncDB(Generic[SchemaType]):
             # meanwhile is not created again, empty.
             uri = "file:" + urllib.parse.quote(self._path_str) + "?mode=rw"
             try:
-                raw = sqlite3.connect(uri, uri=True, timeout=5.0)
+                # A reader keeps the WAL from being emptied: a stream() left open
+                # made close() wait 5 s for nothing. It matters after an fsync
+                # failed (`_fsync_failed`).
+                raw = sqlite3.connect(uri, uri=True, timeout=5.0 if wal_of in _fsync_failed else 1.0)
             except sqlite3.Error as e:
                 logger.debug(f"close(): {self.db_path} not reopened: {e}")
                 return not os.path.exists(self._path_str)       # deleted: nothing left in it
@@ -7159,7 +7766,7 @@ class AsyncDB(Generic[SchemaType]):
         ]
 
     @contextlib.asynccontextmanager
-    async def _write_transaction(self, deadline: float):
+    async def _write_transaction(self, deadline: float, thread: _WriterThread):
         """A `_TransactionConn` in a write transaction; the caller holds the lock.
 
         The lock is waited for on the loop (`_open_write`). The transaction
@@ -7170,7 +7777,7 @@ class AsyncDB(Generic[SchemaType]):
         the lock is released.
         """
         writer, dbapi = await _open_write(self.db_path, deadline)
-        conn = _TransactionConn(writer, dbapi, self._path_str)
+        conn = _TransactionConn(writer, dbapi, self._path_str, thread)
         changes = dbapi.total_changes
 
         def _commit() -> None:
@@ -7194,28 +7801,32 @@ class AsyncDB(Generic[SchemaType]):
         try:
             try:
                 yield conn
+                # Over for the tasks it started: during a durable COMMIT, in a
+                # thread, they made a first use on its connection (found
+                # re-running the audit on 0.27.0). Not for what one of them has
+                # under way in the thread.
+                conn.done = True
+                if conn._busy is not None:
+                    await conn.free()
                 if conn._results:
                     conn.buffer_results()
                 conn._dbapi = None
-                # Over for the tasks it started: during a durable COMMIT, in a
-                # thread, they made a first use on its connection (found
-                # re-running the audit on 0.27.0).
-                conn.done = True
                 # A long one in the thread too, even without fsync: the COMMIT
                 # writes its pages to the WAL, 60 ms for 50,000 rows on the
                 # loop (found re-running the audit on 0.27.0).
                 key = self._path_str
                 if (_is_durable(writer) or _changes(dbapi) - changes > _INLINE_LIMIT
                         or _commits_off_loop(key)):
-                    await self._write_lock_in(_db_loop_state()).thread.run(
-                        functools.partial(_timed, key, _commit))
+                    await thread.run(functools.partial(_timed, key, _commit))
                 else:
                     t0 = monotonic()
                     _commit()
                     _note_write_time(key, monotonic() - t0)
             except BaseException:
-                conn._dbapi = None
                 conn.done = True
+                if conn._busy is not None:
+                    await _wait_out(conn._busy)
+                conn._dbapi = None
                 conn.buffer_results()
                 if conn._sa is not None and conn._trans.is_active:
                     conn._trans.rollback()
@@ -7297,7 +7908,13 @@ class AsyncDB(Generic[SchemaType]):
                     dbapi = conn.connection.dbapi_connection
                     dbapi.execute("PRAGMA query_only=1")
                     try:
-                        yield _AwaitableConn(conn)
+                        block = _ReadConn(conn, self._path_str)
+                        try:
+                            yield block
+                        finally:
+                            block.done = True
+                            if block._busy is not None:
+                                await _wait_out(block._busy)
                     finally:
                         with contextlib.suppress(sqlite3.Error):
                             dbapi.execute("PRAGMA query_only=0")
@@ -7315,7 +7932,7 @@ class AsyncDB(Generic[SchemaType]):
                 try:
                     state["lock_owners"][key] = asyncio.current_task()
                     try:
-                        async with self._write_transaction(deadline) as conn:
+                        async with self._write_transaction(deadline, lock.thread) as conn:
                             token = _open_transaction.set(conn)
                             try:
                                 yield conn
@@ -7745,14 +8362,41 @@ class AsyncDB(Generic[SchemaType]):
         await _until_durable(ticket)
         return result
 
-    async def _point_write(self, stmt: _FastStmt, params: tuple) -> int:
+    def _moves(self) -> _Moves:
+        if self._last_moves.stale:
+            self._last_moves = _moves(self._shared_read_dbapi(_get_engines(self.db_path)[1]),
+                                      self._path_str, self.table_name)
+        return self._last_moves
+
+    def _is_long_delete(self, record_id, conn: "Optional[ConnLike]" = None) -> bool:
+        """Whether this row takes many others with it."""
+        moves = self._moves()
+        if not moves.deleting:
+            return False
+        if conn is None:
+            dbapi = self._shared_read_dbapi(_get_engines(self.db_path)[1])
+        else:                           # which sees what the block has written
+            dbapi = getattr(conn, "_dbapi", None) or _raw_conn(conn).connection.dbapi_connection
+        key = self._fast_delete(self._writer_dialect()).bind({_PK_BIND: record_id})
+        return moves.by_delete(dbapi, key)
+
+    def _is_long_update(self, values) -> bool:
+        """Whether changing these columns may change many rows of other tables."""
+        columns = self._moves().columns
+        if not columns:
+            return False
+        names = {v.lower() for v in values}
+        return bool(names & columns) or "" in columns and self._pk_column().name.lower() in names
+
+    async def _point_write(self, stmt: _FastStmt, params: tuple, long: bool = False) -> int:
         """Execute one point write and return its rowcount.
 
         With the writer free it runs at once, inline (`_try_inline_write`).
         Otherwise — another process holds the file, a transaction or batch
         holds the lock, a group is being committed, or the COMMIT is durable —
         it joins the file's queue, and the queue commits it together with
-        whatever else arrived meanwhile (`_drain_writes`).
+        whatever else arrived meanwhile (`_drain_writes`). So does a `long`
+        one, whose group runs in the writer thread.
         """
         state = _db_loop_state()
         key = self._path_str
@@ -7761,7 +8405,7 @@ class AsyncDB(Generic[SchemaType]):
         if queue is None:
             queue = state["queues"][key] = _WriteQueue()
             lock.pending = queue.pending
-        if queue.task is None and not queue.pending and not lock.locked():
+        if queue.task is None and not queue.pending and not lock.locked() and not long:
             result = _try_inline_write(self.db_path, lock, stmt, params)
             if result is not _NOT_NOW:
                 return result
@@ -7769,7 +8413,7 @@ class AsyncDB(Generic[SchemaType]):
             _refuse_to_wait_for_itself(state, key, "a write")
         loop = asyncio.get_running_loop()
         fut = loop.create_future()
-        queue.pending.append((stmt, params, fut, loop.time() + _WRITE_LOCK_TIMEOUT))
+        queue.pending.append((stmt, params, fut, loop.time() + _WRITE_LOCK_TIMEOUT, long))
         if queue.task is None or queue.task.done():
             queue.task = _started(loop, _drain_writes(queue, self.db_path, lock))
         return await fut
@@ -8776,11 +9420,17 @@ class AsyncDB(Generic[SchemaType]):
         """
         if conn is not None:
             await self._ready_on(conn)
-            return self._run_on(conn, self._fast_delete, {_PK_BIND: record_id}) > 0
+            key = {_PK_BIND: record_id}
+            if self._last_moves.deleting and self._is_long_delete(record_id, conn):
+                return await self._on_conn(
+                    conn, lambda: self._run_on(conn, self._fast_delete, key), True) > 0
+            return self._run_on(conn, self._fast_delete, key) > 0
 
         await self._ensure_engines()
         stmt = self._fast_delete(self._writer_dialect())
-        return (await self._point_write(stmt, stmt.bind({_PK_BIND: record_id}))) > 0
+        return (await self._point_write(
+            stmt, stmt.bind({_PK_BIND: record_id}),
+            self._last_moves.deleting and self._is_long_delete(record_id))) > 0
 
     async def delete_many(
         self,
@@ -8808,14 +9458,16 @@ class AsyncDB(Generic[SchemaType]):
             await self._ready_on(conn)
             raw = _raw_conn(conn)
             return await self._on_conn(
-                conn, lambda: raw.execute(stmt).rowcount, not self._bounded(filters, None))
+                conn, lambda: raw.execute(stmt).rowcount,
+                not self._bounded(filters, None) or self._moves().deleting)
 
         await self._ensure_engines()
         # Same rule as reads: a filter the schema cannot bound may scan the
         # table, and a scan does not run on the event loop.
         return await self._locked_write(
             lambda own_conn: own_conn.execute(stmt).rowcount,
-            max_retries=max_retries, in_thread=not self._bounded(filters, None),
+            max_retries=max_retries,
+            in_thread=not self._bounded(filters, None) or self._moves().deleting,
         )
 
     async def update_fields(
@@ -8855,12 +9507,17 @@ class AsyncDB(Generic[SchemaType]):
 
         if conn is not None:
             await self._ready_on(conn)
-            return self._run_on(
-                conn, functools.partial(self._fast_update, values), params) > 0
+            build = functools.partial(self._fast_update, values)
+            if self._last_moves.columns and self._is_long_update(values):
+                return await self._on_conn(
+                    conn, lambda: self._run_on(conn, build, params), True) > 0
+            return self._run_on(conn, build, params) > 0
 
         await self._ensure_engines()
         stmt = self._fast_update(values, self._writer_dialect())
-        return (await self._point_write(stmt, stmt.bind(params))) > 0
+        return (await self._point_write(
+            stmt, stmt.bind(params),
+            bool(self._last_moves.columns) and self._is_long_update(values))) > 0
 
     async def update_many(
         self,
@@ -8914,12 +9571,14 @@ class AsyncDB(Generic[SchemaType]):
             await self._ready_on(conn)
             raw = _raw_conn(conn)
             return await self._on_conn(
-                conn, lambda: raw.execute(stmt).rowcount, not self._bounded(filters, None))
+                conn, lambda: raw.execute(stmt).rowcount,
+                not self._bounded(filters, None) or self._is_long_update(values))
 
         await self._ensure_engines()
         # Same rule as reads: a filter the schema cannot bound may scan the
         # table, and a scan does not run on the event loop.
         return await self._locked_write(
             lambda own_conn: own_conn.execute(stmt).rowcount,
-            max_retries=max_retries, in_thread=not self._bounded(filters, None),
+            max_retries=max_retries,
+            in_thread=not self._bounded(filters, None) or self._is_long_update(values),
         )
