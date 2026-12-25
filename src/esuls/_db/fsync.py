@@ -298,7 +298,7 @@ def _note_fsync_time(opened: _Opened, took: float) -> None:
 
 
 def _timed[T](file: _File, fn: Callable[..., T], *args: Any) -> T:
-    """`fn(*args)`, in a thread, noting how long it took (`_note_write_time`)."""
+    """`fn(*args)`, noting how long it took (`_note_write_time`)."""
     t0 = monotonic()
     try:
         return fn(*args)

@@ -17,7 +17,7 @@ from sqlalchemy.engine.cursor import (
     ResultFetchStrategy,
 )
 
-from .connections import _dbapi_of, _Writer, _WriterConnection
+from .connections import _changes, _dbapi_of, _rollback_quietly, _Writer, _WriterConnection
 from .errors import _LOST, _in_transaction, _wrap_db_error
 
 if TYPE_CHECKING:
@@ -121,13 +121,15 @@ class _TransactionConn(_AwaitableConn):
     """
 
     __slots__ = (
-        "_writer", "_dbapi", "_sa", "_trans", "_lost", "path", "loop", "done", "on_commit",
-        "_results", "_thread", "_keeping", "_user",
+        "writer", "sqlite", "_dbapi", "_sa", "_trans", "_lost", "path", "loop", "done",
+        "on_commit", "_results", "_thread", "_keeping", "_user", "_changes_before",
     )
 
     def __init__(self, writer: _Writer, dbapi: _WriterConnection, path: str,
                  thread: _WriterThread) -> None:
-        self._writer = writer
+        self.writer = writer
+        self.sqlite = dbapi
+        self._changes_before = dbapi.total_changes
         self._thread = thread           # free: the block holds the write lock
         # None once SQLAlchemy has taken over, or the transaction is over: a
         # late `save(conn=)` must not land in somebody else's.
@@ -153,6 +155,58 @@ class _TransactionConn(_AwaitableConn):
     @property
     def busy(self) -> bool:
         return self._keeping is not None and self._keeping.locked()
+
+    @property
+    def changes(self) -> int:
+        """The rows the block has written."""
+        return _changes(self.sqlite) - self._changes_before
+
+    async def end(self) -> None:
+        """Before the COMMIT: over for the tasks the block started too, which during a
+        durable one, in a thread, made a first use on its connection. Not for what
+        one of them has under way in the thread."""
+        self.done = True
+        await self.free()
+        self.buffer_results()
+        self._dbapi = None
+
+    def commit_now(self) -> None:
+        """COMMIT, through SQLAlchemy if it takes part."""
+        trans = self._trans
+        ended = trans is not None and not trans.is_active       # by the caller
+        try:
+            # SQLite may have rolled the transaction back by itself (a full disk):
+            # a COMMIT would succeed on nothing, after what the block ran since was
+            # committed statement by statement.
+            if self._lost or not (ended or self.sqlite.in_transaction):
+                raise sqlite3.OperationalError(_LOST)
+            if trans is None:
+                self.sqlite.commit()
+            elif not ended:
+                trans.commit()
+        except sqlite3.Error as e:
+            raise _wrap_db_error(e, "COMMIT", None, self.writer.dialect) from e
+
+    async def undo(self) -> bool:
+        """ROLLBACK, once nobody uses the connection any more; whether a cancellation
+        came meanwhile."""
+        self.done = True
+        cancelled = await self.settled()
+        self._dbapi = None
+        self.buffer_results()
+        if self._trans is not None and self._trans.is_active:
+            self._trans.rollback()
+        # Without SQLAlchemy; and after a COMMIT that SQLite refused (a deferred
+        # foreign key), which leaves the transaction open while SQLAlchemy considers
+        # it over: every later write on the file failed.
+        _rollback_quietly(self.sqlite)
+        return cancelled
+
+    def let_go(self) -> None:
+        self.done = True
+        if self._sa is not None:
+            self.sqlite.ours = False
+            self._sa.close()
 
     async def free(self) -> None:
         """Wait until nobody keeps the connection. The caller must do what it
@@ -248,7 +302,7 @@ class _TransactionConn(_AwaitableConn):
             dbapi, self._dbapi = self._dbapi, None
             dbapi.begun = True
             try:
-                conn = self._writer.connect()
+                conn = self.writer.connect()
                 try:
                     # The writer may have been disposed under the transaction:
                     # a new connection would run the rest of the block in

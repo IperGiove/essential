@@ -105,51 +105,43 @@ class _Baton:
         another process keeps the file."""
         loop = asyncio.get_running_loop()
         end = loop.time() + timeout
-        entry = None
+        place = None                    # ours in `_waiting`
         try:
             while True:
                 with self._mutex:
-                    if self._holder is None or self._holder is holder:
-                        self._holder, self._handed = holder, None
-                        if entry is not None:
-                            with contextlib.suppress(ValueError):
-                                self._waiting.remove(entry)
-                        return
-                    if (self._handed is not None
-                            and monotonic() - self._handed > _BATON_ANSWER):
-                        self._holder = self._handed = None   # not taken: on to the next
-                        if entry is not None:
-                            with contextlib.suppress(ValueError):
-                                self._waiting.remove(entry)
+                    if self._ignored() and self._holder is not holder:
+                        self._leave(place)
+                        place = None
+                        self._holder = self._handed = None
                         self._hand_on()
-                        if self._holder is holder or self._holder is None:
-                            self._holder, self._handed = holder, None
-                            return
-                        entry = None
-                    if entry is None or entry[2].done():
-                        if entry is not None:
-                            with contextlib.suppress(ValueError):
-                                self._waiting.remove(entry)
-                        entry = (holder, loop, loop.create_future())
-                        self._waiting.append(entry)
+                    if self._holder is None or self._holder is holder:
+                        self._leave(place)
+                        self._holder, self._handed = holder, None
+                        return
+                    if place is None or place[2].done():
+                        self._leave(place)
+                        place = (holder, loop, loop.create_future())
+                        self._waiting.append(place)
                 left = end - loop.time()
                 if left <= 0:
-                    raise TimeoutError
-                await asyncio.wait((entry[2],), timeout=min(left, _BATON_ANSWER))
-        except BaseException as e:
+                    raise sa_exc.OperationalError(
+                        "waiting for another event loop of this process to write",
+                        None, sqlite3.OperationalError("database is locked"),
+                    )
+                await asyncio.wait((place[2],), timeout=min(left, _BATON_ANSWER))
+        except BaseException:
             with self._mutex:
-                handed = self._holder is holder
-                if entry is not None:
-                    with contextlib.suppress(ValueError):
-                        self._waiting.remove(entry)
-            if handed:                  # it came as we gave up: pass it on
-                self.give(holder)
-            if isinstance(e, TimeoutError):
-                raise sa_exc.OperationalError(
-                    "waiting for another event loop of this process to write",
-                    None, sqlite3.OperationalError("database is locked"),
-                ) from None
+                self._leave(place)
+            self.give(holder)           # if it came as we gave up: pass it on
             raise
+
+    def _ignored(self) -> bool:
+        """Handed over, and not taken since."""
+        return self._handed is not None and monotonic() - self._handed > _BATON_ANSWER
+
+    def _leave(self, place: tuple[Any, ...] | None) -> None:
+        with contextlib.suppress(ValueError):       # handed the baton: not there any more
+            self._waiting.remove(place)
 
     def lend(self, holder: _WriteLock) -> None:
         """`holder` is done with the writer, but its loop may not be running to

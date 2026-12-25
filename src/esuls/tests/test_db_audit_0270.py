@@ -973,7 +973,7 @@ async def test_on_a_slow_disk_the_commits_leave_the_loop(tmp_path, monkeypatch):
         await db.save(_Row(name="in a block"), conn=conn)
     assert seen == [("_run_group", "esuls-writer")]
     assert [t for _, t in timed] == ["esuls-writer", "esuls-writer"]
-    assert timed[1][0] == "_commit"                     # the block's COMMIT
+    assert timed[1][0] == "commit_now"                  # the block's COMMIT
     assert {r.name for r in await db.find()} == {"fast", "slow", "in a block"}
 
     monkeypatch.setattr(db_cli, "_DISK_CALM", 0.0)
