@@ -3,10 +3,9 @@
 import asyncio
 import contextlib
 import functools
-import inspect
 import random
 import sqlite3
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
@@ -134,56 +133,31 @@ class _LockedWrites(_Core[SchemaType]):
                 dbapi.ours = False
                 conn._sa.close()
 
-    async def _execute_with_retry(self, action: Callable[[], Any], *, max_retries: int = 3,
-                                  in_thread: bool = False) -> Any:
-        """Run `action` (a SYNCHRONOUS no-arg callable) with BUSY/stale retries.
-
-        Exponential backoff on BUSY/LOCKED; stale-connection errors drop the
-        engine cache so the next attempt builds a fresh pair. The action runs
-        inline — the sleep between attempts is the only await, which is exactly
-        what it should be: the loop is released while WAITING, not while working.
-        """
-        last_error = None
-        for attempt in range(max_retries):
+    async def _execute_with_retry[T](
+        self, action: Callable[[], Awaitable[T]], *, max_retries: int = 3,
+    ) -> T:
+        """`await action()`, `max_retries` times at most and once at least: again
+        when SQLite says "busy", after a pause that doubles each time, and when
+        the connection turned out closed, on engines looked up anew."""
+        attempt = 1
+        while True:
             try:
-                # A batch is the one write whose size the caller chooses, so it
-                # is the one that can hold the loop for as long as the list is
-                # long. It runs in a thread — safely, because the caller holds
-                # the write lock, so no other writer can reach the connection.
-                result = await asyncio.to_thread(action) if in_thread else action()
-                # The action is normally synchronous now, but an async one still
-                # works: callers outside this module (and the tests that pin the
-                # retry policy) predate the change.
-                if inspect.isawaitable(result):
-                    result = await result
-                return result
+                return await action()
             except Exception as e:
-                last_error = e
-                if attempt < max_retries - 1:
-                    if _is_sqlite_busy(e):
-                        # Exponential backoff with jitter (×0.5..×1.5).
-                        # The randomisation desynchronises concurrent
-                        # retries — otherwise N tasks hitting BUSY at the
-                        # same instant would all retry together and pile
-                        # right back on the lock.
-                        wait_time = (
-                            0.2 * (2 ** attempt) * random.uniform(0.5, 1.5)
-                        )
-                        logger.debug(
-                            f"DB busy/locked, retry {attempt + 1}/{max_retries} "
-                            f"in {wait_time}s"
-                        )
-                        await asyncio.sleep(wait_time)
-                        continue
-                    if _db_closed(e):
-                        self._forget_engines()
-                        logger.debug(
-                            f"Stale connection, reconnecting "
-                            f"(retry {attempt + 1}/{max_retries})"
-                        )
-                        continue
-                raise
-        raise last_error  # pragma: no cover — loop always raises on last attempt
+                if attempt >= max_retries:
+                    raise
+                if _is_sqlite_busy(e):
+                    # The jitter (×0.5..×1.5) keeps tasks refused together from
+                    # coming back together.
+                    pause = 0.2 * 2 ** (attempt - 1) * random.uniform(0.5, 1.5)
+                    logger.debug(f"DB busy/locked, retry {attempt}/{max_retries} in {pause}s")
+                    await asyncio.sleep(pause)
+                elif _db_closed(e):
+                    self._forget_engines()
+                    logger.debug(f"Stale connection, reconnecting (retry {attempt}/{max_retries})")
+                else:
+                    raise
+            attempt += 1
 
     async def _locked_write[T](
         self, fn: Callable[[Connection], T], *, max_retries: int = 3, in_thread: bool = False,

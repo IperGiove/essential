@@ -438,6 +438,21 @@ async def test_max_retries_kwarg_honored(temp_db, db, monkeypatch):
     assert calls["n"] == 4, f"expected 4 attempts, got {calls['n']}"
 
 
+async def test_max_retries_0_is_one_attempt(temp_db):
+    """It saved nothing, and raised "exceptions must derive from BaseException"."""
+    @dataclass
+    class Row(IdModel):
+        n: int = 0
+
+    db = AsyncDB(temp_db, "rows", Row)
+    assert await db.save_batch([Row(id="a"), Row(id="b")], max_retries=0) == 2
+    assert await db.save_each([Row(id="c")], max_retries=0) == 1
+    assert await db.update_many({"n": 1}, id="a", max_retries=0) == 1
+    assert await db.delete_many(n=1, max_retries=0) == 1
+    assert await db.count() == 2
+    await db.close()
+
+
 # ────────────────────────────────────────────────────────────────────────
 # 13. PR A — Schema-drift warning + strict_schema
 # ────────────────────────────────────────────────────────────────────────

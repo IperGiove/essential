@@ -57,6 +57,8 @@ On such a column `find(order_by="c", limit=10)` sorted the table on the event lo
   and `close()` itself 0.1 s. With SQLite 3.51.2 or older it is as before.
 - The rows of an `insert().returning()` of many, first read after the block, were
   lost.
+- `save_batch(..., max_retries=0)` and `save_each(..., max_retries=0)` saved nothing and
+  raised "exceptions must derive from BaseException". Now one attempt, as with 1.
 - `aggregate()` with a `group_by` column that has the name of an aggregate (`count`)
   says so, in place of SQLAlchemy's "Ambiguous column name"; a column given twice is
   taken once.
