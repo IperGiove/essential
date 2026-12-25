@@ -10,9 +10,11 @@ from .values import _UTCDateTimeDecorator, _UTC_TEXT_GLOB, _in_utc_text
 from .old_json import (
     _Look, _aliases_of, _convert_old_json, _keys_and_triggers_off, _old_json_where,
 )
+from .models import SchemaType
+from .locked import _LockedWrites
 
 
-class _StoredValues:
+class _StoredValues(_LockedWrites[SchemaType]):
     """A table's values, looked at once per process and rewritten if need be."""
 
     def _check_dates_once(self) -> None:

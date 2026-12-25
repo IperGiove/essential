@@ -6,7 +6,7 @@ import functools
 import sqlite3
 from pathlib import Path
 from time import monotonic
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+from typing import Optional, TYPE_CHECKING
 
 from loguru import logger
 from sqlalchemy import text
@@ -27,12 +27,15 @@ from .locks import _open_write, _transaction_here
 from .block import _TransactionConn, _guarded, _raw_conn, _still_open
 from .moves import _forget_moves
 from .migrations import _apply_pending_migrations, _discover_migrations, _no_transaction_end
+from .models import SchemaType
+from .stored import _StoredValues
+from .drift import _Drift
 
 if TYPE_CHECKING:
     from .block import ConnLike
 
 
-class _Schema:
+class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
     """An `AsyncDB`'s table: made, migrated and checked before its first use."""
 
     async def _ensure_schema_initialized(
@@ -414,16 +417,6 @@ class _Schema:
             return _a_step(conn)
         return self._ensure_schema_initialized(conn)
 
-    async def _before_sql(self, conn: "Optional[ConnLike]" = None) -> None:
-        """The table made ready, before a filter or an ordering is written: how a
-        column compares depends on what the file has (`_drift_of_types`). As the
-        first use of a table with its numbers in TEXT, `delete_many(c__lt=50)`
-        compared text: of 9, 10 and 100 it deleted 10 and 100."""
-        if conn is None:
-            await self._ensure_engines()
-        else:
-            await self._ready_on(conn)
-
     def _check_same_file(self, conn: "ConnLike") -> None:
         """`conn=` must be a connection to this AsyncDB's file. One of another
         file wrote this table, and its schema and migrations, into that file:
@@ -476,36 +469,3 @@ class _Schema:
                     self._metadata.remove(current)
                 self._metadata._add_table(self._table.name, self._table.schema, self._table)
                 self._file.owners[self.table_name] = self.schema_class
-
-    async def list_migrations(self) -> List[Dict[str, Any]]:
-        """List all migrations next to this db with their applied status.
-
-        Returns a list of dicts: ``{version, description, source, applied}``.
-        Because the AsyncDB constructor (well, first-use of any method)
-        applies any pending migrations automatically, in normal usage
-        every entry comes back ``applied=True``. The method is most
-        useful right after writing a new migration to verify it was
-        picked up — or in a health-check endpoint that wants to log
-        which schema version is live.
-
-        For pre-apply discovery (e.g. CI dry-runs), call the
-        module-level `discover_migrations(path)` instead.
-        """
-        if not self.migrations_dir.is_dir():
-            return []
-        migs = _discover_migrations(self.migrations_dir)
-        if not migs:
-            return []
-        # A read: on the reader, so it neither takes nor waits for the write lock.
-        _, reader = await self._ensure_engines()
-        with reader.connect() as conn:
-            current = (conn.execute(text("PRAGMA user_version"))).scalar() or 0
-        return [
-            {
-                "version": m.version,
-                "description": m.description,
-                "source": m.source.name,
-                "applied": m.version <= current,
-            }
-            for m in migs
-        ]

@@ -6,7 +6,7 @@ from decimal import Decimal
 from typing import Any, Dict
 
 from sqlalchemy import (
-    bindparam, Boolean, cast as sa_cast, Column, Float, func, Integer, literal, Numeric,
+    bindparam, Boolean, cast as sa_cast, Float, func, Integer, literal, Numeric,
     select, Text, type_coerce,
 )
 from sqlalchemy.sql.elements import ColumnElement
@@ -16,6 +16,8 @@ from .common import _SQLITE, _UNSET
 from .values import _FromJSONText, _is_clause
 from .decimals import _NumberColumn, _is_number_type
 from .block import _is_connection
+from .models import SchemaType
+from .core import _Core
 
 
 def _many_values(lhs, values: list):
@@ -65,7 +67,7 @@ def _holds_numbers(sa_type) -> bool:
 _MANY_IN = 1000
 
 
-class _Filters:
+class _Filters(_Core[SchemaType]):
     """Column names, operators and filters of an `AsyncDB`."""
 
     # ──────────────── validation helpers ────────────────
@@ -115,17 +117,6 @@ class _Filters:
             return name, op
         name, _, op = key.partition("__")
         return name, op or "eq"
-
-    def _pk_column(self) -> Column:
-        """The primary key, whatever its name: one declared `primary_key` and not
-        named `id` made every save fail on `ON CONFLICT (id)`."""
-        pk = list(self._table.primary_key.columns)
-        if len(pk) != 1:
-            raise ValueError(
-                f"{self.schema_class.__name__}: by-key operations need a single "
-                f"primary key column; this table has {[c.name for c in pk]}"
-            )
-        return pk[0]
 
     def _columns_first(self, into: dict, max_retries, conn):
         """Move into `into` the keywords that name a column of the schema

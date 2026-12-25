@@ -19,6 +19,8 @@ from .tables import (
     _change_default, _checks_in, _clash_free_name, _or_null, _sql_literal, _sql_tokens,
 )
 from .old_json import _from_old_json
+from .models import SchemaType
+from .core import _Core
 
 
 # Constraints SQLite adds to an existing table only by rebuilding it:
@@ -31,7 +33,7 @@ _REBUILD = (
 )
 
 
-class _Drift:
+class _Drift(_Core[SchemaType]):
     """The CHECKs, indexes, defaults and columns a table has, against those declared."""
 
     def _unique_alone(self, name: str) -> bool:

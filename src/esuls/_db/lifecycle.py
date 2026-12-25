@@ -5,9 +5,10 @@ import os
 import sqlite3
 import urllib.parse
 from time import monotonic, sleep
-from typing import TYPE_CHECKING
+from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
 from loguru import logger
+from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from .threads import _YIELD_EVERY, _own_thread_to_the_end, _wait_out, _yielded
@@ -22,23 +23,17 @@ from .locks import (
 )
 from .checkpoints import _Checkpoints
 from .moves import _forget_moves
+from .migrations import _discover_migrations
+from .models import SchemaType
+from .schema import _Schema
 
 if TYPE_CHECKING:
+    from .block import ConnLike
     from .files import _Opened
 
 
-class _Lifecycle:
+class _Lifecycle(_Schema[SchemaType]):
     """Opening the file, closing it, and the checkpoints asked for."""
-
-    def _forget_engines(self) -> None:
-        """A connection was found closed: look the file's engines up again.
-
-        The instance's own cache only. The engines are shared by the file's
-        other instances, possibly in the middle of a write.
-        """
-        self._file.here().drop_read_conn()
-        self._engines = None
-        self._schema_ready = False
 
     async def _get_write_lock(self) -> _WriteLock:
         """Return the per-loop, per-db-path write lock.
@@ -288,3 +283,46 @@ class _Lifecycle:
                 return await _own_thread_to_the_end(_run)
             finally:
                 _rollback_quietly(dbapi)
+
+    async def _before_sql(self, conn: "Optional[ConnLike]" = None) -> None:
+        """The table made ready, before a filter or an ordering is written: how a
+        column compares depends on what the file has (`_drift_of_types`). As the
+        first use of a table with its numbers in TEXT, `delete_many(c__lt=50)`
+        compared text: of 9, 10 and 100 it deleted 10 and 100."""
+        if conn is None:
+            await self._ensure_engines()
+        else:
+            await self._ready_on(conn)
+
+    async def list_migrations(self) -> List[Dict[str, Any]]:
+        """List all migrations next to this db with their applied status.
+
+        Returns a list of dicts: ``{version, description, source, applied}``.
+        Because the AsyncDB constructor (well, first-use of any method)
+        applies any pending migrations automatically, in normal usage
+        every entry comes back ``applied=True``. The method is most
+        useful right after writing a new migration to verify it was
+        picked up — or in a health-check endpoint that wants to log
+        which schema version is live.
+
+        For pre-apply discovery (e.g. CI dry-runs), call the
+        module-level `discover_migrations(path)` instead.
+        """
+        if not self.migrations_dir.is_dir():
+            return []
+        migs = _discover_migrations(self.migrations_dir)
+        if not migs:
+            return []
+        # A read: on the reader, so it neither takes nor waits for the write lock.
+        _, reader = await self._ensure_engines()
+        with reader.connect() as conn:
+            current = (conn.execute(text("PRAGMA user_version"))).scalar() or 0
+        return [
+            {
+                "version": m.version,
+                "description": m.description,
+                "source": m.source.name,
+                "applied": m.version <= current,
+            }
+            for m in migs
+        ]

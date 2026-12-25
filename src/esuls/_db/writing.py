@@ -26,12 +26,13 @@ from .block import _raw_conn
 from .moves import _Moves, _moves
 from .writes import _FastStmt, _NOT_NOW, _PK_BIND, _Queued, _drain_writes, _try_inline_write
 from .models import SchemaType
+from .reading import _Reading
 
 if TYPE_CHECKING:
     from .block import ConnLike
 
 
-class _Writing:
+class _Writing(_Reading[SchemaType]):
     """The writes of an `AsyncDB`."""
 
     def _resolve_conflict_target(

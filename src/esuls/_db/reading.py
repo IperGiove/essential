@@ -18,6 +18,8 @@ from .values import _EnumDecorator, _FromJSONText
 from .decimals import _DecimalDecorator, _decimal_ordered
 from .writes import _FAST_FILTER_OPS, _FAST_READS, _FastRead, _NOT_NOW
 from .models import SchemaType
+from .filters import _Filters
+from .transactions import _Transactions
 
 
 def _first(value, *_):
@@ -50,7 +52,7 @@ def _as_list(names: Optional[Union[str, List[str]]]) -> List[str]:
     return [names] if isinstance(names, str) else list(names)
 
 
-class _Reading:
+class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
     """The reads of an `AsyncDB`."""
 
     def _bounded(self, filters: Dict[str, Any], limit: Optional[int], order_by=None,
