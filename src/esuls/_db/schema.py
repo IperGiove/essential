@@ -92,7 +92,9 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
             await here.lock.acquire_from_block()
             try:
                 here.init_owner = here.owner = asyncio.current_task()
-                await self._run_migrations(deadline)
+                if await self._run_migrations(deadline):
+                    # They may take longer than any wait.
+                    deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
                 await self._init_schema_in_own_transaction(deadline)
             finally:
                 here.init_owner = here.owner = None
@@ -124,8 +126,9 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
             self._file.opened.ready.add(self._db_key)
             self._check_dates_once()
 
-    async def _run_migrations(self, deadline: float) -> None:
+    async def _run_migrations(self, deadline: float) -> bool:
         """Apply the pending migrations, before the automatic changes and on their own.
+        Whether there were any.
 
         Before: one that adds a column the dataclass already has would find it there.
         On their own: in a caller's transaction, a failed one could be committed in
@@ -138,18 +141,18 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
         that leaves a broken reference is rolled back.
         """
         if not self.migrations_dir.is_dir():
-            return
+            return False
         migrations = _discover_migrations(self.migrations_dir)
         if not migrations:
-            return
+            return False
         dbapi = self._file.here().lock.writer().dbapi
         if dbapi.execute("PRAGMA user_version").fetchone()[0] >= migrations[-1].version:
-            return
+            return False
         if dbapi.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' "
             "AND name NOT LIKE 'sqlite_%' LIMIT 1"
         ).fetchone() is None:
-            return              # a new database: schema init makes it at the last version
+            return False        # a new database: schema init makes it at the last version
         off = dbapi
         off.execute("PRAGMA foreign_keys=OFF")
         try:
@@ -217,6 +220,7 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
                     if db is not self:
                         db._schema_ready = False
                 self._file.opened.ready.clear()
+        return bool(applied)
 
     async def _init_schema_in_own_transaction(self, deadline: float) -> None:
         async with _TransactionToTakeOver(self._file, deadline) as (writer, dbapi):

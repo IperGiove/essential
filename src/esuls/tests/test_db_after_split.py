@@ -286,6 +286,34 @@ async def test_every_call_waits_from_when_it_was_made(db, monkeypatch, what):
     assert max(took) < 0.8
 
 
+async def test_the_wait_after_a_long_migration_begins_when_it_ends(tmp_path, monkeypatch):
+    """A migration longer than the 30 s left none for the rest of the table's first use:
+    another program writing just then made it fail."""
+    monkeypatch.setattr(db_cli, "_WRITE_LOCK_TIMEOUT", 0.3)
+    path = tmp_path / "x.db"
+    async with AsyncDB(path, "rows", _Row) as db:
+        await db.count()
+    (tmp_path / "migrations").mkdir()
+    (tmp_path / "migrations" / "0001_slow.py").write_text(
+        "import asyncio\n"
+        "version = 1\ndescription = 'slow'\n"
+        "async def upgrade(conn):\n"
+        "    await asyncio.sleep(0.4)\n"
+    )
+    other = sqlite3.connect(path, isolation_level=None)
+    real = AsyncDB._run_migrations
+
+    async def _then_another_writes(self, deadline):
+        applied = await real(self, deadline)
+        other.execute("BEGIN IMMEDIATE")
+        asyncio.get_running_loop().call_later(0.1, other.execute, "COMMIT")
+        return applied
+    monkeypatch.setattr(AsyncDB, "_run_migrations", _then_another_writes)
+    async with AsyncDB(path, "rows", _Row) as db:
+        assert await db.count() == 0
+    other.close()
+
+
 async def test_a_commit_of_a_file_closed_meanwhile_leaves_no_descriptor(tmp_path, monkeypatch):
     """The fsync it waited for was of the file opened next, which nobody closes."""
     db = AsyncDB(tmp_path / "x.db", "rows", _Row, synchronous="FULL")
