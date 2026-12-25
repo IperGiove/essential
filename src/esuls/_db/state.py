@@ -26,8 +26,9 @@ if TYPE_CHECKING:
 # The readers' engine is the process's. A connection that writes is an event loop's, and
 # so is its lock.
 
-# Reentrant: under it the garbage collector may destroy a task left halfway through a
-# write, whose clean-up closes the connection it was using (`_Writer.close`).
+# Taken after a loop's `_WriteLock.mutex`, never before it. Reentrant: `close()` closes
+# under it the writers nobody uses (`_Writer.close`), and the garbage collector may run
+# any clean-up there.
 _db_state_guard = threading.RLock()
 
 
