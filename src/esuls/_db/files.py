@@ -5,6 +5,7 @@ object: its `_File`. A connection that writes belongs to one event loop (`_Write
 """
 import asyncio
 import contextlib
+import math
 import threading
 import weakref
 from typing import TYPE_CHECKING
@@ -13,7 +14,7 @@ from loguru import logger
 from sqlalchemy import MetaData
 from sqlalchemy.engine import Connection, Engine
 
-from .checkpoints import _Checkpoints, _WalSync
+from .checkpoints import _WalSync
 from .connections import _WRITE_LOCK_TIMEOUT
 from .fsync import _FsyncRounds, _WalFd
 from .locks import _WriteLock
@@ -37,7 +38,8 @@ class _Opened:
         "path", "shut", "reader", "marker", "synchronous", "writers", "no_writers", "spare",
         "ready", "in_wal", "moves",
         "dates_checked", "dates_looks", "dates_tasks",
-        "wal_fd", "wal_sync", "flushing", "disk_fast", "off_loop_until", "wrote_much",
+        "wal_fd", "wal_sync", "flushing", "disk_fast", "off_loop_until",
+        "not_looked_at", "checkpointed",
     )
 
     def __init__(self, path: str) -> None:
@@ -74,14 +76,18 @@ class _Opened:
         self.disk_fast = False
         # The COMMITs run in the writer thread until this time (monotonic).
         self.off_loop_until = 0.0
-        self.wrote_much = False         # look at the WAL at the next commit
+        # Rows written since the last look at the WAL (`_LOOK_EVERY`): the next commit
+        # looks, if infinite.
+        self.not_looked_at = math.inf
+        # (salts, pages) of the WAL at the end of the last checkpoint.
+        self.checkpointed: tuple[bytes | None, int] = (None, 0)
 
 
 class _InLoop:
     """What one event loop keeps of a file: asyncio's locks, tasks and futures
     belong to a loop, and so does the connection its short reads share."""
     __slots__ = ("lock", "owner", "queue", "init_lock", "init_owner", "read_conn",
-                 "fsyncs", "checkpoints")
+                 "fsyncs", "checkpoint")
 
     def __init__(self, file: _File) -> None:
         self.lock = _WriteLock(file)
@@ -93,7 +99,7 @@ class _InLoop:
         self.init_owner: asyncio.Task | None = None
         self.read_conn: Connection | None = None     # `AsyncDB._loop_read_conn`
         self.fsyncs = _FsyncRounds()
-        self.checkpoints = _Checkpoints()
+        self.checkpoint: asyncio.Task | None = None
 
     def in_use(self) -> bool:
         return (self.lock.locked() or self.lock.waiting > 0 or self.init_lock.locked()

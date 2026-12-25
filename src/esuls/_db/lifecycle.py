@@ -14,7 +14,6 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from .block import ConnLike
-from .checkpoints import _Checkpoints
 from .connections import _WRITE_LOCK_TIMEOUT, _has_wal_reset_bug, _open_reader, _rollback_quietly
 from .files import _Opened
 from .fsync import _drop_wal_fd, _FsyncRounds
@@ -106,9 +105,9 @@ class _Lifecycle(_Schema[SchemaType]):
         await _end_date_checks(file.opened)
         if here.queue.task is not None:
             await asyncio.wait((here.queue.task,))
-        cp, here.checkpoints = here.checkpoints, _Checkpoints()
-        if cp.task is not None:
-            await asyncio.wait((cp.task,))
+        checkpoint, here.checkpoint = here.checkpoint, None
+        if checkpoint is not None:
+            await asyncio.wait((checkpoint,))
         lock = here.lock
         await lock.acquire_from_block()
         try:

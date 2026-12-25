@@ -49,6 +49,15 @@ the four loops is 18 ms, and was 4. Under `synchronous="FULL"` the loops of a pr
 share their fsyncs: on a disk that does 180 a second, 4 of them commit 310 transactions
 a second and 8 about 600, and were 180 however many.
 
+### Checkpoints for nothing, and one whose error was lost
+
+- With `asyncio.run()` around each write, an fsync that failed in a checkpoint was not
+  recorded: under `synchronous="FULL"` the next writes were confirmed as durable.
+- With a reader that keeps the WAL from starting over, each of those writes ran a
+  checkpoint: 600 for 600 saves. Now none.
+- Processes that found the WAL long together each ran one: more than half of those of
+  three processes were for nothing. Now none.
+
 ### Wrong results in 0.32.0: `await conn.execute()` in a `transaction()`
 
 0.32.0 moved it to a thread. A review of that version found that it

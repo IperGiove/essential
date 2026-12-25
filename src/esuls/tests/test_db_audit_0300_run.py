@@ -320,15 +320,14 @@ def test_a_checkpoint_ends_although_its_loop_has_stopped(tmp_path, monkeypatch):
 
     async def _start():
         await db.save(_Row(id="a"), skip_errors=False)
-        cp = db_cli._Checkpoints()
         with monkeypatch.context() as short:
             short.setattr(db_cli, "_CHECKPOINT_FRAMES", 1)
-            cp.task = asyncio.ensure_future(db_cli._run_checkpoint(cp, db._file))
+            task = asyncio.ensure_future(db_cli._run_checkpoint(db._file))
             await asyncio.sleep(0.03)
-        return cp
+        return task
 
-    cp = loop.run_until_complete(_start())
-    assert not cp.task.done()
+    task = loop.run_until_complete(_start())
+    assert not task.done()
     time.sleep(0.3)
     with contextlib.closing(sqlite3.connect(db.db_path, timeout=0)) as other:
         other.execute("BEGIN IMMEDIATE")        # another process
@@ -339,7 +338,7 @@ def test_a_checkpoint_ends_although_its_loop_has_stopped(tmp_path, monkeypatch):
             return await db.save(_Row(id="b"), skip_errors=False)
 
     assert asyncio.run(_save())                 # another loop of this one
-    loop.run_until_complete(asyncio.wait_for(cp.task, 5))
+    loop.run_until_complete(asyncio.wait_for(task, 5))
     assert loop.run_until_complete(db.save(_Row(id="c"), skip_errors=False))
     loop.run_until_complete(db.close())
     loop.close()

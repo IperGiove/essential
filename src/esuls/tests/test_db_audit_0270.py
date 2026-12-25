@@ -452,8 +452,7 @@ async def test_a_checkpoint_io_error_counts_as_a_failed_fsync(tmp_path, monkeypa
 
     monkeypatch.setattr(db_cli, "_checkpoint_file", _eio)
     monkeypatch.setattr(db_cli, "_CHECKPOINT_FRAMES", 1)
-    cp = db_cli._Checkpoints()
-    await db_cli._run_checkpoint(cp, db._file)
+    await db_cli._run_checkpoint(db._file)
     with pytest.raises(sa_exc.OperationalError, match="fsync"):
         await db.save(_Row(id="b"), skip_errors=False)
     await db.close()
@@ -890,13 +889,12 @@ async def test_the_checkpoint_starts_the_wal_over_itself(tmp_path, monkeypatch):
         await db.save(_Row(name=str(i)), skip_errors=False)
     key = str(path)
     before = db_cli._wal_salts_at(key, 1)
-    cp = db_cli._Checkpoints()
     with monkeypatch.context() as short:
         short.setattr(db_cli, "_CHECKPOINT_FRAMES", 1)
-        await db_cli._run_checkpoint(cp, db._file)
+        await db_cli._run_checkpoint(db._file)
     after = db_cli._wal_salts_at(key, 1)
     assert before is not None and after != before          # started over already
-    assert cp.last == (after, 0)
+    assert db._file.opened.checkpointed == (after, 0)
     await db.save(_Row(name="next"), skip_errors=False)
     assert db_cli._wal_salts_at(key, 1) == after             # appended, no restart
     assert await db.count() == 301

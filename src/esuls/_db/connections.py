@@ -81,7 +81,7 @@ class _Writer:
     one; the point writes use it directly (`dbapi`). Both under the loop's
     `_WriteLock`, which opens it and closes it.
     """
-    __slots__ = ("engine", "dialect", "opened", "durable", "shares_fsync", "dbapi")
+    __slots__ = ("engine", "dialect", "opened", "durable", "shares_fsync", "dbapi", "rows")
 
     def __init__(self, opened: _Opened) -> None:
         self.opened = opened
@@ -97,6 +97,7 @@ class _Writer:
         self.durable = opened.synchronous != "NORMAL"
         # And do so by one fsync for many (`_durability_ticket`): the file is in WAL.
         self.shares_fsync = False
+        self.rows = 0                   # `total_changes`, at its last commit
         _listen_on_writer(self)
         try:
             # Opening it runs the `connect` PRAGMAs. `raw_connection()` does not

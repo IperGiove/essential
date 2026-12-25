@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import functools
+import math
 import os
 import threading
 from collections.abc import Callable, Coroutine
@@ -287,7 +288,7 @@ def _commits_off_loop(file: _File) -> bool:
 def _note_write_time(file: _File, took: float) -> None:
     """A COMMIT that took longer than a step of the loop: the disk is slow."""
     if took > _BIG_WRITE:
-        file.opened.wrote_much = True
+        file.opened.not_looked_at = math.inf
         if took > _YIELD_EVERY:
             file.opened.off_loop_until = monotonic() + _DISK_CALM
 

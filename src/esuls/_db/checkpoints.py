@@ -46,21 +46,9 @@ if TYPE_CHECKING:
 _SYNC_FRAMES = 1000
 
 
-# Rows written between two looks at the WAL. A look costs ~15 µs, half a point
-# write; a row adds a handful of pages (its own, and one per index).
+# Rows written to a file, by any event loop, between two looks at its WAL. A look costs
+# ~15 µs, half a point write; a row adds a handful of pages (its own, and one per index).
 _LOOK_EVERY = 32
-
-
-class _Checkpoints:
-    """The background checkpoints of one file, in one event loop."""
-    __slots__ = ("rows", "task", "last")
-
-    def __init__(self) -> None:
-        # The writer's `total_changes` at the last look; the first write looks.
-        self.rows: int | None = None
-        self.task: asyncio.Task | None = None
-        # (salts, pages) of the WAL at the end of the last checkpoint.
-        self.last: tuple[bytes | None, int] = (None, 0)
 
 
 class _WalSync:
@@ -165,11 +153,12 @@ def _after_commit(file: _File, writer: _Writer) -> None:
         rows = writer.dbapi.total_changes
     except sqlite3.Error:
         return                          # closed under us
-    key, opened, cp = file.path, writer.opened, file.here().checkpoints
-    if cp.rows is not None and 0 <= rows - cp.rows < _LOOK_EVERY and not opened.wrote_much:
+    key, opened, here = file.path, writer.opened, file.here()
+    opened.not_looked_at += rows - writer.rows
+    writer.rows = rows
+    if opened.not_looked_at < _LOOK_EVERY:
         return
-    cp.rows = rows
-    opened.wrote_much = False
+    opened.not_looked_at = 0
     sync = opened.wal_sync
     synced_salts, synced = sync.done
     salts, (long, unsynced, unsynced_new) = _wal_reaches(
@@ -179,22 +168,22 @@ def _after_commit(file: _File, writer: _Writer) -> None:
         synced, unsynced = 0, unsynced_new
     if unsynced and salts is not None and not sync.running() and not writer.shares_fsync:
         _start_sync(opened, salts, synced + _SYNC_FRAMES)
-    if not long or (cp.task is not None and not cp.task.done()):
+    if not long or (here.checkpoint is not None and not here.checkpoint.done()):
         return
     # The same WAL the last checkpoint left: a reader on an old snapshot keeps
     # it from starting over. Wait for as many new pages, not for every commit.
-    last_salts, pages = cp.last
+    last_salts, pages = opened.checkpointed
     if salts == last_salts and _wal_salts_at(key, pages + _CHECKPOINT_FRAMES) is None:
         return
     # Not through the loop's task factory: an eager one would run it here and now,
     # inside the write that is ending, and take that write's lock for its own.
-    cp.task = asyncio.Task(_run_checkpoint(cp, file), loop=asyncio.get_running_loop())
+    here.checkpoint = asyncio.Task(_run_checkpoint(file), loop=asyncio.get_running_loop())
 
 
 def _checkpoint_file(
     path: str, writer: sqlite3.Connection | None = None,
 ) -> tuple[bytes | None, int]:
-    """Checkpoint the file on a connection of its own; returns `_Checkpoints.last`.
+    """Checkpoint the file on a connection of its own; returns `_Opened.checkpointed`.
 
     With `writer`, the writer connection in the empty transaction that holds
     the write lock, the WAL is started over here as well (`_restart_wal`).
@@ -253,7 +242,7 @@ def _restart_wal(dbapi: sqlite3.Connection) -> bool:
         return False
 
 
-async def _run_checkpoint(cp: _Checkpoints, file: _File) -> None:
+async def _run_checkpoint(file: _File) -> None:
     """One checkpoint, in a thread, while this task holds both write locks: the
     asyncio one for this process, and an empty `BEGIN IMMEDIATE` on the writer for
     the others. The checkpoint itself needs a second connection: SQLite refuses one
@@ -261,11 +250,13 @@ async def _run_checkpoint(cp: _Checkpoints, file: _File) -> None:
     """
     key, lock = file.path, file.here().lock
     loop = asyncio.get_running_loop()
+    cancelled = False
     try:
         async with lock:
             if file.opened.reader is None:
                 return                  # closed meanwhile, and `close()` checkpoints
-            dbapi = lock.writer().dbapi
+            writer = lock.writer()
+            dbapi = writer.dbapi
             await _begin_immediate(lock, dbapi, loop.time() + _WRITE_LOCK_TIMEOUT)
             if _wal_salts_at(key, _CHECKPOINT_FRAMES) is None:
                 _rollback_quietly(dbapi)
@@ -276,10 +267,7 @@ async def _run_checkpoint(cp: _Checkpoints, file: _File) -> None:
                 _rollback_quietly(dbapi)
                 raise
             cancelled = await _wait_out(fut)
-            if cancelled:
-                fut.exception()         # retrieved: the cancellation wins
-                raise asyncio.CancelledError()
-            cp.last = fut.result()
+            writer.opened.checkpointed = fut.result()
     except Exception as e:
         if _io_error(e):
             # SQLite fsyncs the WAL before a checkpoint: an I/O error there is
@@ -288,3 +276,5 @@ async def _run_checkpoint(cp: _Checkpoints, file: _File) -> None:
             logger.error(f"checkpoint of {key} failed: {e}")
         else:
             logger.debug(f"background checkpoint of {key} skipped: {e}")
+    if cancelled:                       # `asyncio.run()` does, as soon as the write is over
+        raise asyncio.CancelledError()
