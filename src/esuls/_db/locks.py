@@ -230,6 +230,19 @@ class _WriteLock(asyncio.Lock):
                 raise
         return True
 
+    async def acquire_from_block(self) -> None:
+        """`acquire()`, not waiting for ever inside a `transaction()` on another file:
+        whoever has this one may be waiting for that."""
+        tx = _open_transaction.get()
+        if tx is None or tx.done or not self.locked():
+            await self.acquire()
+            return
+        try:
+            async with asyncio.timeout(_WRITE_LOCK_TIMEOUT):
+                await self.acquire()
+        except TimeoutError:
+            raise _locked_out(f", inside a transaction() on {tx.path}") from None
+
     def release(self) -> None:
         self.baton.give(self)
         super().release()
@@ -276,9 +289,9 @@ class _WriteLock(asyncio.Lock):
             self.turn.end()
 
 
-def _locked_out() -> sa_exc.OperationalError:
+def _locked_out(where: str = "") -> sa_exc.OperationalError:
     return sa_exc.OperationalError(
-        "waiting for the file's write lock", None,
+        f"waiting for the file's write lock{where}", None,
         sqlite3.OperationalError("database is locked"),
     )
 

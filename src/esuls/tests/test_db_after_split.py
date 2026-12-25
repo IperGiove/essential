@@ -4,6 +4,7 @@ import asyncio
 import errno
 import inspect
 import os
+import sqlite3
 import threading
 import time
 import typing
@@ -204,3 +205,76 @@ async def test_a_call_as_another_task_closes_opens_the_file_again(db, monkeypatc
         await asyncio.create_task(self.close())
     monkeypatch.setattr(AsyncDB, "_ensure_schema_initialized", _closed_meanwhile)
     assert await call(db)
+
+
+# ─── waits end ───────────────────────────────────────────────────────────
+
+async def _block_in(first, then):
+    """A write on `then`, inside a `transaction()` on `first`."""
+    async with first.transaction():
+        await asyncio.sleep(0.02)
+        async with then.transaction():
+            pass
+
+
+async def _batch_in(first, then):
+    async with first.transaction():
+        await asyncio.sleep(0.02)
+        await then.save_batch([_Row()])
+
+
+async def _first_use_in(first, then):
+    async with first.transaction():
+        await asyncio.sleep(0.02)
+        await AsyncDB(then.db_path, "others", _Row).count()
+
+
+async def _checkpoint_in(first, then):
+    async with first.transaction():
+        await asyncio.sleep(0.02)
+        await then.checkpoint()
+
+
+@pytest.mark.parametrize("how", [_block_in, _batch_in, _first_use_in, _checkpoint_in])
+async def test_two_transactions_that_wait_for_each_other_give_up(tmp_path, monkeypatch, how):
+    """Each inside its own on the file the other wants: they waited for ever, with both
+    files locked for every process."""
+    monkeypatch.setattr(db_cli, "_WRITE_LOCK_TIMEOUT", 0.3)
+    a, b = (AsyncDB(tmp_path / f"{name}.db", "rows", _Row) for name in "ab")
+    await a.count(), await b.count()
+    told = await asyncio.wait_for(
+        asyncio.gather(how(a, b), how(b, a), return_exceptions=True), 5)
+    assert any("database is locked" in str(e) for e in told)
+    assert await a.save(_Row(id="a"), skip_errors=False)
+    assert await b.save(_Row(id="b"), skip_errors=False)
+    await a.close(), await b.close()
+
+
+async def test_transactions_may_wait_long_for_each_other_on_one_file(db, monkeypatch):
+    """The 30 s are for what may never come: another process, another file."""
+    monkeypatch.setattr(db_cli, "_WRITE_LOCK_TIMEOUT", 0.1)
+
+    async def _slow():
+        async with db.transaction():
+            await asyncio.sleep(0.08)
+    await asyncio.gather(*[_slow() for _ in range(5)])
+
+
+@pytest.mark.parametrize("what", ["save_batch", "first use"])
+async def test_every_call_waits_from_when_it_was_made(db, monkeypatch, what):
+    """Eight together on a file locked by another program: the last gave up after 240 s,
+    eight times 30, and a batch tried again past its 30 s."""
+    monkeypatch.setattr(db_cli, "_WRITE_LOCK_TIMEOUT", 0.4)
+    other = sqlite3.connect(db.db_path, isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")
+    new = AsyncDB(db.db_path, "others", _Row)
+
+    async def _call():
+        start = time.monotonic()
+        with pytest.raises(sa_exc.OperationalError, match="database is locked"):
+            await (db.save_batch([_Row()]) if what == "save_batch" else new.get_by_id("a"))
+        return time.monotonic() - start
+
+    took = await asyncio.gather(*[_call() for _ in range(8)])
+    other.close()
+    assert max(took) < 0.8

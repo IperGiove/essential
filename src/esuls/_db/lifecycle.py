@@ -237,7 +237,9 @@ class _Lifecycle(_Schema[SchemaType]):
         if _inside_its_own_transaction(self._file):
             return await _own_thread_to_the_end(_run)
         deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
-        async with self._file.here().lock:
+        lock = self._file.here().lock
+        await lock.acquire_from_block()
+        try:
             if mode != "PASSIVE":
                 return await _own_thread_to_the_end(_run)
             _, dbapi = await _open_write(self._file, deadline)
@@ -245,6 +247,8 @@ class _Lifecycle(_Schema[SchemaType]):
                 return await _own_thread_to_the_end(_run)
             finally:
                 _rollback_quietly(dbapi)
+        finally:
+            lock.release()
 
     async def _before_sql(self, conn: ConnLike | None = None) -> None:
         """The table made ready, before a filter or an ordering is written: how a

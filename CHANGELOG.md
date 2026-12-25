@@ -95,6 +95,12 @@ On such a column `find(order_by="c", limit=10)` sorted the table on the event lo
   be told failed ("not confirmed on disk"), being safe.
 - `find`, `count` or `get_by_id` as another task closed the same `AsyncDB`: `TypeError:
   'NoneType' object is not subscriptable`. It opens the file again.
+- Two tasks, each inside a `transaction()` on one file and writing to the other's,
+  **waited for each other for ever**, with both files locked for every process.
+  "database is locked" after 30 s now, as `save` already said.
+- On a file kept locked by another program, the 30 s of a table's first use began when
+  those of the call before it had passed: 240 s for the eighth of eight together. And
+  `save_batch`, `update_many` and `delete_many` tried again when theirs had passed.
 - `aggregate()` with a `group_by` column that has the name of an aggregate (`count`)
   says so, in place of SQLAlchemy's "Ambiguous column name"; a column given twice is
   taken once.

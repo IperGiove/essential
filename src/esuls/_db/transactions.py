@@ -75,7 +75,7 @@ class _Transactions(_Lifecycle[SchemaType]):
         # From the call: ten transactions queued here behind another process's lock
         # each waited the whole 30 s after the one before, the tenth 300 s.
         deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
-        await lock.acquire()
+        await lock.acquire_from_block()
         try:
             here.owner = asyncio.current_task()
             writer, dbapi = await _open_write(self._file, deadline)

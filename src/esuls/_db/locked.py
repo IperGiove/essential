@@ -45,18 +45,19 @@ class _LockedWrites(_Core[SchemaType]):
             return await conn.off_loop(fn)
         return fn()
 
-    async def _execute_with_retry[T](
-        self, action: Callable[[], Awaitable[T]], *, max_retries: int = 3,
+    async def _retried_until[T](
+        self, deadline: float, action: Callable[[], Awaitable[T]], max_retries: int,
     ) -> T:
         """`await action()`, `max_retries` times at most and once at least: again
         when SQLite says "busy", after a pause that doubles each time, and when
-        the connection turned out closed, on engines looked up anew."""
+        the connection turned out closed, on engines looked up anew. Not past
+        `deadline` (loop time), the one of the call."""
         attempt = 1
         while True:
             try:
                 return await action()
             except Exception as e:
-                if attempt >= max_retries:
+                if attempt >= max_retries or asyncio.get_running_loop().time() >= deadline:
                     raise
                 if _is_sqlite_busy(e):
                     # The jitter (×0.5..×1.5) keeps tasks refused together from
@@ -110,9 +111,9 @@ class _LockedWrites(_Core[SchemaType]):
                 used.append(writer)
                 return result
 
-        await lock.acquire()
+        await lock.acquire_from_block()
         try:
-            result = await self._execute_with_retry(_attempt, max_retries=max_retries)
+            result = await self._retried_until(deadline, _attempt, max_retries)
             ticket = _ticket_after_commit(self._file, used[-1])
         finally:
             lock.release()

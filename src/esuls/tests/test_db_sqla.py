@@ -16,6 +16,7 @@ Covers:
 """
 import asyncio
 import logging
+import math
 import sqlite3
 import warnings
 from dataclasses import dataclass, field
@@ -428,13 +429,13 @@ async def test_max_retries_kwarg_honored(temp_db, db, monkeypatch):
     # With max_retries=1, the loop runs the action once and re-raises
     # without retrying.
     with pytest.raises(_MarkerBusy):
-        await db._execute_with_retry(flaky, max_retries=1)
+        await db._retried_until(math.inf, flaky, 1)
     assert calls["n"] == 1, f"expected 1 attempt, got {calls['n']}"
 
     # With max_retries=4, the loop runs the action 4 times.
     calls["n"] = 0
     with pytest.raises(_MarkerBusy):
-        await db._execute_with_retry(flaky, max_retries=4)
+        await db._retried_until(math.inf, flaky, 4)
     assert calls["n"] == 4, f"expected 4 attempts, got {calls['n']}"
 
 
@@ -1493,7 +1494,7 @@ async def test_retry_backoff_includes_jitter(temp_db, db, monkeypatch):
         raise _MarkerBusy("synthetic")
 
     with pytest.raises(_MarkerBusy):
-        await db._execute_with_retry(flaky, max_retries=4)
+        await db._retried_until(math.inf, flaky, 4)
 
     # 3 sleeps for 4 attempts (after the first 3 failures).
     assert len(sleeps) == 3

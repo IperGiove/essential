@@ -79,6 +79,7 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
                 f"same file would wait for the migration to end: in upgrade(conn) "
                 f"use conn.execute(...), or this AsyncDB's writes with conn=conn"
             )
+        deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
         # One per file: with one per loop, a first use on another file inside a
         # transaction() waited for an init that waited for that transaction,
         # for good.
@@ -88,13 +89,14 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
                 return
             # The write lock too: the writer connection may be in use by a
             # thread that holds it (a batch, a durable COMMIT).
-            async with here.lock:
+            await here.lock.acquire_from_block()
+            try:
                 here.init_owner = here.owner = asyncio.current_task()
-                try:
-                    await self._run_migrations()
-                    await self._init_schema_in_own_transaction()
-                finally:
-                    here.init_owner = here.owner = None
+                await self._run_migrations(deadline)
+                await self._init_schema_in_own_transaction(deadline)
+            finally:
+                here.init_owner = here.owner = None
+                here.lock.release()
             self._file.opened.ready.add(self._db_key)
             self._schema_ready = True
             _forget_moves(self._file)
@@ -122,7 +124,7 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
             self._file.opened.ready.add(self._db_key)
             self._check_dates_once()
 
-    async def _run_migrations(self) -> None:
+    async def _run_migrations(self, deadline: float) -> None:
         """Apply the pending migrations, before the automatic changes and on their own.
 
         Before: one that adds a column the dataclass already has would find it there.
@@ -152,7 +154,6 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
         off = dbapi
         off.execute("PRAGMA foreign_keys=OFF")
         try:
-            deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
             async with _transaction_to_take_over(self._file, deadline) as (writer, dbapi):
                 with _guarded(dbapi), writer.engine.begin() as conn:
                     if conn.execute(text("PRAGMA foreign_keys")).scalar():
@@ -218,8 +219,7 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
                         db._schema_ready = False
                 self._file.opened.ready.clear()
 
-    async def _init_schema_in_own_transaction(self) -> None:
-        deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
+    async def _init_schema_in_own_transaction(self, deadline: float) -> None:
         async with _transaction_to_take_over(self._file, deadline) as (writer, dbapi):
             with _guarded(dbapi), writer.connect() as own_conn:
                 trans = own_conn.begin()
