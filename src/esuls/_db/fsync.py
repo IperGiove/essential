@@ -50,12 +50,13 @@ class _WalFd:
     opened later only if nobody has seen it yet. Opened for each fsync, it could
     miss the error, and confirm as durable commits that are lost.
     """
-    __slots__ = ("fd", "ino", "guard", "closed", "failed")
+    __slots__ = ("fd", "ino", "guard", "begun", "closed", "failed")
 
     def __init__(self) -> None:
         self.fd: int | None = None
         self.ino: tuple | None = None
         self.guard = threading.Lock()
+        self.begun = 0                  # fsyncs, in any event loop
         self.closed = False             # by `close()`: nobody would close it again
         # The error of an fsync that failed. The kernel tells it once: not to the event
         # loop whose fsync came next.
@@ -100,22 +101,30 @@ def _drop_wal_fd(opened: _Opened) -> None:
 def _fsync_wal(opened: _Opened, sync_dir: bool) -> None:
     """Flush the file's WAL: every frame written before the call is on disk after it.
 
+    One for all the event loops that ask while another's runs: whoever comes after it
+    finds one that began since it asked, and has ended.
+
     The first time, the directory too, as SQLite does for a WAL it created:
     otherwise the WAL's own directory entry could be lost with the frames.
     """
     path, kept = opened.path, opened.wal_fd
+    begun = kept.begun
     with kept.guard:
-        fd = kept.keep(path + "-wal")
-        if fd is None:
-            return  # no WAL: a checkpoint moved everything into the file, and synced it
-        try:
-            _sync_fd(fd)
-        except OSError as e:
-            kept.failed = _FsyncFailed(*e.args)
-            raise kept.failed from e
-        finally:
-            if kept.closed:             # before this thread had its turn
-                kept.drop()
+        if kept.begun == begun:
+            fd = kept.keep(path + "-wal")
+            if fd is None:
+                return  # no WAL: a checkpoint moved everything into the file, and synced it
+            kept.begun += 1             # not before: opening it may have failed
+            try:
+                _sync_fd(fd)
+            except OSError as e:
+                kept.failed = _FsyncFailed(*e.args)
+                raise kept.failed from e
+            finally:
+                if kept.closed:         # before this thread had its turn
+                    kept.drop()
+        elif kept.failed is not None:
+            raise kept.failed.with_traceback(None)
     if sync_dir:
         try:
             dir_fd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)

@@ -1,6 +1,8 @@
 """Several event loops of one process on a file: each writes on a connection of its own."""
 import asyncio
 import contextlib
+import errno
+import functools
 import os
 import sqlite3
 import sys
@@ -196,3 +198,77 @@ async def test_a_row_saved_during_a_turn_does_not_end_it(temp_db, monkeypatch):
         monkeypatch.setattr(db_cli, "_TURN_SECONDS", 0.0)
         await db.save(TestItem(name="too long"), skip_errors=False)
         assert not lock.turn.held
+
+
+# ─── one fsync for several loops ─────────────────────────────────────────
+
+
+def _in_threads(*calls):
+    """What each raised, if anything; each begins once the one before is under way."""
+    told = [None] * len(calls)
+
+    def _run(i, call):
+        try:
+            call()
+        except OSError as e:
+            told[i] = e
+    threads = [threading.Thread(target=_run, args=(i, c)) for i, c in enumerate(calls)]
+    for thread in threads:
+        thread.start()
+        time.sleep(0.05)
+    for thread in threads:
+        thread.join(10)
+    return told
+
+
+@pytest.fixture
+def durable(temp_db):
+    db = AsyncDB(temp_db, "items", TestItem, synchronous="FULL")
+    asyncio.run(db.save(TestItem(name="a"), skip_errors=False))
+    yield db
+    asyncio.run(db.close())
+
+
+def test_loops_that_wait_for_an_fsync_share_the_next(durable, monkeypatch):
+    synced = []
+    monkeypatch.setattr(db_cli, "_sync_fd", lambda fd: (synced.append(fd), time.sleep(0.3)))
+    sync = functools.partial(db_cli._fsync_wal, durable._file.opened, False)
+    assert _in_threads(sync, sync, sync, sync) == [None] * 4
+    # The first's began before the others asked, and may have missed their commits.
+    assert len(synced) == 2
+
+
+def test_an_fsync_that_did_not_begin_covers_nobody(durable, monkeypatch):
+    """The second has no descriptor left to open the -wal with; the third, which asked
+    when it did, was told that its commit was safe."""
+    synced, opens, real = [], [], db_cli._WalFd.keep
+
+    def _keep(kept, wal):
+        opens.append(wal)
+        if len(opens) == 2:
+            raise OSError(errno.EMFILE, "Too many open files")
+        return real(kept, wal)
+    monkeypatch.setattr(db_cli._WalFd, "keep", _keep)
+    monkeypatch.setattr(db_cli, "_sync_fd", lambda fd: (synced.append(fd), time.sleep(0.2)))
+    sync = functools.partial(db_cli._fsync_wal, durable._file.opened, False)
+    first, second, third = _in_threads(sync, sync, sync)
+    assert first is None and third is None
+    assert second is not None and second.errno == errno.EMFILE
+    assert len(synced) == 2
+
+
+def test_a_shared_fsync_that_fails_fails_for_all(durable, monkeypatch):
+    calls = []
+
+    def _sync_fd(fd):
+        calls.append(fd)
+        time.sleep(0.2)
+        if len(calls) == 2:
+            raise OSError(errno.EIO, "Input/output error")
+    monkeypatch.setattr(db_cli, "_sync_fd", _sync_fd)
+    opened = durable._file.opened
+    sync = functools.partial(db_cli._fsync_wal, opened, False)
+    first, second, third = _in_threads(sync, sync, sync)
+    assert first is None and len(calls) == 2
+    assert isinstance(second, db_cli._FsyncFailed) and isinstance(third, db_cli._FsyncFailed)
+    opened.wal_fd.failed = None

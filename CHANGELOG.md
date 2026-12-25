@@ -34,6 +34,21 @@ They shared one, and what a loop left halfway was on the connection the next one
 with: hence the losses above. Two loops of a process now meet in SQLite and in the
 queue, as two processes do. A program with one loop at a time sees no difference.
 
+With several that write at once, in rows or transactions a second, in memory:
+
+| | 0.32.0 | now |
+|---|---|---|
+| 2 loops, a `save()` at a time | 7,500 | 37,000 |
+| 4 loops, a `save()` at a time | 6,100 | 37,000 |
+| 4 loops, a `transaction()` at a time | 4,700 | 12,000 |
+| 2 processes of 2 loops, a `save()` at a time | 6,800 | 36,000 |
+| 4 processes, a `save()` at a time | 12,000 | 37,000 |
+
+A writer goes on for 4 ms while others wait, and not for one write: the longest wait of
+the four loops is 18 ms, and was 4. Under `synchronous="FULL"` the loops of a process
+share their fsyncs: on a disk that does 180 a second, 4 of them commit 310 transactions
+a second and 8 about 600, and were 180 however many.
+
 ### Wrong results in 0.32.0: `await conn.execute()` in a `transaction()`
 
 0.32.0 moved it to a thread. A review of that version found that it
