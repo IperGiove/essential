@@ -69,12 +69,14 @@ except ImportError:                     # pragma: no cover  (Windows)
 # Python are compiled against headers older than these locks and lack the names.
 _OFD_GETLK, _OFD_SETLK, _OFD_SETLKW = 36, 37, 38
 
-# How long a process goes on writing while others wait. Each change of process
-# costs ~0.5 ms or more: the new one starts from an empty page cache.
-_TURN_SECONDS = 0.010
+# How long an event loop goes on writing while others wait. Each change costs ~0.5 ms or
+# more: the new one starts from an empty page cache. Four loops that never stop wrote
+# 40,000 rows a second with 10 ms and waited 42 ms at worst; 36,000 and 18 ms with 4;
+# 33,000 and 11 ms with 2.
+_TURN_SECONDS = 0.004
 # The first look at the queue after lining up; and how long after a look that finds
 # NEXT held and TURN free come those that confirm it. Between two turns that is so
-# for a moment: at 10 ms, the length of a turn, the looks kept falling on it.
+# for a moment: at intervals as long as a turn, the looks kept falling on it.
 _TURN_LOOK = 0.010
 _TURN_RELOOKS = (0.003, 0.007)
 # Without a turn for this long, try `BEGIN IMMEDIATE` all the same, and again

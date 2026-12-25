@@ -271,7 +271,7 @@ print(await db.list_migrations())
   each), then queue without it. Stopped INSIDE a transaction it holds SQLite's own lock, and everybody waits.
 - On 64-bit Linux the processes and loops writing to a file queue for it in order
   of arrival, asleep in the kernel until their turn (two locks on the `-wal`
-  file). One that writes without a pause goes on for 10 ms, then lets the next one
+  file). One that writes without a pause goes on for 4 ms, then lets the next one
   in: with N of them a write waits up to about N-1 times that. Elsewhere, and
   against programs that do not queue, such as the `sqlite3` shell, a writer tries
   again after a pause.
