@@ -139,8 +139,6 @@ class _WriteBlock(contextlib.AbstractAsyncContextManager[_AwaitableConn]):
         await _until_durable(ticket)
 
     async def _undo(self, error: BaseException) -> None:
-        if isinstance(error, GeneratorExit) and self.conn.busy:
-            return                      # destroyed with its loop: nothing to wait for
         if await self.conn.undo() and not isinstance(error, asyncio.CancelledError):
             raise asyncio.CancelledError() from error
 

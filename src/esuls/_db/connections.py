@@ -136,6 +136,7 @@ class _Writer:
                 logger.warning("an event loop ended in the middle of a write: rolled back")
                 self.dbapi.set_authorizer(None)     # a migration's, which refuses it
                 self.dbapi.rollback()   # first: a cursor left open keeps the file locked
+        with contextlib.suppress(sqlite3.Error):
             self.dbapi.close()
         with _db_state_guard:
             self.opened.writers.discard(self)

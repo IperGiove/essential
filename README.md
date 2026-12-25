@@ -248,7 +248,9 @@ print(await db.list_migrations())
   are: they queue for the file in the same way, and nothing one leaves halfway
   touches the other. A loop that ends leaves its connection to the next one, so
   that an `asyncio.run()` per write does not open it each time; one that ends in
-  the middle of a write is rolled back, and its connection closed.
+  the middle of a write is rolled back, and its connection closed, the next time
+  the process uses esuls from another loop. Until then the file stays locked for
+  other processes: end a loop with `asyncio.run()`, which cancels its tasks.
 - Inside `transaction()` every write to the same file goes through `conn=conn`.
   A write without it, from the block's own task, would wait for the block
   forever: it raises `RuntimeError` at once. A table used for the first time

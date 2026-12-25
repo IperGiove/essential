@@ -11,6 +11,7 @@ import threading
 import time
 
 import pytest
+import sqlalchemy.exc as sa_exc
 
 import esuls.db_cli as db_cli
 from esuls.db_cli import AsyncDB
@@ -190,7 +191,7 @@ async def test_a_row_saved_during_a_turn_does_not_end_it(temp_db, monkeypatch):
         await db.count()
         await _until(lambda: not lock.turn.held)        # the one the table was made in
         await db.save(TestItem(name="nobody waits"), skip_errors=False)
-        assert not lock.turn.held
+        await _until(lambda: not lock.turn.held)        # two steps later, if in a thread
         async with lock:                # as after waiting for it
             assert lock.turn.take()
         for k in range(5):
@@ -198,7 +199,7 @@ async def test_a_row_saved_during_a_turn_does_not_end_it(temp_db, monkeypatch):
             assert lock.turn.held
         monkeypatch.setattr(db_cli, "_TURN_SECONDS", 0.0)
         await db.save(TestItem(name="too long"), skip_errors=False)
-        assert not lock.turn.held
+        await _until(lambda: not lock.turn.held)
 
 
 # ─── a file closed while other loops use it ──────────────────────────────
@@ -372,6 +373,89 @@ def test_a_loop_that_opens_another_file_meanwhile_leaves_nothing_of_this_one(
     assert took < 5 and not left
 
 
+def test_close_does_not_wait_for_a_checkpoint_that_is_over(temp_db, monkeypatch):
+    """The task that ran it gives the lock back when its loop runs again, which may be
+    never: 30 s."""
+    db = AsyncDB(temp_db, "items", TestItem)
+    loop = asyncio.new_event_loop()
+    begun, go, ended = (threading.Event() for _ in range(3))
+    real = db_cli._checkpoint_and_end
+
+    def _slow(*args):
+        begun.set()
+        go.wait(10)
+        try:
+            return real(*args)
+        finally:
+            ended.set()
+    monkeypatch.setattr(db_cli, "_checkpoint_and_end", _slow)
+
+    async def _save():
+        await db.save(TestItem(name="a", value=0), skip_errors=False)
+        with monkeypatch.context() as short:
+            short.setattr(db_cli, "_CHECKPOINT_FRAMES", 1)
+            started.append(asyncio.ensure_future(db_cli._run_checkpoint(db._file)))
+            await asyncio.to_thread(begun.wait, 10)
+    started = []
+    loop.run_until_complete(_save())
+    go.set()
+    assert ended.wait(10) and not started[0].done()
+    t0 = time.monotonic()
+    asyncio.run(db.close())
+    assert time.monotonic() - t0 < 5 and not _open_files(temp_db)
+    # And the loop can go on.
+    assert loop.run_until_complete(db.save(TestItem(name="next", value=0), skip_errors=False))
+    loop.run_until_complete(db.close())
+    loop.close()
+
+
+def test_a_ctrl_c_that_leaves_the_mutex_held_blocks_nobody(temp_db, monkeypatch):
+    """Python may raise it between taking a lock and the `with` that gives it back."""
+    db = AsyncDB(temp_db, "items", TestItem)
+    loop = asyncio.new_event_loop()
+    loop.run_until_complete(db.save(TestItem(name="a", value=0), skip_errors=False))
+    db_cli._loops[loop].files[db._file].lock.mutex.acquire()
+    monkeypatch.setattr(db_cli, "_WRITE_LOCK_TIMEOUT", 1)
+    done = []
+
+    def _elsewhere():
+        asyncio.run(db.close())
+        done.append("closed")
+        loop.close()
+        done.append(asyncio.run(db.save(TestItem(name="b", value=0), skip_errors=False)))
+        asyncio.run(db.close())
+        done.append(_open_files(temp_db))
+    thread = threading.Thread(target=_elsewhere, daemon=True)
+    thread.start()
+    thread.join(20)
+    assert done == ["closed", True, []]
+
+
+def test_a_read_as_the_file_is_closed_leaves_no_connection(temp_db, monkeypatch):
+    """Opened after `close()` had seen to its loop, no later `close()` knew of it."""
+    db = AsyncDB(temp_db, "items", TestItem)
+    item = TestItem(name="a", value=0)
+    asyncio.run(db.save(item, skip_errors=False))
+    here, closed, real = threading.Event(), threading.Event(), type(db)._on_hot
+
+    def _late(self, *args):
+        here.set()
+        closed.wait(10)
+        return real(self, *args)
+    monkeypatch.setattr(type(db), "_on_hot", _late)
+    other = _InAThread()
+    read = other.start(db.get_by_id(item.id))
+    assert here.wait(10)
+    asyncio.run(db.close())
+    closed.set()
+    assert read.result(10).name == "a"
+    end = time.monotonic() + 3          # a thread may still be looking at the dates
+    while (left := _open_files(temp_db)) and time.monotonic() < end:
+        time.sleep(0.01)
+    other.stop()
+    assert not left
+
+
 def test_close_sees_a_loop_that_is_closed_while_it_waits(temp_db):
     """In the middle of a block, which nobody will end: 30 s."""
     db = AsyncDB(temp_db, "items", TestItem)
@@ -406,20 +490,49 @@ def test_close_sees_a_loop_that_is_closed_while_it_waits(temp_db):
     kept.clear()
 
 
+def _batch_that_stops(started, go, count=5000):
+    """Rows whose saving stops in the middle, in the writer thread, until `go`."""
+    class _Slow(str):
+        def __conform__(self, _):       # asked by sqlite3 as it comes to this row
+            started.set()
+            go.wait(10)
+            return str(self)
+    rows = [TestItem(name=str(i), value=i) for i in range(count)]
+    rows[count // 2].name = _Slow("slow")
+    return rows
+
+
+async def test_a_generator_closed_with_a_batch_at_work_undoes_the_block(temp_db):
+    """Its loop goes on: half of the batch was in the file."""
+    db = AsyncDB(temp_db, "items", TestItem)
+    await db.count()
+    started, go = threading.Event(), threading.Event()
+
+    async def _progress():
+        async with db.transaction() as conn:
+            batch = asyncio.create_task(db.save_batch(_batch_that_stops(started, go), conn=conn))
+            while not batch.done():
+                yield
+                await asyncio.sleep(0.001)
+    steps = _progress()
+    async for _ in steps:
+        if started.is_set():
+            break
+    threading.Timer(0.1, go.set).start()
+    await steps.aclose()                # as when a client goes away
+    assert go.is_set()
+    assert await db.save(TestItem(name="next", value=0), skip_errors=False)
+    await db.close()
+    assert _names(temp_db) == {"next"}
+
+
 def test_a_block_left_with_a_batch_at_work_is_undone_after_it(temp_db, monkeypatch):
     """Its task was destroyed at once, and its clean-up rolled back under the thread: the
     rows after that were committed one by one, or the process crashed."""
     db = AsyncDB(temp_db, "items", TestItem)
     asyncio.run(db.count())
     started, go = threading.Event(), threading.Event()
-
-    class _Slow(str):
-        def __conform__(self, _):       # asked by sqlite3 as it comes to this row
-            started.set()
-            go.wait(10)
-            return str(self)
-    rows = [TestItem(name=str(i), value=i) for i in range(5000)]
-    rows[2000].name = _Slow("2000")
+    rows = _batch_that_stops(started, go)
     real, too_early = db_cli._Writer.close, []
 
     def _close(writer):
@@ -526,3 +639,33 @@ def test_a_shared_fsync_that_fails_fails_for_all(durable, monkeypatch):
     assert first is None and len(calls) == 2
     assert isinstance(second, db_cli._FsyncFailed) and isinstance(third, db_cli._FsyncFailed)
     opened.wal_fd.failed = None
+
+
+def test_an_fsync_that_fails_as_the_file_is_closed_is_not_forgotten(durable, monkeypatch):
+    """A reader kept the -wal from being emptied: the next write on it was confirmed."""
+    path = durable.db_path
+    begun, fail = threading.Event(), [True]
+    real = db_cli._sync_fd
+
+    def _sync(fd):
+        if not fail:
+            return real(fd)
+        fail.clear()
+        begun.set()
+        time.sleep(0.3)
+        raise OSError(errno.EIO, "Input/output error")
+    monkeypatch.setattr(db_cli, "_sync_fd", _sync)
+    other = _InAThread()
+    with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as reader:
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM items").fetchone()
+        write = other.start(durable.save(TestItem(name="hit"), skip_errors=False))
+        assert begun.wait(10)
+        asyncio.run(durable.close())
+        with pytest.raises(sa_exc.OperationalError, match="fsync"):
+            write.result(10)
+        with pytest.raises(sa_exc.OperationalError, match="fsync"):
+            asyncio.run(durable.save(TestItem(name="after"), skip_errors=False))
+    other.stop()
+    asyncio.run(durable.close())        # which empties it now
+    assert asyncio.run(durable.save(TestItem(name="at last"), skip_errors=False))

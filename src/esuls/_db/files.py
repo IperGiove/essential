@@ -42,7 +42,7 @@ class _Opened:
         "ready", "in_wal", "moves",
         "dates_checked", "dates_looks", "dates_tasks",
         "wal_fd", "wal_sync", "flushing", "disk_fast", "off_loop_until",
-        "not_looked_at", "checkpointed",
+        "not_looked_at", "checkpointed", "emptied",
     )
 
     def __init__(self, path: str) -> None:
@@ -84,6 +84,8 @@ class _Opened:
         self.not_looked_at = math.inf
         # (salts, pages) of the WAL at the end of the last checkpoint.
         self.checkpointed: tuple[bytes | None, int] = (None, 0)
+        # `close()` has moved the whole WAL into the file, and synced it.
+        self.emptied = False
 
 
 class _InLoop:
@@ -117,18 +119,31 @@ class _InLoop:
             conn, self.read_conn = self.read_conn, None
             if conn is not None:
                 with contextlib.suppress(Exception):
+                    if conn.engine is not self.lock.file.opened.reader:
+                        conn.invalidate()       # not back to a pool nobody will empty
                     conn.close()
 
-    def close_if_shut(self) -> None:
-        """From any thread, after another loop has closed the file."""
-        with self.lock.mutex:
-            conn = self.read_conn
-            if conn is not None and conn.engine is not self.lock.file.opened.reader:
-                self.drop_read_conn()
+    def drop_read_conn_if_shut(self) -> None:
+        conn = self.read_conn
+        if conn is not None and conn.engine is not self.lock.file.opened.reader:
+            self.drop_read_conn()
+
+    def close_if_shut(self) -> bool:
+        """From any thread, after another loop has closed the file. False: the loop is
+        using a connection. Or a Ctrl-C came just as it took the mutex, before the `with`
+        that gives it back: it is held for good, and not to be waited for."""
+        if not self.lock.mutex.acquire(timeout=0.1):
+            return False
+        try:
+            self.drop_read_conn_if_shut()
             self.lock.close_if_shut()
+        finally:
+            self.lock.mutex.release()
+        return True
 
     def end(self) -> None:
         """The loop has ended, or is about to with nobody using this."""
+        self.lock.free_mutex()
         self.fsyncs.thread.stop(wait=self.fsyncs.task is None)      # not for the disk
         if self.lock.locked():
             # A thread may still be at it, and is waited for in another: this one may be
@@ -209,14 +224,15 @@ class _File:
             with _db_state_guard:
                 others = [
                     kept.files.get(self) for other, kept in _loops.items() if other is not loop]
+            busy = False
             for there in others:
-                if there is not None:
-                    there.close_if_shut()
+                if there is not None and not there.close_if_shut():
+                    busy = True
             with was.no_writers:
                 while was.spare:
                     was.spare.pop().close()
                 # A loop closed or stopped in the middle of a write wakes nobody.
-                if was.no_writers.wait_for(lambda: not was.writers, 0.1):
+                if was.no_writers.wait_for(lambda: not was.writers, 0.1) and not busy:
                     return
             if monotonic() > deadline:
                 logger.warning(f"{self.path} closed, but another event loop still writes to it")
@@ -225,6 +241,19 @@ class _File:
     def keep(self) -> None:
         """Open: it stays, though no AsyncDB may be left to close it."""
         _kept.add(self)
+
+    def distrust(self, opened: _Opened, error: BaseException) -> None:
+        """An fsync of its WAL has failed (`fsync_failed`). `opened` may have been closed
+        since: it matters unless that has emptied the WAL."""
+        with _db_state_guard:
+            if not opened.emptied:
+                self.fsync_failed = self.fsync_failed or error
+                self.keep()
+
+    def trust(self, was: _Opened) -> None:
+        """`close()` has emptied the WAL."""
+        with _db_state_guard:
+            was.emptied, self.fsync_failed = True, None
 
     def shut(self) -> _Opened:
         """What was open, for `close()` to dispose of."""

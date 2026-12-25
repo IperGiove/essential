@@ -49,10 +49,12 @@ _loops: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _Loop] = (
 def _this_loop() -> _Loop:
     """Of the running event loop."""
     loop = asyncio.get_running_loop()
+    # Without the guard: only the loop itself makes its own. At every write, a Ctrl-C
+    # would now and then leave the guard held.
+    this = _loops.get(loop)
+    if this is not None:
+        return this
     with _db_state_guard:
-        this = _loops.get(loop)
-        if this is not None:
-            return this
         this = _loops[loop] = _Loop()
     _forget_closed_loops()
     # Outside the guard: starting the generator calls the loop's hook.

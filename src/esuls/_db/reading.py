@@ -180,6 +180,7 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
             # Left open, every later read would see this snapshot, and no checkpoint could
             # go past it.
             conn.rollback()
+            here.drop_read_conn_if_shut()       # see `_on_hot`
             return result
 
     def _loop_read_conn(self, reader: Engine) -> Connection:
@@ -203,11 +204,18 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
         while True:
             hot = self._hot_read
             if hot is None or hot.loop() is not loop:
-                mutex = self._file.here().lock.mutex
-                with mutex:
+                here = self._file.here()
+                with here.lock.mutex:
                     conn = self._loop_read_conn(reader)
+                    if self._file.opened.reader is not reader:
+                        # Another loop has closed the file since, and has been here
+                        # already: for this read only.
+                        try:
+                            return read(_dbapi_of(conn), *args)
+                        finally:
+                            here.drop_read_conn()
                     hot = self._hot_read = _HotRead(
-                        weakref.ref(loop), mutex, conn, _dbapi_of(conn))
+                        weakref.ref(loop), here.lock.mutex, conn, _dbapi_of(conn))
             with hot.mutex:
                 if hot.conn.engine is reader and not hot.conn.closed:
                     try:

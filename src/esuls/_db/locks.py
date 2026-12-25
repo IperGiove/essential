@@ -88,6 +88,9 @@ class _WriteLock(asyncio.Lock):
         # middle of a statement crashes the process. Reentrant: `settle()` is called
         # under it.
         self.mutex = threading.RLock()
+        # It is held by a checkpoint's task that has nothing left to do but to give it
+        # back, which takes a loop that runs.
+        self.idle = False
 
     @property
     def connected(self) -> bool:
@@ -121,8 +124,17 @@ class _WriteLock(asyncio.Lock):
         """From any thread, after another loop has closed the file. Whoever is writing
         does it at the end (`release`)."""
         with self.mutex:
-            if self._writer is not None and self._writer.opened.shut and not self.locked():
+            if (self._writer is not None and self._writer.opened.shut
+                    and (self.idle or not self.locked())):
                 self.close()
+
+    def free_mutex(self) -> None:
+        """Of a loop that has ended: a Ctrl-C may have left it held (`close_if_shut` of
+        `_InLoop`), and nobody but who closes the connections takes it any more."""
+        if self.mutex.acquire(timeout=1):
+            self.mutex.release()
+        else:
+            self.mutex = threading.RLock()
 
     def leave_to_the_next(self) -> None:
         """The loop has ended, or is about to, with nobody writing."""
@@ -160,6 +172,7 @@ class _WriteLock(asyncio.Lock):
     def release(self) -> None:
         if self.loop.is_closed():
             return                      # a task destroyed after it: see `_InLoop.end`
+        self.idle = False
         super().release()
         self._released = monotonic()
         self.close_if_shut()            # another loop has closed the file, and waits

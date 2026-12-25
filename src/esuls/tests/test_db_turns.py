@@ -660,6 +660,37 @@ async def test_a_stuck_loop_passes_its_turn_on(db, other):
     assert await asyncio.wait_for(write, 5)
 
 
+def test_a_ctrl_c_as_the_turn_comes_does_not_stop_the_writes(tmp_path):
+    """The loop waited for good for a turn it had had, past the deadline too."""
+    db = AsyncDB(tmp_path / "turns.db", "rows", _Row)
+    loop = asyncio.new_event_loop()
+    run = loop.run_until_complete
+    run(db.save(_Row(name="first"), skip_errors=False))
+    run(asyncio.sleep(2 * db_cli._TURN_SECONDS))
+    other = _Other(db)
+    assert other.take_turn()
+    write = loop.create_task(db.save(_Row(name="x"), skip_errors=False))
+    run(_until(other.someone_is_next))
+
+    class _Interrupted(threading.Event):
+        def set(self):
+            first = not self.is_set()
+            super().set()
+            if first:
+                raise KeyboardInterrupt
+    db_cli._loops[loop].files[db._file].lock.turn.place.answered = _Interrupted()
+    other.free_turn()
+    with pytest.raises(KeyboardInterrupt):
+        run(asyncio.wait_for(asyncio.shield(write), 5))
+    assert run(asyncio.wait_for(write, 5))
+    run(asyncio.sleep(2 * db_cli._TURN_SECONDS))
+    assert other.take_turn(), "the turn is nobody's, and nobody can have it"
+    other.free_turn()
+    os.close(other.fd)
+    run(db.close())
+    loop.close()
+
+
 def test_a_loop_closed_in_the_queue_leaves_nothing_behind(tmp_path):
     db = AsyncDB(tmp_path / "closed.db", "rows", _Row)
     asyncio.run(db.save(_Row(name="a"), skip_errors=False))

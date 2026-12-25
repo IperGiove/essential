@@ -443,6 +443,19 @@ class _Turn:
         return True
 
     def _arrived(self, lock: _WriteLock, place: _Place) -> None:
+        try:
+            self._take_from(lock, place)
+        except BaseException:           # a Ctrl-C: the turn is nobody's
+            if self.place is place:
+                self.place = None
+            with place.mutex:
+                place.answered.set()    # first: its thread still uses the descriptor
+                place.close()
+            raise
+        _wake(place.future)
+        lock.settle()                   # whoever wanted it may have given up
+
+    def _take_from(self, lock: _WriteLock, place: _Place) -> None:
         with lock.mutex:
             with place.mutex:
                 place.answered.set()
@@ -459,8 +472,6 @@ class _Turn:
                 self.passed = 0
                 self._free = place.gen.free_turn
                 self._let_go = weakref.finalize(self, _close_turn_fd, fd)
-        _wake(place.future)
-        lock.settle()                   # whoever wanted it may have given up
 
     def look(self, final: bool = False) -> str:
         """While waiting for the turn: what to do about the queue. `final`: the
@@ -476,7 +487,7 @@ class _Turn:
         now = monotonic()
         with place.mutex:
             if place.got or place.dropped:
-                return _WAIT            # the answer is on its way
+                return _TRY if final else _WAIT         # the answer is on its way
             has_next, fd = place.has_next, place.fd
             assert fd is not None       # its thread is asleep on it
             try:

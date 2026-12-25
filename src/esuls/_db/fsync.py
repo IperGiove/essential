@@ -211,8 +211,7 @@ async def _run_fsyncs(rounds: _FsyncRounds, file: _File) -> None:
                     raise failed.with_traceback(None)       # it grew at every raise
             except Exception as e:
                 if isinstance(e, _FsyncFailed):
-                    if not opened.shut:                 # else `close()` has seen to it
-                        file.fsync_failed = file.fsync_failed or e
+                    file.distrust(opened, e)
                     error = _fsync_error(path, e)
                 else:
                     error = sa_exc.OperationalError(

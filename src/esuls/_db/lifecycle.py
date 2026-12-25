@@ -122,7 +122,7 @@ class _Lifecycle(_Schema[SchemaType]):
             here.drop_read_conn()
             was = file.shut()
             if was.reader is not None and await self._dispose(was, was.reader):
-                file.fsync_failed = None
+                file.trust(was)
             elif was.reader is not None and file.fsync_failed is not None:
                 # A reader of another process: what the failed fsync may have lost is
                 # still only in the -wal, and would be read back on reopening.
