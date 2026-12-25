@@ -8,7 +8,7 @@ import uuid
 import warnings
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import sqlalchemy.exc as sa_exc
 from loguru import logger
@@ -18,7 +18,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, Dialect
 from sqlalchemy.sql.elements import ClauseElement
 
-from .block import _raw_conn
+from .block import ConnLike, _raw_conn
 from .common import _UNSET, utcnow
 from .connections import _WRITE_LOCK_TIMEOUT, _dbapi_of, _get_engines
 from .errors import _in_transaction
@@ -31,9 +31,6 @@ from .statements import _PK_BIND, _FastStmt, _remember
 from .threads import _INLINE_LIMIT
 from .values import _is_integer_type
 from .writes import _NOT_NOW, _drain_writes, _Queued, _try_inline_write
-
-if TYPE_CHECKING:
-    from .block import ConnLike
 
 
 @contextlib.contextmanager
@@ -360,7 +357,7 @@ class _Writing(_Reading[SchemaType]):
             )
 
         # Read more than once, and while the caller may go on with its own list.
-        items = list(items)
+        items = list(items or ())
         if not items:
             return 0
         conflict_target = self._resolve_conflict_target(on_conflict)
@@ -402,7 +399,7 @@ class _Writing(_Reading[SchemaType]):
         For data that may hold bad rows; `save_batch` is faster, and raises.
         `on_conflict`, `conn`: as in `save()`.
         """
-        items = list(items)             # as in `save_batch`
+        items = list(items or ())       # as in `save_batch`
         if not items:
             return 0
         conflict_target = self._resolve_conflict_target(on_conflict)

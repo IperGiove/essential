@@ -4,13 +4,13 @@ import asyncio
 import functools
 import random
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import sqlalchemy.exc as sa_exc
 from loguru import logger
 from sqlalchemy.engine import Connection, Dialect
 
-from .block import _guarded, _raw_conn, _still_open, _TransactionConn
+from .block import ConnLike, _guarded, _raw_conn, _still_open, _TransactionConn
 from .checkpoints import _after_commit
 from .connections import _WRITE_LOCK_TIMEOUT, _dbapi_of
 from .core import _Core
@@ -19,9 +19,6 @@ from .fsync import _commits_off_loop, _ticket_after_commit, _timed, _until_durab
 from .locks import _refuse_to_wait_for_itself, _transaction_here, _transaction_to_take_over
 from .models import SchemaType
 from .statements import _FastStmt
-
-if TYPE_CHECKING:
-    from .block import ConnLike
 
 
 class _LockedWrites(_Core[SchemaType]):

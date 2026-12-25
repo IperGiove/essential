@@ -6,17 +6,13 @@ import sqlite3
 from collections.abc import Awaitable, Callable, Generator, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import Any, NoReturn
 
 from loguru import logger
 from sqlalchemy import text
 from sqlalchemy.engine import Connection, CursorResult
 
-from .block import _AwaitableConn
-
-if TYPE_CHECKING:
-    from .block import ConnLike
-
+from .block import ConnLike, _AwaitableConn
 
 # ─── file-based migrations ───────────────────────────────────────────────
 #

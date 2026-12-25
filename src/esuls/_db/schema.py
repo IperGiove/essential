@@ -7,14 +7,13 @@ import sqlite3
 from collections.abc import Awaitable
 from pathlib import Path
 from time import monotonic
-from typing import TYPE_CHECKING
 
 import sqlalchemy.exc as sa_exc
 from loguru import logger
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
 
-from .block import _guarded, _raw_conn, _still_open, _TransactionConn
+from .block import ConnLike, _guarded, _raw_conn, _still_open, _TransactionConn
 from .common import _DONE
 from .connections import _WRITE_LOCK_TIMEOUT, _dbapi_of, _get_engines
 from .drift import _Drift
@@ -28,9 +27,6 @@ from .state import _db_state_guard, _migrating
 from .stored import _StoredValues
 from .tables import _unclash_index_names
 from .threads import _YIELD_EVERY, _a_step, _own_thread_to_the_end, _yielded
-
-if TYPE_CHECKING:
-    from .block import ConnLike
 
 
 class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):

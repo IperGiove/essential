@@ -6,12 +6,13 @@ import sqlite3
 import urllib.parse
 from time import monotonic, sleep
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, Self
+from typing import Any, Self
 
 from loguru import logger
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
+from .block import ConnLike
 from .checkpoints import _Checkpoints
 from .connections import (
     _WRITE_LOCK_TIMEOUT,
@@ -20,6 +21,7 @@ from .connections import (
     _rollback_quietly,
     _Writer,
 )
+from .files import _Opened
 from .fsync import _drop_wal_fd, _FsyncRounds
 from .locks import _ensure_wal, _inside_its_own_transaction, _open_write, _transaction_here
 from .migrations import _discover_migrations
@@ -29,10 +31,6 @@ from .old_json import _end_date_checks
 from .schema import _Schema
 from .state import _db_state_guard, _refuse_if_open_in_the_parent, _this_loop
 from .threads import _YIELD_EVERY, _own_thread_to_the_end, _wait_out, _yielded
-
-if TYPE_CHECKING:
-    from .block import ConnLike
-    from .files import _Opened
 
 
 class _Lifecycle(_Schema[SchemaType]):
@@ -59,10 +57,10 @@ class _Lifecycle(_Schema[SchemaType]):
             # A table made ready inside a transaction, by an instance without
             # engines then: its dates are looked at now that it has them.
             self._check_dates_once()
-            return self._engines
-        if not self._schema_ready:
+        elif not self._schema_ready:
             await self._ensure_schema_initialized()
-        return self._engines
+        # None if another task closed it meanwhile.
+        return self._engines or await self._ensure_engines()
 
     # ──────────────── lifecycle ────────────────
 

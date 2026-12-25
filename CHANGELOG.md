@@ -93,6 +93,8 @@ On such a column `find(order_by="c", limit=10)` sorted the table on the event lo
   tells the error once. The writes after it were refused, as they should be.
 - With `synchronous="FULL"`, a commit made as another program emptied the `-wal` could
   be told failed ("not confirmed on disk"), being safe.
+- `find`, `count` or `get_by_id` as another task closed the same `AsyncDB`: `TypeError:
+  'NoneType' object is not subscriptable`. It opens the file again.
 - `aggregate()` with a `group_by` column that has the name of an aggregate (`count`)
   says so, in place of SQLAlchemy's "Ambiguous column name"; a column given twice is
   taken once.

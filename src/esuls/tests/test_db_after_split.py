@@ -2,9 +2,11 @@
 fails on the code before its fix."""
 import asyncio
 import errno
+import inspect
 import os
 import threading
 import time
+import typing
 from dataclasses import dataclass, field
 
 import pytest
@@ -170,3 +172,35 @@ async def test_a_wal_deleted_while_it_is_being_opened_is_no_wal(tmp_path, monkey
         return found
     monkeypatch.setattr(os, "stat", _stat)
     assert kept.keep(str(wal)) is None
+
+
+# ─── what programs see ───────────────────────────────────────────────────
+
+@pytest.mark.parametrize("name", [
+    name for name, _ in inspect.getmembers(AsyncDB, callable) if not name.startswith("__")])
+def test_the_signatures_can_be_read(name):
+    """By `inspect`, and what is built on it: NameError, "ConnLike"."""
+    method = getattr(AsyncDB, name)
+    inspect.signature(method)
+    typing.get_type_hints(method)
+
+
+async def test_a_batch_of_none_saves_nothing(db):
+    assert await db.save_batch(None) == 0
+    assert await db.save_each(None) == 0
+
+
+@pytest.mark.parametrize("call", [
+    lambda db: db.find(limit=1), lambda db: db.get_by_id("a"), lambda db: db.count()])
+async def test_a_call_as_another_task_closes_opens_the_file_again(db, monkeypatch, call):
+    """TypeError: 'NoneType' object is not subscriptable."""
+    real = AsyncDB._ensure_schema_initialized
+    await db.save(_Row(id="a"))
+    await db.close()
+
+    async def _closed_meanwhile(self, conn=None):
+        await real(self, conn)
+        monkeypatch.setattr(AsyncDB, "_ensure_schema_initialized", real)
+        await asyncio.create_task(self.close())
+    monkeypatch.setattr(AsyncDB, "_ensure_schema_initialized", _closed_meanwhile)
+    assert await call(db)
