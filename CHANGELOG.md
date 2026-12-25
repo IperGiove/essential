@@ -117,6 +117,9 @@ names. What a program could notice:
   it in its own module, `esuls._db.writing.utcnow`;
 - `from esuls.db_cli import *` gives the ten public names, not all of them.
 
+`aiosqlite` is not installed with esuls any more: nothing in it has used it since 0.6. A
+program that imports it must ask for it itself.
+
 ## 0.32.0 — 2026-12-24
 
 ### Data loss since 0.28.0: tasks of one `transaction()` beside a long batch
