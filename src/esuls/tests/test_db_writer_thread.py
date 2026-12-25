@@ -107,7 +107,7 @@ async def test_a_commit_does_not_hold_the_file_behind_the_thread_pool(db):
 async def test_a_file_does_not_wait_for_another(tmp_path, db):
     second = AsyncDB(tmp_path / "second.db", "rows", _Row, synchronous="FULL")
     await second.save(_Row(name="a"), skip_errors=False)
-    lock = await db._get_write_lock()
+    lock = db._file.here().lock
     release = threading.Event()
     async with lock:
         long = asyncio.create_task(lock.thread.run(lambda: release.wait(10)))
@@ -202,7 +202,7 @@ async def test_a_cancelled_transaction_frees_the_file_after_its_commit(db, monke
     await asyncio.to_thread(committing.wait)
     task.cancel()
     await asyncio.sleep(0.02)
-    lock = await db._get_write_lock()
+    lock = db._file.here().lock
     assert lock.locked() and not task.done()
     release.set()
     with pytest.raises(asyncio.CancelledError):

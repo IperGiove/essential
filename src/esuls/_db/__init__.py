@@ -18,7 +18,8 @@ Lowest first: a part uses only the ones above it.
   checkpoints   the WAL copied back into the file, in a thread
   block         the connection of a `transaction()`
   moves         what a write does to the tables that refer to its own
-  writes        statements compiled once, writes committed in groups
+  statements    statements compiled once per shape
+  writes        point writes, run at once or committed in groups
   files         what the process, and each event loop, keeps of a file
   fork          what a forked child must not touch
   migrations    the files of `migrations/`
@@ -64,6 +65,7 @@ from . import (
     reading,
     schema,
     state,
+    statements,
     stored,
     tables,
     threads,
@@ -76,7 +78,7 @@ from . import (
 
 PARTS = (
     common, errors, threads, state, values, decimals, json_values, tables, connections,
-    old_json, fsync, turns, locks, checkpoints, block, moves, writes, files, fork,
+    old_json, fsync, turns, locks, checkpoints, block, moves, statements, writes, files, fork,
     migrations, models, core, filters, locked, stored, drift, schema, lifecycle,
     transactions, reading, writing, asyncdb,
 )

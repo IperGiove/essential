@@ -1,11 +1,12 @@
 """`AsyncDB`: `save`, `delete`, `update_fields` and the others.
 """
 import asyncio
+import contextlib
 import functools
 import sqlite3
 import uuid
 import warnings
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
@@ -26,12 +27,31 @@ from .locks import _refuse_to_wait_for_itself
 from .models import SchemaType
 from .moves import _Moves, _moves
 from .reading import _Reading
+from .statements import _PK_BIND, _FastStmt, _remember
 from .threads import _INLINE_LIMIT
 from .values import _is_integer_type
-from .writes import _NOT_NOW, _PK_BIND, _drain_writes, _FastStmt, _Queued, _try_inline_write
+from .writes import _NOT_NOW, _drain_writes, _Queued, _try_inline_write
 
 if TYPE_CHECKING:
     from .block import ConnLike
+
+
+@contextlib.contextmanager
+def _savepoint(conn: Connection) -> Iterator[None]:
+    """All of what the block writes, or none of it, whatever becomes of the rest of
+    the transaction."""
+    conn.exec_driver_sql("SAVEPOINT esuls_batch")
+    try:
+        yield
+    except BaseException:
+        # Undone only if there is still a transaction: after a full disk SQLite
+        # has rolled it all back, and a ROLLBACK TO would replace the disk's
+        # error with one about the savepoint.
+        if _in_transaction(_dbapi_of(conn)):
+            conn.exec_driver_sql("ROLLBACK TO esuls_batch")
+            conn.exec_driver_sql("RELEASE esuls_batch")
+        raise
+    conn.exec_driver_sql("RELEASE esuls_batch")
 
 
 class _Writing(_Reading[SchemaType]):
@@ -222,10 +242,7 @@ class _Writing(_Reading[SchemaType]):
         stmt = self._fast_cache.get(key)
         if stmt is None:
             compiled = build().compile(dialect=dialect, column_keys=column_keys)
-            stmt = _FastStmt(compiled, dialect)
-            if len(self._fast_cache) >= 256:     # shapes are few; never unbounded
-                self._fast_cache.clear()
-            self._fast_cache[key] = stmt
+            stmt = _remember(self._fast_cache, key, _FastStmt(compiled, dialect))
         return stmt
 
     def _fast_upsert(self, conflict_target: tuple, row: dict, dialect: Dialect) -> _FastStmt:
@@ -423,42 +440,20 @@ class _Writing(_Reading[SchemaType]):
                     f"got {type(item).__name__}"
                 )
 
-        if conn is not None:
-            await self._ready_on(conn)
-            stmt = self._build_upsert(conflict_target)
-            # In a SAVEPOINT: failing on its 3rd row, the batch left the first
-            # two in the transaction, committed if the caller handled the
-            # error.
-            raw = _raw_conn(conn)
-            dbapi = _dbapi_of(raw)
+        await self._before_sql(conn)
+        stmt = self._build_upsert(conflict_target)
 
-            def _batch() -> int:
-                # The rows made here too, in the thread for a long batch.
-                rows = [self._item_to_row(it, null_id=True) for it in items]
-                raw.exec_driver_sql("SAVEPOINT esuls_batch")
-                try:
-                    raw.execute(stmt, rows)
-                except BaseException:
-                    # Undone only if there is still a transaction: after a full
-                    # disk SQLite has rolled it all back, and a ROLLBACK TO would
-                    # replace the disk's error with one about the savepoint.
-                    if _in_transaction(dbapi):
-                        raw.exec_driver_sql("ROLLBACK TO esuls_batch")
-                        raw.exec_driver_sql("RELEASE esuls_batch")
-                    raise
-                raw.exec_driver_sql("RELEASE esuls_batch")
-                return len(rows)
-            return await self._on_conn(conn, _batch, len(items) > _INLINE_LIMIT)
-
-        await self._ensure_engines()
-
-        def _do(own_conn: Any) -> int:
+        def _batch(c: Connection) -> int:
+            # The rows made here too: in the thread, for a long batch.
             rows = [self._item_to_row(it, null_id=True) for it in items]
-            stmt = self._build_upsert(conflict_target)
-            own_conn.execute(stmt, rows)
+            # Failing on its 3rd row, it left the first two in the caller's
+            # transaction, committed if the caller handled the error.
+            with contextlib.nullcontext() if conn is None else _savepoint(c):
+                c.execute(stmt, rows)
             return len(rows)
 
-        return await self._locked_write(_do, max_retries=max_retries, in_thread=True)
+        return await self._write(_batch, conn, max_retries=max_retries,
+                                 long=conn is None or len(items) > _INLINE_LIMIT)
 
     async def save_each(
         self,
@@ -486,6 +481,8 @@ class _Writing(_Reading[SchemaType]):
             return 0
         conflict_target = self._resolve_conflict_target(on_conflict)
 
+        await self._before_sql(conn)
+
         def _loop(c: Connection) -> int:
             saved = 0
             for item in items:
@@ -511,13 +508,8 @@ class _Writing(_Reading[SchemaType]):
                     continue
             return saved
 
-        if conn is not None:
-            await self._ready_on(conn)
-            raw = _raw_conn(conn)
-            return await self._on_conn(conn, functools.partial(_loop, raw), len(items) > 10)
-
-        await self._ensure_engines()
-        return await self._locked_write(_loop, max_retries=max_retries, in_thread=True)
+        return await self._write(_loop, conn, max_retries=max_retries,
+                                 long=conn is None or len(items) > 10)
 
     async def delete(
         self,
@@ -564,23 +556,11 @@ class _Writing(_Reading[SchemaType]):
                 "accidental full table delete"
             )
         await self._before_sql(conn)
-        stmt = delete(self._table)
-        for clause in self._build_filter_clause(filters):
-            stmt = stmt.where(clause)
-
-        if conn is not None:
-            raw = _raw_conn(conn)
-            return await self._on_conn(
-                conn, lambda: raw.execute(stmt).rowcount,
-                not self._bounded(filters, None) or self._moves().deleting)
-
-        # Same rule as reads: a filter the schema cannot bound may scan the
-        # table, and a scan does not run on the event loop.
-        return await self._locked_write(
-            lambda own_conn: own_conn.execute(stmt).rowcount,
-            max_retries=max_retries,
-            in_thread=not self._bounded(filters, None) or self._moves().deleting,
-        )
+        stmt = delete(self._table).where(*self._build_filter_clause(filters))
+        # As for a read: a filter the schema cannot bound may scan the table.
+        return await self._write(
+            lambda c: c.execute(stmt).rowcount, conn, max_retries=max_retries,
+            long=not self._bounded(filters, None) or self._moves().deleting)
 
     async def update_fields(
         self,
@@ -668,28 +648,12 @@ class _Writing(_Reading[SchemaType]):
             self._validate_column(k)
         values = dict(values)
         self._check_enums(values)
-        if (
-            self._stamps_updated
-            and "updated_at" not in values
-        ):
-            values = {**values, "updated_at": utcnow()}
+        if self._stamps_updated:
+            values.setdefault("updated_at", utcnow())
 
         await self._before_sql(conn)
-        stmt = update(self._table)
-        for clause in self._build_filter_clause(filters):
-            stmt = stmt.where(clause)
-        stmt = stmt.values(**values)
-
-        if conn is not None:
-            raw = _raw_conn(conn)
-            return await self._on_conn(
-                conn, lambda: raw.execute(stmt).rowcount,
-                not self._bounded(filters, None) or self._is_long_update(values))
-
-        # Same rule as reads: a filter the schema cannot bound may scan the
-        # table, and a scan does not run on the event loop.
-        return await self._locked_write(
-            lambda own_conn: own_conn.execute(stmt).rowcount,
-            max_retries=max_retries,
-            in_thread=not self._bounded(filters, None) or self._is_long_update(values),
-        )
+        stmt = update(self._table).where(*self._build_filter_clause(filters)).values(**values)
+        # As for a read: a filter the schema cannot bound may scan the table.
+        return await self._write(
+            lambda c: c.execute(stmt).rowcount, conn, max_retries=max_retries,
+            long=not self._bounded(filters, None) or self._is_long_update(values))

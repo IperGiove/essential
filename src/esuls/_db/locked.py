@@ -19,10 +19,15 @@ from .connections import _WRITE_LOCK_TIMEOUT, _changes, _dbapi_of, _rollback_qui
 from .core import _Core
 from .errors import _LOST, _db_closed, _in_transaction, _is_sqlite_busy, _wrap_db_error
 from .fsync import _commits_off_loop, _note_write_time, _ticket_after_commit, _timed, _until_durable
-from .locks import _open_write, _refuse_to_wait_for_itself, _transaction_here
+from .locks import (
+    _open_write,
+    _refuse_to_wait_for_itself,
+    _transaction_here,
+    _transaction_to_take_over,
+)
 from .models import SchemaType
+from .statements import _FastStmt
 from .threads import _INLINE_LIMIT, _WriterThread
-from .writes import _FastStmt
 
 if TYPE_CHECKING:
     from .block import ConnLike
@@ -180,23 +185,20 @@ class _LockedWrites(_Core[SchemaType]):
         used: list = []
 
         async def _attempt() -> T:
-            writer, dbapi = await _open_write(self._file, deadline)
-            dbapi.begun = True
+            async with _transaction_to_take_over(self._file, deadline) as (writer, dbapi):
+                def _run() -> T:
+                    with _guarded(dbapi), writer.connect() as conn:
+                        trans = conn.begin()
+                        try:
+                            result = fn(conn)
+                            _still_open(dbapi, writer.dialect)
+                            _timed(self._file, trans.commit)
+                        except BaseException:
+                            if trans.is_active:
+                                trans.rollback()
+                            raise
+                        return result
 
-            def _run() -> T:
-                with _guarded(dbapi), writer.connect() as conn:
-                    trans = conn.begin()        # takes over the transaction
-                    try:
-                        result = fn(conn)
-                        _still_open(dbapi, writer.dialect)
-                        _timed(self._file, trans.commit)
-                    except BaseException:
-                        if trans.is_active:
-                            trans.rollback()
-                        raise
-                    return result
-
-            try:
                 if in_thread or writer.durable or _commits_off_loop(self._file):
                     result = await lock.thread.run(_run)
                 else:
@@ -204,10 +206,6 @@ class _LockedWrites(_Core[SchemaType]):
                 _after_commit(self._file, dbapi)
                 used.append(writer)
                 return result
-            finally:
-                dbapi.begun = False
-                if _in_transaction(dbapi):        # never taken over, or a COMMIT refused
-                    _rollback_quietly(dbapi)
 
         await lock.acquire()
         try:
@@ -217,6 +215,15 @@ class _LockedWrites(_Core[SchemaType]):
             lock.release()
         await _until_durable(ticket)
         return result
+
+    async def _write[T](
+        self, fn: Callable[[Connection], T], conn: ConnLike | None, *, long: bool, max_retries: int,
+    ) -> T:
+        """`fn` on the caller's connection, or in a transaction of its own; in a thread
+        if `long`."""
+        if conn is not None:
+            return await self._on_conn(conn, functools.partial(fn, _raw_conn(conn)), long)
+        return await self._locked_write(fn, max_retries=max_retries, in_thread=long)
 
     def _run_on(
         self, conn: ConnLike, stmt_for: Callable[[Dialect], _FastStmt], values: dict[str, Any],

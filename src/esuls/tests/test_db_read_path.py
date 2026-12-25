@@ -105,9 +105,9 @@ async def _both(read, monkeypatch, spy):
 
 async def test_get_by_id_returns_what_sqlalchemy_returned(db, monkeypatch, spy):
     for row_id in [*(f"r{n:02d}" for n in range(12)), "empty", "missing"]:
-        fast, slow, took_fast = await _both(lambda: db.get_by_id(row_id), monkeypatch, spy)
-        assert took_fast
-        assert fast == slow, row_id
+        got = await db.get_by_id(row_id)
+        _, slow, _ = await _both(lambda: db.find_one(id=row_id), monkeypatch, spy)
+        assert got == slow, row_id
 
 
 _COMPILED = [

@@ -8,31 +8,40 @@ from time import monotonic
 from typing import Any
 
 import sqlalchemy.exc as sa_exc
-from sqlalchemy import Integer, Select, and_, bindparam, func, literal, literal_column, select
+from sqlalchemy import Integer, Select, bindparam, func, literal, literal_column, select
 from sqlalchemy import cast as sa_cast
 from sqlalchemy.engine import Connection, Dialect, Engine
+from sqlalchemy.sql import operators as sa_operators
 from sqlalchemy.sql.elements import ClauseElement, ColumnElement
-from sqlalchemy.types import NullType
+from sqlalchemy.types import NullType, TypeEngine
 
 from .connections import _dbapi_of
 from .decimals import _decimal_ordered, _DecimalDecorator
 from .filters import _Filters
 from .models import SchemaType
+from .statements import _FastRead, _remember
 from .threads import _INLINE_LIMIT, _YIELD_EVERY, _in_thread_to_the_end, _yielded
 from .transactions import _Transactions
 from .values import _EnumDecorator, _FromJSONText
-from .writes import _FAST_FILTER_OPS, _FAST_READS, _NOT_NOW, _FastRead
+from .writes import _NOT_NOW
 
 type _OrderBy = str | Sequence[str] | None
-# What `find()` was asked, once checked: the filters (column, operator, flag of a
-# null test, values), the ordering (column, descending), LIMIT and OFFSET.
-type _FindSpec = tuple[
-    list[tuple[str, str, bool | None, tuple[Any, ...]]], tuple[tuple[str, bool], ...],
-    int | None, int | None,
-]
-# The compiled read, whether it runs inline, and where each parameter comes from:
-# (its name, the filter, which of the filter's two values).
+# A compiled read, whether it runs inline, and where each parameter comes from: its
+# name, the filter, and which of the filter's two values (`between`).
 type _FindPlan = tuple[_FastRead, bool, tuple[tuple[str, str, int | None], ...]]
+
+# Off only in tests, to compare the compiled reads with SQLAlchemy's.
+_FAST_READS = True
+
+# The filters a compiled read takes, and the SQLAlchemy operator each one compares
+# with: the one `coerce_compared_value` is asked about.
+_FAST_FILTER_OPS: dict[str, Any] = {
+    "eq": sa_operators.eq, "neq": sa_operators.ne,
+    "gt": sa_operators.gt, "gte": sa_operators.ge,
+    "lt": sa_operators.lt, "lte": sa_operators.le,
+    "like": sa_operators.like_op, "between": sa_operators.and_,
+    "is_null": None, "not_null": None,
+}
 
 
 def _first(value: Any, *_: Any) -> Any:
@@ -63,6 +72,31 @@ def _as_list(names: str | Iterable[str] | None) -> list[str]:
     if names is None:
         return []
     return [names] if isinstance(names, str) else list(names)
+
+
+def _binds_as(sa_type: TypeEngine[Any], op: str, value: Any, dialect: Dialect) -> bool:
+    """Whether SQLAlchemy would bind `value`, compared by `op` with a column of this
+    type, as the column binds it. It asks `coerce_compared_value`, which for an int
+    against a Float is Integer: another parameter, unless neither type converts."""
+    if value is None or isinstance(value, ClauseElement) or hasattr(value, "__clause_element__"):
+        return False
+    coerced = sa_type.coerce_compared_value(_FAST_FILTER_OPS[op], value)
+    return coerced is sa_type or all(
+        t.dialect_impl(dialect).bind_processor(dialect) is None for t in (coerced, sa_type))
+
+
+def _paged(stmt: Select[Any], limit: Any, offset: Any) -> Select[Any]:
+    if limit is None and offset is not None:
+        limit = literal_column("-1")    # none: SQLite refuses OFFSET without LIMIT
+    if limit is not None:
+        stmt = stmt.limit(limit)
+    return stmt if offset is None else stmt.offset(offset)
+
+
+def _written(number: int | None) -> ColumnElement[Any] | None:
+    """A LIMIT or OFFSET written in the SQL, not bound: SQLite runs `LIMIT 10` ~2 µs
+    faster than `LIMIT ?` (measured: 4.1 against 6.4 for a lookup by index)."""
+    return None if number is None else literal_column(str(number))
 
 
 class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
@@ -195,17 +229,6 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
             here.read_conn = conn
         return conn
 
-    def _fast_read(self, key: tuple[Any, ...], build: Callable[[], Select[Any]],
-                   dialect: Dialect) -> _FastRead:
-        """The compiled SELECT for `key`, compiling it on first use."""
-        query = self._fast_cache.get(key)
-        if query is None:
-            query = _FastRead(build(), dialect)
-            if len(self._fast_cache) >= 256:     # shapes are few; never unbounded
-                self._fast_cache.clear()
-            self._fast_cache[key] = query
-        return query
-
     def _shared_read_dbapi(self, reader: Engine) -> sqlite3.Connection:
         """The sqlite3 connection of this loop's shared reader, without the
         per-loop registry and SQLAlchemy's properties at every read."""
@@ -220,10 +243,10 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
         self._hot_read = (weakref.ref(loop), conn, dbapi)
         return dbapi
 
-    def _fast_read_rows(
-        self, reader: Engine, query: _FastRead, values: dict[str, Any],
-        conn: Connection | None = None, make: Callable[..., Any] | None = None,
-    ) -> list[Any]:
+    def _fast_read_rows[T](
+        self, reader: Engine, query: _FastRead, values: dict[str, Any], make: Callable[..., T],
+        conn: Connection | None = None,
+    ) -> list[T]:
         """Run a compiled read: on `conn`, from a thread, or on this loop's
         shared read connection.
 
@@ -234,71 +257,29 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
         if conn is None and not self._schema_ready:
             conn = self._pending_tx()
         if conn is not None:
-            dbapi = _dbapi_of(conn)
-            return query.rows(dbapi, values) if make is None else query.objects(dbapi, values, make)
+            return query.rows(_dbapi_of(conn), values, make)
         dbapi = self._shared_read_dbapi(reader)
         try:
-            return query.rows(dbapi, values) if make is None else query.objects(dbapi, values, make)
+            return query.rows(dbapi, values, make)
         except sa_exc.SQLAlchemyError:
             self._file.here().drop_read_conn()
             raise
 
-    def _find_spec(
-        self, filters: dict[str, Any], order_by: _OrderBy, limit: int | None, offset: int | None,
-    ) -> _FindSpec | None:
-        """`find()`'s arguments in the shape the compiled path takes, or None.
-
-        None sends the call down SQLAlchemy's path, which also owns every
-        error message: anything unusual — an unknown column or operator, `in`
-        (its SQL changes with the list's length), a None (`= NULL` is not
-        `IS NULL`), a column or expression as the value, a non-int LIMIT —
-        simply isn't taken here.
-        """
-        if not _FAST_READS:
-            return None
-        if any(type(x) is not int for x in (limit, offset) if x is not None):
-            return None
-        terms: list[tuple[str, str, bool | None, tuple[Any, ...]]] = []
-        for key, value in filters.items():
-            name, op = self._split_key(key)
-            if name not in self._valid_columns or op not in _FAST_FILTER_OPS:
-                return None
-            if op in ("is_null", "not_null"):
-                # The flag is written in the SQL, and the plans are kept by the
-                # value's type: 1 and 0 would share one. Anything but a bool
-                # takes SQLAlchemy's path.
-                if type(value) is not bool:
-                    return None
-                terms.append((name, op, value, ()))
-                continue
-            if op == "between":
-                if not isinstance(value, (tuple, list)) or len(value) != 2:
-                    return None
-                values = tuple(value)
-            else:
-                values = (value,)
-            for v in values:
-                if v is None or isinstance(v, ClauseElement) or hasattr(v, "__clause_element__"):
-                    return None
-            terms.append((name, op, None, values))
-        orders = []
-        if order_by:
-            for entry in [order_by] if isinstance(order_by, str) else order_by:
-                if not isinstance(entry, str):
-                    return None
-                desc = entry.startswith("-")
-                name = entry[1:] if desc else entry
-                if name not in self._valid_columns:
-                    return None
-                orders.append((name, desc))
-        return terms, tuple(orders), limit, offset
+    def _ready_reader(self) -> Engine | None:
+        """The reader, when `_ensure_engines` would have nothing to do but give it:
+        without the coroutine."""
+        if (self._schema_ready and self._engines is not None
+                and monotonic() - _yielded.t <= _YIELD_EVERY):
+            return self._engines[1]
+        return None
 
     async def _compiled_read(
         self, kind: str, filters: dict[str, Any], order_by: _OrderBy, limit: int | None,
         offset: int | None, make: Callable[..., Any],
     ) -> tuple[bool, Any]:
         """(True, rows made by `make`) for a read the compiled path takes, or
-        (False, None) for SQLAlchemy's. `kind`: "find", "count" or "exists".
+        (False, None) for SQLAlchemy's, with the table ready. `kind`: "find",
+        "count" or "exists".
 
         What a call compiles to depends on its shape only: which filters, the
         types of their values, the ordering, the LIMIT. Worked out once per
@@ -306,158 +287,107 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
         questions: `find(email=x, limit=10)` 10.7 µs -> 4.9, against 2.8 for
         the same SELECT in sqlite3.
         """
+        shape = (
+            kind, tuple(filters), tuple([_value_shape(v) for v in filters.values()]),
+            order_by if order_by is None or isinstance(order_by, str) else tuple(order_by),
+            limit if type(limit) is int else type(limit),
+            offset if type(offset) is int else type(offset),
+        )
         try:
-            shape = (
-                kind, tuple(filters), tuple([_value_shape(v) for v in filters.values()]),
-                order_by if order_by is None or isinstance(order_by, str) else tuple(order_by),
-                limit if type(limit) is int else type(limit),
-                offset if type(offset) is int else type(offset),
-            )
             plan = self._find_plans.get(shape, _NOT_NOW)
-        except TypeError:                   # something unhashable: no plan
-            shape, plan = None, None
-        engines = self._engines
-        if self._schema_ready and engines is not None and monotonic() - _yielded.t <= _YIELD_EVERY:
-            reader = engines[1]                 # what `_ensure_engines` would do
-        else:
-            _, reader = await self._ensure_engines()
+        except TypeError:                   # an ordering that is no name
+            plan = None
+        reader = self._ready_reader() or (await self._ensure_engines())[1]
         if plan is _NOT_NOW:
-            plan = self._find_plan(kind, filters, order_by, limit, offset, reader.dialect)
-            if len(self._find_plans) >= 256:
-                self._find_plans.clear()
-            self._find_plans[shape] = plan
-        if plan is None:
+            plan = _remember(self._find_plans, shape, self._find_plan(
+                kind, filters, order_by, limit, offset, reader.dialect))
+        if plan is None or not _FAST_READS:
             return False, None
         query, bounded, binds = plan
         values = {name: filters[k] if j is None else filters[k][j] for name, k, j in binds}
         if bounded or (not self._schema_ready and self._pending_tx() is not None):
-            return True, self._fast_read_rows(reader, query, values, None, make)
+            return True, self._fast_read_rows(reader, query, values, make)
 
         # Compiled too, in a thread on a connection of the pool.
         def _in_thread() -> list[Any]:
             with reader.connect() as conn:
-                return self._fast_read_rows(reader, query, values, conn, make)
+                return self._fast_read_rows(reader, query, values, make, conn)
         return True, await asyncio.to_thread(_in_thread)
 
     def _find_plan(
         self, kind: str, filters: dict[str, Any], order_by: _OrderBy, limit: int | None,
         offset: int | None, dialect: Dialect,
     ) -> _FindPlan | None:
-        """(compiled read, runs inline, where each parameter comes from) for a
-        read of this shape, or None for SQLAlchemy's path."""
-        spec = self._find_spec(filters, order_by, limit, offset)
-        if spec is None:
+        """The compiled read for calls of this shape, or None for SQLAlchemy's path,
+        which also owns the error messages: anything unusual is not taken here. An
+        unknown column or operator, `in` (its SQL changes with the list's length), a
+        None (`= NULL` is not `IS NULL`), a column or expression as the value, a value
+        the column would bind otherwise (`_binds_as`), a LIMIT that is no int."""
+        if any(type(n) is not int for n in (limit, offset) if n is not None):
             return None
-        call = self._fast_find_call(spec, dialect)
-        if call is None:
-            return None
-        key, _ = call
-        key = (kind, *key[1:])
-        query = self._fast_read(key, lambda: self._build_fast_find(key), dialect)
-        names = list(filters)
-        binds = tuple(
-            (f"f{i}_{j}", names[i], j if op == "between" else None)
-            for i, (_, op, _, operands) in enumerate(spec[0])
-            for j in range(len(operands))
-        )
-        return query, self._bounded(filters, limit, order_by, offset,
-                                    rows=kind != "count"), binds
-
-    def _fast_find_call(
-        self, spec: _FindSpec, dialect: Dialect,
-    ) -> tuple[tuple[Any, ...], dict[str, Any]] | None:
-        """(cache key, bind values) for a `_find_spec`, or None.
-
-        None when a value would not be bound as the column binds it: SQLAlchemy
-        types a compared value with `coerce_compared_value`, which for an int
-        against a Float column is Integer, not Float. The compiled statement
-        binds with the column's type, so it is taken only when that gives the
-        same parameter — the same type, or two types that pass values through
-        untouched.
-        """
-        terms, orders, limit, offset = spec
-        shape = []
-        values: dict[str, Any] = {}
-        for i, (name, op, flag, operands) in enumerate(terms):
-            col_type = self._table.c[name].type
-            for j, v in enumerate(operands):
-                coerced = col_type.coerce_compared_value(_FAST_FILTER_OPS[op], v)
-                if coerced is not col_type and not (
-                    coerced.dialect_impl(dialect).bind_processor(dialect) is None
-                    and col_type.dialect_impl(dialect).bind_processor(dialect) is None
-                ):
-                    return None
-                values[f"f{i}_{j}"] = v
-            shape.append((name, op, flag))
-        # LIMIT and OFFSET are written in the SQL, not bound: SQLite runs
-        # `LIMIT 10` ~2 µs faster than `LIMIT ?` (measured: 4.1 against 6.4
-        # for a lookup by index). They are ints, checked by `_find_spec`, and
-        # a statement is compiled per value used.
-        return ("find", tuple(shape), orders, limit, offset), values
-
-    def _build_fast_find(self, key: tuple) -> Select[Any]:
-        """The SELECT for a `_fast_find_call` key, its values as named bindparams."""
-        kind, shape, orders, limit, offset = key
-        if kind == "count":
-            stmt = select(func.count()).select_from(self._table)
-        elif kind == "exists":
-            stmt = select(literal_column("1")).select_from(self._table)
-        else:
-            stmt = select(self._table)
-        for i, (name, op, flag) in enumerate(shape):
+        clauses, binds = [], []
+        for i, (key, value) in enumerate(filters.items()):
+            name, op = self._split_key(key)
+            if name not in self._valid_columns or op not in _FAST_FILTER_OPS:
+                return None
             col = self._table.c[name]
             if op in ("is_null", "not_null"):
-                clause = self._apply_op(col, op, flag)
-            elif op == "between":
-                clause = col.between(
-                    bindparam(f"f{i}_0", type_=col.type), bindparam(f"f{i}_1", type_=col.type)
-                )
-            else:
-                clause = self._apply_op(col, op, bindparam(f"f{i}_0", type_=col.type))
-            stmt = stmt.where(clause)
-        for name, desc in orders:
-            col = self._table.c[name]
-            stmt = stmt.order_by(col.desc() if desc else col.asc())
-        if limit is not None:
-            stmt = stmt.limit(literal_column(str(int(limit))))
-        elif offset is not None:
-            stmt = stmt.limit(literal_column("-1"))  # SQLite refuses OFFSET without LIMIT
-        if offset is not None:
-            stmt = stmt.offset(literal_column(str(int(offset))))
-        return stmt
+                # The flag is written in the SQL, and the plans are kept by the
+                # value's type: 1 and 0 would share one.
+                if type(value) is not bool:
+                    return None
+                clauses.append(self._apply_op(col, op, value))
+                continue
+            pair = op == "between"
+            if pair and not (isinstance(value, (tuple, list)) and len(value) == 2):
+                return None
+            if not all(_binds_as(col.type, op, v, dialect) for v in (value if pair else (value,))):
+                return None
+            # Named, for the values of each call.
+            params = [bindparam(f"f{i}_{j}", type_=col.type) for j in range(1 + pair)]
+            binds += [(f"f{i}_{j}", key, j if pair else None) for j in range(1 + pair)]
+            clauses.append(self._apply_op(col, op, params if pair else params[0]))
+        if not all(isinstance(e, str) and e.removeprefix("-") in self._valid_columns
+                   for e in _as_list(order_by or ())):
+            return None
+        what = {"count": func.count(), "exists": literal_column("1")}.get(kind, self._table)
+        stmt = select(what).select_from(self._table).where(*clauses).order_by(
+            *self._order_clauses(order_by))
+        stmt = _paged(stmt, _written(limit), _written(offset))
+        return (_FastRead(stmt, dialect),
+                self._bounded(filters, limit, order_by, offset, rows=kind != "count"),
+                tuple(binds))
+
+    def _order_clauses(self, order_by: _OrderBy) -> list[ColumnElement[Any]]:
+        """ORDER BY: `"column"`, `"-column"` for the greatest first, or a list."""
+        clauses: list[ColumnElement[Any]] = []
+        for entry in _as_list(order_by or ()):
+            name = entry.removeprefix("-")
+            col = self._table.c[self._validate_column(name)]
+            clauses.append(col.asc() if name == entry else col.desc())
+        return clauses
+
+    def _selected(
+        self, columns: Iterable[Any], filters: dict[str, Any], order_by: _OrderBy = None,
+        limit: int | None = None, offset: int | None = None,
+    ) -> Select[Any]:
+        """The SELECT for SQLAlchemy's path."""
+        stmt = select(*columns).select_from(self._table)
+        stmt = stmt.where(*self._build_filter_clause(filters))
+        return _paged(stmt.order_by(*self._order_clauses(order_by)), limit, offset)
 
     async def get_by_id(
         self, record_id: str | int
     ) -> SchemaType | None:
         """Fetch by primary key. Accepts `str` (UUID/IdModel/TimestampedModel)
         or `int` (IntIdModel) since the PK type depends on the schema."""
-        # The statement is built ONCE (see `_stmt_by_id`) and the id travels as a
-        # bound parameter. Rebuilding it per call meant SQLAlchemy coercing the
-        # comparison and re-deriving the statement's cache key every time —
-        # together the largest single entry in a profile of this method. It is
-        # also compiled once, and run on the raw connection (`_FastRead`).
-        stmt = self._stmt_by_id
-        if _FAST_READS:
-            engines = self._engines
-            if (self._schema_ready and engines is not None
-                    and monotonic() - _yielded.t <= _YIELD_EVERY):
-                reader = engines[1]             # what `_ensure_engines` would do
-            else:
-                _, reader = await self._ensure_engines()
-            query = self._by_id
-            if query is None:
-                query = self._by_id = _FastRead(stmt, reader.dialect)
-            rows = self._fast_read_rows(
-                reader, query, {"pk_value": record_id}, None, self._make_row,
-            )
-            return rows[0] if rows else None
-        row = await self._read(
-            lambda c: c.execute(stmt, {"pk_value": record_id}).mappings().first(),
-            bounded=True,
-        )
-        if row is None:
-            return None
-        return self._make(dict(row))
+        reader = self._ready_reader() or (await self._ensure_engines())[1]
+        query = self._by_id
+        if query is None:
+            stmt = select(self._table).where(self._pk_column() == bindparam("pk_value"))
+            query = self._by_id = _FastRead(stmt, reader.dialect)
+        rows = self._fast_read_rows(reader, query, {"pk_value": record_id}, self._make_row)
+        return rows[0] if rows else None
 
     async def find(
         self,
@@ -479,40 +409,19 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
         ``gte``, ``lt``, ``lte``, ``like``, ``in``, ``not_in``,
         ``is_null=bool``, ``not_null=bool``, ``between=(lo, hi)``.
 
-        A bounded find (a LIMIT, or a filter on a key or an indexed column) of
-        the common shapes — comparisons, `like`, `between`, null tests, plain
-        values — runs a statement compiled once per shape (`_FastRead`);
-        anything else takes the SQLAlchemy path below, with the same results.
+        A find of the common shapes (comparisons, `like`, `between`, null tests,
+        plain values) runs a statement compiled once per shape (`_FastRead`);
+        anything else goes through SQLAlchemy, with the same results.
         """
         order_by = _ordering(order_by)
-        if _FAST_READS:
-            done, rows = await self._compiled_read("find", filters, order_by, limit, offset,
-                                                   self._make_row)
-            if done:
-                return rows
+        done, rows = await self._compiled_read(
+            "find", filters, order_by, limit, offset, self._make_row)
+        return rows if done else await self._find_by_sqlalchemy(filters, order_by, limit, offset)
 
-        stmt = select(self._table)
-        for clause in self._build_filter_clause(filters):
-            stmt = stmt.where(clause)
-
-        if order_by:
-            order_fields = [order_by] if isinstance(order_by, str) else order_by
-            for entry in order_fields:
-                if entry.startswith("-"):
-                    col = self._table.c[self._validate_column(entry[1:])]
-                    stmt = stmt.order_by(col.desc())
-                else:
-                    col = self._table.c[self._validate_column(entry)]
-                    stmt = stmt.order_by(col.asc())
-
-        if limit is not None:
-            stmt = stmt.limit(limit)
-        elif offset is not None:
-            # SQLite refuses OFFSET without LIMIT. -1 means "no limit".
-            stmt = stmt.limit(-1)
-        if offset is not None:
-            stmt = stmt.offset(offset)
-
+    async def _find_by_sqlalchemy(
+        self, filters: dict[str, Any], order_by: _OrderBy, limit: int | None, offset: int | None,
+    ) -> list[SchemaType]:
+        stmt = self._selected((self._table,), filters, order_by, limit, offset)
         # The objects are made where the rows are read: in the thread, for a
         # long read, not on the loop afterwards (600 ms for 300,000 rows).
         return await self._read(
@@ -533,53 +442,29 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
 
         Useful for tables with large BLOB/JSON columns when you only need
         a subset — avoids deserialising fields you'll throw away. Returns
-        `List[Dict]` (not `List[SchemaType]`) because partial rows can't
+        `list[dict]` (not `list[SchemaType]`) because partial rows can't
         be constructed as the dataclass without fake defaults for the
         missing fields, which would mislead the caller.
 
         Same filter / order_by / limit / offset semantics as `find()`.
         """
-        if isinstance(columns, str):
-            columns = [columns]         # not its letters, one column each
-        if not columns:
+        names = [self._validate_column(c) for c in _as_list(columns)]
+        if not names:
             raise ValueError("find_columns() requires at least one column")
         order_by = _ordering(order_by)
-        validated = [self._validate_column(c) for c in columns]
         await self._before_sql()
-        stmt = select(*(self._table.c[c] for c in validated))
-        for clause in self._build_filter_clause(filters):
-            stmt = stmt.where(clause)
-
-        if order_by:
-            order_fields = [order_by] if isinstance(order_by, str) else order_by
-            for entry in order_fields:
-                if entry.startswith("-"):
-                    col = self._table.c[self._validate_column(entry[1:])]
-                    stmt = stmt.order_by(col.desc())
-                else:
-                    col = self._table.c[self._validate_column(entry)]
-                    stmt = stmt.order_by(col.asc())
-
-        if limit is not None:
-            stmt = stmt.limit(limit)
-        elif offset is not None:
-            stmt = stmt.limit(-1)
-        if offset is not None:
-            stmt = stmt.offset(offset)
-
+        stmt = self._selected(
+            [self._table.c[c] for c in names], filters, order_by, limit, offset)
         return await self._read(
             lambda c: [dict(row) for row in c.execute(stmt).mappings()],
             bounded=self._bounded(filters, limit, order_by, offset),
         )
 
     async def count(self, **filters: Any) -> int:
-        if _FAST_READS:
-            done, rows = await self._compiled_read("count", filters, None, None, None, _first)
-            if done:
-                return rows[0]
-        stmt = select(func.count()).select_from(self._table)
-        for clause in self._build_filter_clause(filters):
-            stmt = stmt.where(clause)
+        done, rows = await self._compiled_read("count", filters, None, None, None, _first)
+        if done:
+            return rows[0]
+        stmt = self._selected((func.count(),), filters)
         return await self._read(
             lambda c: c.execute(stmt).scalar_one(),
             bounded=self._bounded(filters, None, rows=False),
@@ -601,12 +486,9 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
         a one-call operation (`find_one(order_by="-created_at", user=u)`).
         """
         order_by = _ordering(order_by)
-        if _FAST_READS:
-            done, rows = await self._compiled_read("find", filters, order_by, 1, None,
-                                                   self._make_row)
-            if done:
-                return rows[0] if rows else None
-        rows = await self.find(order_by=order_by, limit=1, **filters)
+        done, rows = await self._compiled_read("find", filters, order_by, 1, None, self._make_row)
+        if not done:
+            rows = await self._find_by_sqlalchemy(filters, order_by, 1, None)
         return rows[0] if rows else None
 
     async def exists(self, **filters: Any) -> bool:
@@ -618,15 +500,10 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
         Faster than `count(**filters) > 0`, which has to count every
         match across the full table.
         """
-        if _FAST_READS:
-            done, rows = await self._compiled_read("exists", filters, None, 1, None, _first)
-            if done:
-                return bool(rows)
-        stmt = select(literal(1)).select_from(self._table)
-        clauses = self._build_filter_clause(filters)
-        if clauses:
-            stmt = stmt.where(and_(*clauses))
-        stmt = stmt.limit(1)
+        done, rows = await self._compiled_read("exists", filters, None, 1, None, _first)
+        if done:
+            return bool(rows)
+        stmt = self._selected((literal(1),), filters, limit=1)
         return await self._read(
             lambda c: c.execute(stmt).first() is not None,
             bounded=self._bounded(filters, 1),
@@ -689,11 +566,8 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
         # The keys of the result, and of `having` and `order_by`.
         by_alias = {**{c: self._table.c[c] for c in group_cols}, **aggregates}
 
-        stmt = select(*(e.label(a) for a, e in by_alias.items())).select_from(self._table)
-        for clause in self._build_filter_clause(filters):
-            stmt = stmt.where(clause)
-        for c in group_cols:
-            stmt = stmt.group_by(self._grouped(c))
+        stmt = self._selected([e.label(a) for a, e in by_alias.items()], filters)
+        stmt = stmt.group_by(*(self._grouped(c) for c in group_cols))
         for key, val in (having or {}).items():
             stmt = stmt.having(self._having(by_alias, key, val))
         for entry in _as_list(order_by or ()):
@@ -785,19 +659,7 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
             # empty.
             raise ValueError(f"stream(batch_size={batch_size!r}): must be at least 1")
         await self._before_sql()
-        stmt = select(self._table)
-        for clause in self._build_filter_clause(filters):
-            stmt = stmt.where(clause)
-        if order_by:
-            order_fields = [order_by] if isinstance(order_by, str) else order_by
-            for entry in order_fields:
-                if entry.startswith("-"):
-                    col = self._table.c[self._validate_column(entry[1:])]
-                    stmt = stmt.order_by(col.desc())
-                else:
-                    col = self._table.c[self._validate_column(entry)]
-                    stmt = stmt.order_by(col.asc())
-
+        stmt = self._selected((self._table,), filters, order_by)
         _, reader = await self._ensure_engines()
         tx = None if self._schema_ready else self._pending_tx()
         if tx is not None:

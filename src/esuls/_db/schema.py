@@ -16,11 +16,10 @@ from sqlalchemy.engine import Connection
 
 from .block import _guarded, _raw_conn, _still_open, _TransactionConn
 from .common import _DONE
-from .connections import _WRITE_LOCK_TIMEOUT, _dbapi_of, _get_engines, _rollback_quietly
+from .connections import _WRITE_LOCK_TIMEOUT, _dbapi_of, _get_engines
 from .drift import _Drift
-from .errors import _in_transaction
 from .fsync import _timed_fsync
-from .locks import _open_write, _transaction_here
+from .locks import _transaction_here, _transaction_to_take_over
 from .migrations import _apply_pending_migrations, _discover_migrations, _no_transaction_end
 from .models import SchemaType
 from .moves import _forget_moves
@@ -181,9 +180,7 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
         off.execute("PRAGMA foreign_keys=OFF")
         try:
             deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
-            writer, dbapi = await _open_write(self._file, deadline)
-            dbapi.begun = True
-            try:
+            async with _transaction_to_take_over(self._file, deadline) as (writer, dbapi):
                 with _guarded(dbapi), writer.engine.begin() as conn:
                     if conn.execute(text("PRAGMA foreign_keys")).scalar():
                         raise RuntimeError("foreign keys still on: migrations not run")
@@ -240,10 +237,6 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
                             f"{broken[0][1]} -> {broken[0][2]!r}: rolled back"
                         )
                     _still_open(dbapi, writer.dialect)
-            finally:
-                dbapi.begun = False
-                if _in_transaction(dbapi):
-                    _rollback_quietly(dbapi)
         finally:
             with contextlib.suppress(sqlite3.Error):
                 off.execute("PRAGMA foreign_keys=ON")
@@ -258,11 +251,9 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
 
     async def _init_schema_in_own_transaction(self) -> None:
         deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
-        writer, dbapi = await _open_write(self._file, deadline)
-        dbapi.begun = True
-        try:
+        async with _transaction_to_take_over(self._file, deadline) as (writer, dbapi):
             with _guarded(dbapi), writer.connect() as own_conn:
-                trans = own_conn.begin()                # takes over the transaction
+                trans = own_conn.begin()
                 try:
                     await self._init_or_migrate_schema(own_conn)
                     _still_open(dbapi, writer.dialect)
@@ -274,10 +265,6 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
                     if trans.is_active:
                         trans.rollback()
                     raise
-        finally:
-            dbapi.begun = False
-            if _in_transaction(dbapi):            # never taken over, or a COMMIT refused
-                _rollback_quietly(dbapi)
 
     async def _init_or_migrate_schema(self, conn: Connection) -> None:
         """Create-on-first-run or add missing columns on schema drift.

@@ -7,7 +7,7 @@ import contextlib
 import contextvars
 import sqlite3
 import threading
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -18,10 +18,11 @@ from .connections import (
     _WRITE_LOCK_TIMEOUT,
     _begin,
     _get_engines,
+    _rollback_quietly,
     _Writer,
     _WriterConnection,
 )
-from .errors import _is_sqlite_busy, _is_stale_connection, _wrap_db_error
+from .errors import _in_transaction, _is_sqlite_busy, _is_stale_connection, _wrap_db_error
 from .fsync import _timed_fsync
 from .state import _migrating
 from .threads import _own_thread_to_the_end, _wake, _WriterThread
@@ -466,3 +467,19 @@ async def _open_write(file: _File, deadline: float) -> tuple[_Writer, _WriterCon
                 continue
             raise _wrap_db_error(e, "BEGIN IMMEDIATE", None, writer.dialect) from e
     raise AssertionError("unreachable")  # pragma: no cover
+
+
+@contextlib.asynccontextmanager
+async def _transaction_to_take_over(
+    file: _File, deadline: float,
+) -> AsyncIterator[tuple[_Writer, _WriterConnection]]:
+    """`_open_write`, for a transaction that SQLAlchemy's `begin()` then finds open.
+    Rolled back at the end if nothing took it over, or if its COMMIT was refused."""
+    writer, dbapi = await _open_write(file, deadline)
+    dbapi.begun = True
+    try:
+        yield writer, dbapi
+    finally:
+        dbapi.begun = False
+        if _in_transaction(dbapi):
+            _rollback_quietly(dbapi)

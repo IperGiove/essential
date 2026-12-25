@@ -938,8 +938,8 @@ async def test_write_lock_shared_across_instances_same_path():
         db_a = AsyncDB(p, "items", WithNaturalKey)
         db_b = AsyncDB(p, "items", WithNaturalKey)
         try:
-            lock_a = await db_a._get_write_lock()
-            lock_b = await db_b._get_write_lock()
+            lock_a = db_a._file.here().lock
+            lock_b = db_b._file.here().lock
             assert lock_a is lock_b
         finally:
             await db_a.close()
@@ -953,8 +953,8 @@ async def test_write_lock_distinct_across_different_paths():
         db_a = AsyncDB(Path(d) / "a.db", "items", WithNaturalKey)
         db_b = AsyncDB(Path(d) / "b.db", "items", WithNaturalKey)
         try:
-            lock_a = await db_a._get_write_lock()
-            lock_b = await db_b._get_write_lock()
+            lock_a = db_a._file.here().lock
+            lock_b = db_b._file.here().lock
             assert lock_a is not lock_b
         finally:
             await db_a.close()

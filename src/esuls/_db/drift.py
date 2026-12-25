@@ -22,6 +22,7 @@ from .tables import (
     _change_default,
     _checks_in,
     _clash_free_name,
+    _index_owners,
     _or_null,
     _sql_literal,
     _sql_tokens,
@@ -172,8 +173,7 @@ class _Drift(_Core[SchemaType]):
                 continue        # partial: it covers some of the rows
             indexed = conn.execute(text(f'PRAGMA index_info("{row[1]}")')).fetchall()
             present.add((tuple(r[2] for r in indexed), bool(row[2])))
-        taken: dict[str, str] = {name: owner for name, owner in conn.execute(text(
-            "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index'"))}
+        taken = _index_owners(conn)
 
         skipped: list[str] = []
         # The declared indexes, and the UNIQUE constraints

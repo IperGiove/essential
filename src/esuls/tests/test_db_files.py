@@ -24,7 +24,7 @@ async def test_every_asyncdb_of_a_file_meets_at_one_object(tmp_path):
     await a.save(_Row(id="1"), skip_errors=False)
     await b.save(_Row(id="1"), skip_errors=False)
     assert set(a._file.users) == {a, b}
-    assert (await a._get_write_lock()) is (await b._get_write_lock())
+    assert a._file.here().lock is b._file.here().lock
     await a.close()
     assert a._file.opened.engines is not None           # b still uses it
     await b.close()

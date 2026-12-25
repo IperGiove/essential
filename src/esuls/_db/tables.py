@@ -464,6 +464,12 @@ def _class_number(cls: Any) -> int:
     return n
 
 
+def _index_owners(conn: Connection) -> dict[str, str]:
+    """The table of each index in the file, by the index's name."""
+    return {name: table for name, table in conn.execute(text(
+        "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index'"))}
+
+
 def _clash_free_name(index: Index, table: str) -> str:
     """An index name no other table's can be: SQLite's index names are per
     database, and `idx_user_group_code` is both user.group_code and
@@ -475,8 +481,7 @@ def _clash_free_name(index: Index, table: str) -> str:
 def _unclash_index_names(conn: Connection, metadata: MetaData) -> None:
     """Rename, before they are created, the declared indexes whose name another
     table already has, in the file or among the declarations."""
-    taken: dict[str, str] = {name: owner for name, owner in conn.execute(text(
-        "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index'"))}
+    taken = _index_owners(conn)
     for table in sorted(metadata.tables.values(), key=lambda t: t.name):
         for index in table.indexes:
             owner = taken.setdefault(str(index.name), table.name)

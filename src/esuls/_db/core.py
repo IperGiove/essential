@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Generic
 
 from loguru import logger
-from sqlalchemy import Column, Select, Table, bindparam, select
+from sqlalchemy import Column, Table
 from sqlalchemy.engine import Engine
 
 from .block import _READ_KEYWORDS
@@ -18,9 +18,9 @@ from .decimals import _DecimalDecorator
 from .files import _file_at
 from .models import SchemaType
 from .moves import _UNKNOWN_MOVES
+from .statements import _FastRead, _FastStmt
 from .tables import _class_number, _shared_table
 from .values import _EnumDecorator, _UTCDateTimeDecorator, _UUIDDecorator
-from .writes import _FastRead, _FastStmt
 
 
 def _init_takes(cls: type) -> tuple[str, ...] | None:
@@ -235,19 +235,6 @@ class _Core(Generic[SchemaType]):
         # What `_bounded()` reads to decide whether a read runs inline or goes to
         # a thread.
         self._indexed_columns, self._unique_columns = _columns_with_index(self._table)
-
-    @property
-    def _stmt_by_id(self) -> Select[Any]:
-        """`SELECT * FROM <table> WHERE id = :pk_value`, built once per instance.
-
-        The bind name is deliberately not a column name, so it cannot collide
-        with the schema whatever it declares.
-        """
-        stmt = self.__dict__.get("_stmt_by_id_cache")
-        if stmt is None:
-            stmt = select(self._table).where(self._pk_column() == bindparam("pk_value"))
-            self.__dict__["_stmt_by_id_cache"] = stmt
-        return stmt
 
     def _pk_column(self) -> Column:
         """The primary key, whatever its name: one declared `primary_key` and not

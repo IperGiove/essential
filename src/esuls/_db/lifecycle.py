@@ -21,13 +21,7 @@ from .connections import (
     _Writer,
 )
 from .fsync import _drop_wal_fd, _FsyncRounds
-from .locks import (
-    _ensure_wal,
-    _inside_its_own_transaction,
-    _open_write,
-    _transaction_here,
-    _WriteLock,
-)
+from .locks import _ensure_wal, _inside_its_own_transaction, _open_write, _transaction_here
 from .migrations import _discover_migrations
 from .models import SchemaType
 from .moves import _forget_moves
@@ -43,17 +37,6 @@ if TYPE_CHECKING:
 
 class _Lifecycle(_Schema[SchemaType]):
     """Opening the file, closing it, and the checkpoints asked for."""
-
-    async def _get_write_lock(self) -> _WriteLock:
-        """Return the per-loop, per-db-path write lock.
-
-        Still an `asyncio.Lock` and still per-loop, because that is the one
-        thing a synchronous engine does NOT make unnecessary. A single
-        statement no longer needs it — it runs inline with no await inside, so
-        the loop cannot interleave two of them — but `transaction()` yields to
-        caller code that awaits, and that is where writers must queue.
-        """
-        return self._file.here().lock
 
     async def _ensure_engines(self) -> tuple[_Writer, Engine]:
         """Get/create the (writer, reader) pair; run schema init if needed.

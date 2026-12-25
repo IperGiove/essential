@@ -6,20 +6,15 @@ import collections
 import functools
 import itertools
 import sqlite3
-from collections.abc import Callable
 from time import monotonic
 from typing import TYPE_CHECKING, Any, NamedTuple
-
-from sqlalchemy import Select
-from sqlalchemy.engine import Compiled, Dialect
-from sqlalchemy.sql import operators as sa_operators
-from sqlalchemy.sql.compiler import SQLCompiler
 
 from .checkpoints import _after_commit
 from .connections import _WRITE_LOCK_TIMEOUT, _begin, _get_engines, _rollback_quietly, _Writer
 from .errors import _in_transaction, _is_sqlite_busy, _is_stale_connection, _wrap_db_error
 from .fsync import _commits_off_loop, _durability_ticket, _note_write_time, _timed
 from .locks import _locked_out, _open_write, _WriteLock
+from .statements import _FastStmt
 from .threads import _wait_out
 
 if TYPE_CHECKING:
@@ -49,143 +44,7 @@ if TYPE_CHECKING:
 #    queues: it runs at once, as before (`_try_inline_write`).
 
 
-class _FastStmt:
-    """A write statement compiled ONCE, executed with positional parameters.
-
-    The SQL is SQLAlchemy's own compilation of the statement the slow path
-    built, and each value goes through the same bind processor SQLAlchemy would
-    apply (`TypeDecorator.process_bind_param` and the dialect's own), so the
-    bytes stored are identical; only the per-call rebuilding is gone.
-    """
-    __slots__ = ("sql", "keys", "processors", "dialect", "_plain")
-
-    def __init__(self, compiled: Compiled, dialect: Dialect) -> None:
-        if not isinstance(compiled, SQLCompiler) or compiled.positiontup is None:
-            # Never on SQLite, whose parameters are question marks.
-            raise RuntimeError("the fast write path needs a positional dialect")
-        self.sql: str = compiled.string
-        self.keys: tuple[str, ...] = tuple(compiled.positiontup)
-        self.processors = tuple(
-            compiled.binds[k].type.dialect_impl(dialect).bind_processor(dialect)
-            for k in self.keys
-        )
-        self.dialect = dialect
-        # Nothing to convert: the values as they are, in order.
-        self._plain = all(p is None for p in self.processors)
-
-    def bind(self, values: dict[str, Any]) -> tuple:
-        """The positional parameters for `values`, converted for sqlite3.
-
-        A value its type rejects raises `StatementError`, as it did when
-        SQLAlchemy converted it during execute.
-        """
-        try:
-            if self._plain:
-                return tuple([values[k] for k in self.keys])
-            return tuple([
-                values[k] if proc is None else proc(values[k])
-                for k, proc in zip(self.keys, self.processors)
-            ])
-        except Exception as e:
-            raise _wrap_db_error(e, self.sql, values, self.dialect) from e
-
-
-class _FastRead:
-    """A SELECT compiled ONCE, run on the raw sqlite3 connection.
-
-    The parameters go through `_FastStmt`, so they are bound exactly as
-    SQLAlchemy binds them; each column of each row goes through the result
-    processor SQLAlchemy would apply (`TypeDecorator.process_result_value` and
-    the dialect's own), so the rows are the ones `.mappings()` returned. What
-    is gone is the per-call work around the query: building the statement,
-    deriving its cache key, the execution context, the BEGIN and ROLLBACK the
-    shared read connection paid for every read — measured, 37 of the 44 µs of
-    a `get_by_id`, for 7 µs of SQLite.
-    """
-    __slots__ = ("query", "fixed", "keys", "processors")
-
-    def __init__(self, stmt: Select[Any], dialect: Dialect) -> None:
-        compiled = stmt.compile(dialect=dialect)
-        self.query = _FastStmt(compiled, dialect)
-        # Parameters SQLAlchemy put there with a value of their own — SQLite's
-        # compiler writes `OFFSET 0` as `OFFSET ?` when there is no offset.
-        self.fixed: dict[str, Any] = {
-            k: b.effective_value for k, b in compiled.binds.items() if not b.required
-        }
-        columns = stmt.selected_columns
-        self.keys: tuple[str, ...] = tuple(str(c.key) for c in columns)
-        self.processors = tuple(
-            (i, proc)
-            for i, c in enumerate(columns)
-            if (proc := c.type.dialect_impl(dialect).result_processor(dialect, None))
-            is not None
-        )
-
-    def rows(self, dbapi: sqlite3.Connection, values: dict[str, Any]) -> list[dict[str, Any]]:
-        """The rows for `values`, as dicts keyed like `.mappings()`.
-
-        With the connection in autocommit, the SELECT runs in a read
-        transaction of its own that ends when `fetchall` has consumed it: no
-        snapshot outlives the call, and none is left to roll back.
-        """
-        params = self.query.bind({**self.fixed, **values} if self.fixed else values)
-        try:
-            raw = dbapi.execute(self.query.sql, params).fetchall()
-        except sqlite3.Error as e:
-            raise _wrap_db_error(e, self.query.sql, params, self.query.dialect) from e
-        keys, processors = self.keys, self.processors
-        if not processors:
-            return [dict(zip(keys, r)) for r in raw]
-        out = []
-        for r in raw:
-            r = list(r)
-            for i, proc in processors:
-                r[i] = proc(r[i])
-            out.append(dict(zip(keys, r)))
-        return out
-
-    def objects[T](
-        self, dbapi: sqlite3.Connection, values: dict[str, Any], make: Callable[..., T],
-    ) -> list[T]:
-        """The rows for `values` as `make(*row)`: no dict in between."""
-        params = self.query.bind({**self.fixed, **values} if self.fixed else values)
-        try:
-            raw = dbapi.execute(self.query.sql, params).fetchall()
-        except sqlite3.Error as e:
-            raise _wrap_db_error(e, self.query.sql, params, self.query.dialect) from e
-        processors = self.processors
-        if not processors:
-            return [make(*r) for r in raw]
-        out = []
-        for r in raw:
-            r = list(r)
-            for i, proc in processors:
-                r[i] = proc(r[i])
-            out.append(make(*r))
-        return out
-
-
-# Off only in tests, to compare the compiled read path with SQLAlchemy's.
-_FAST_READS = True
-
-# The `find()` filters the compiled path takes, and the SQLAlchemy operator
-# each one compares with — the one `coerce_compared_value` is asked about.
-_FAST_FILTER_OPS: dict[str, Any] = {
-    "eq": sa_operators.eq, "neq": sa_operators.ne,
-    "gt": sa_operators.gt, "gte": sa_operators.ge,
-    "lt": sa_operators.lt, "lte": sa_operators.le,
-    "like": sa_operators.like_op, "between": sa_operators.and_,
-    "is_null": None, "not_null": None,
-}
-
-
 _NOT_NOW = object()
-
-# Bind name for the primary key in point UPDATE / DELETE. Starts with a digit,
-# so no column can share it (identifiers must start with a letter or `_`):
-# in an UPDATE the SET binds are named after the columns.
-_PK_BIND = "0pk"
-
 
 def _try_inline_write(lock: _WriteLock, stmt: _FastStmt, params: tuple) -> Any:
     """The uncontended point write: BEGIN, the statement, COMMIT, right here.
