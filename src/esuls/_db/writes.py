@@ -48,13 +48,17 @@ def _try_inline_write(lock: _WriteLock, stmt: _FastStmt, params: tuple) -> Any:
     COMMIT with others.
     """
     file, writer, turn = lock.file, lock.writer(), lock.turn
+    in_a_series = turn.held
     if writer.durable or _commits_off_loop(file) or not turn.take():
         return _NOT_NOW
     t0 = monotonic()
     try:
         return _inline_write(file, writer, stmt, params)
     finally:
-        turn.end()
+        if in_a_series:
+            lock.settle()               # others wait: not after each write
+        else:
+            turn.end()
         _note_write_time(file, monotonic() - t0)
 
 

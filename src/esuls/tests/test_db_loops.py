@@ -177,3 +177,22 @@ async def test_a_writer_opened_as_another_loop_closes_is_as_durable(temp_db, mon
     assert _writer(db).durable
     assert _writer(db).durable
     await db.close()
+
+
+async def test_a_row_saved_during_a_turn_does_not_end_it(temp_db, monkeypatch):
+    """With another loop or process waiting: 7,000 rows a second, not 48,000."""
+    monkeypatch.setattr(db_cli, "_TURN_SECONDS", 60.0)
+    async with AsyncDB(temp_db, "items", TestItem) as db:
+        lock = db._file.here().lock
+        await db.count()
+        await _until(lambda: not lock.turn.held)        # the one the table was made in
+        await db.save(TestItem(name="nobody waits"), skip_errors=False)
+        assert not lock.turn.held
+        async with lock:                # as after waiting for it
+            assert lock.turn.take()
+        for k in range(5):
+            await db.save(TestItem(name=str(k)), skip_errors=False)
+            assert lock.turn.held
+        monkeypatch.setattr(db_cli, "_TURN_SECONDS", 0.0)
+        await db.save(TestItem(name="too long"), skip_errors=False)
+        assert not lock.turn.held
