@@ -110,3 +110,14 @@ ignore = ["UP046"]  # `SchemaType` is public: programs import the TypeVar
 
 [tool.ruff.lint.isort]
 split-on-trailing-comma = false
+
+[tool.mypy]
+files = ["src/esuls/_db", "src/esuls/db_cli.py"]
+disallow_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+
+# Imported by `esuls/__init__.py`, not checked yet.
+[[tool.mypy.overrides]]
+module = ["esuls", "esuls.utils", "esuls.request_cli", "esuls.download_icon", "esuls.pdf.*", "esuls.probe.*"]
+ignore_errors = true

@@ -3,6 +3,7 @@
 import base64
 import enum
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field, fields, is_dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -69,7 +70,7 @@ class _ModelBase:
             object.__setattr__(obj, k, v)
         return obj
 
-    def _serialize_value(self, value):
+    def _serialize_value(self, value: Any) -> Any:
         if value is None:
             return None
         if isinstance(value, datetime):
@@ -99,7 +100,7 @@ class _ModelBase:
         return value
 
 
-def _transport_readers(cls) -> tuple:
+def _transport_readers(cls: Any) -> tuple[dict[str, Any], dict[str, Callable[[Any], Any]]]:
     """(type hints, field -> reader) for `from_dict`, once per class. Kept on
     the class: a cache of them kept every class ever made alive."""
     if (known := cls.__dict__.get("_esuls_readers")) is None:

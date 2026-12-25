@@ -12,6 +12,7 @@ from decimal import Decimal
 from typing import Any, get_args, get_origin, get_type_hints
 
 from sqlalchemy import Text, bindparam, case, func, literal, type_coerce
+from sqlalchemy.engine import Dialect
 from sqlalchemy.sql import operators as sa_operators
 from sqlalchemy.sql.elements import BindParameter
 from sqlalchemy.types import TypeDecorator
@@ -21,7 +22,7 @@ from .decimals import _to_decimal
 from .values import _enum_member, _is_clause
 
 
-def _json_encode_default(v):
+def _json_encode_default(v: Any) -> Any:
     """JSON default for nested values embedded in list/dict/set columns."""
     if isinstance(v, datetime):
         return v.isoformat()
@@ -39,7 +40,7 @@ def _json_encode_default(v):
         return str(v)
     if isinstance(v, (set, frozenset)):
         return list(v)
-    if is_dataclass(v):
+    if is_dataclass(v) and not isinstance(v, type):
         return asdict(v)
     raise TypeError(f"Object of type {type(v).__name__} is not JSON serialisable")
 
@@ -67,7 +68,7 @@ _KEY_COERCIONS: dict[type, Callable[[Any], Any]] = {
 }
 
 
-def _coercion_for_key_type(key_type) -> Callable[[Any], Any] | None:
+def _coercion_for_key_type(key_type: Any) -> Callable[[Any], Any] | None:
     """Return a callable that converts a JSON-loaded `str` key back to `key_type`.
 
     Returns None for `str` (the no-op default) and for types we don't
@@ -77,11 +78,13 @@ def _coercion_for_key_type(key_type) -> Callable[[Any], Any] | None:
     if key_type is None or key_type is str:
         return None
     if isinstance(key_type, type) and issubclass(key_type, enum.Enum):
-        read = functools.partial(_enum_member, key_type)
-    elif (read := _KEY_COERCIONS.get(key_type)) is None:
+        read: Callable[[Any], Any] = functools.partial(_enum_member, key_type)
+    elif key_type in _KEY_COERCIONS:
+        read = _KEY_COERCIONS[key_type]
+    else:
         return None
 
-    def _key(k):
+    def _key(k: Any) -> Any:
         # Only text is read: `from_dict(to_dict())` without JSON between has
         # the keys as they were, and True became False. And a key the type does
         # not have stays text: one None in a Dict[int, X] made every find() of
@@ -95,7 +98,7 @@ def _coercion_for_key_type(key_type) -> Callable[[Any], Any] | None:
     return _key
 
 
-def _stringify_dict_key(k):
+def _stringify_dict_key(k: Any) -> Any:
     """Convert a dict key to something `json.dumps` will accept.
 
     JSON only allows str / int / float / bool / None as keys, and
@@ -143,7 +146,7 @@ class _JSONDecorator(TypeDecorator):
     cache_ok = True
 
     class comparator_factory(TypeDecorator.Comparator):
-        def operate(self, op, *other, **kwargs):
+        def operate(self, op: Callable[..., Any], *other: Any, **kwargs: Any) -> Any:
             # LIKE matches the text, not a JSON-encoded pattern: '%python%'
             # was encoded as '"%python%"' and matched no list of tags; and a
             # JSON string loses its quotes, so 'se%' matches "sell".
@@ -176,12 +179,12 @@ class _JSONDecorator(TypeDecorator):
     def __init__(
         self, *, key_coercion: Callable[[Any], Any] | None = None,
         reader: Callable[[Any], Any] | None = None,
-    ):
+    ) -> None:
         self._key_coercion = key_coercion
         self._reader = reader
         super().__init__()
 
-    def process_bind_param(self, value, dialect):
+    def process_bind_param(self, value: Any, dialect: Dialect) -> str | None:
         if value is None:
             return None
         if isinstance(value, dict):
@@ -191,7 +194,7 @@ class _JSONDecorator(TypeDecorator):
             value = {_stringify_dict_key(k): v for k, v in value.items()}
         return json.dumps(value, default=_json_encode_default)
 
-    def process_result_value(self, value, dialect):
+    def process_result_value(self, value: Any, dialect: Dialect) -> Any:
         if value is None:
             return None
         try:
@@ -210,7 +213,7 @@ class _JSONDecorator(TypeDecorator):
         return decoded
 
 
-def _json_reader(tp, _open: dict | None = None) -> Callable[[Any], Any] | None:
+def _json_reader(tp: Any, _open: dict | None = None) -> Callable[[Any], Any] | None:
     """How to turn the decoded JSON of a field annotated `tp` back into what the
     annotation says, or None when the JSON is it already.
 
@@ -234,7 +237,7 @@ def _json_reader(tp, _open: dict | None = None) -> Callable[[Any], Any] | None:
         except TypeError:               # not hashable: no name to refer to it by
             continue
         if made is not None:
-            return lambda v: v if made[0] is None else made[0](v)
+            return functools.partial(_read_once_made, made)
         entered.append(_open.setdefault(key, [None]))
     reader = _reader_of(tp, _open)
     for made in entered:
@@ -242,13 +245,16 @@ def _json_reader(tp, _open: dict | None = None) -> Callable[[Any], Any] | None:
     return reader
 
 
-def _reader_of(tp, _open: dict) -> Callable[[Any], Any] | None:
+def _read_once_made(made: list[Any], value: Any) -> Any:
+    return value if made[0] is None else made[0](value)
+
+
+def _reader_of(tp: Any, _open: dict) -> Callable[[Any], Any] | None:
     """`_json_reader`, for a type that is no alias."""
     if tp is Decimal:
         return lambda v: _to_decimal(v) if isinstance(v, (str, int, float)) else v
-    for kind in (datetime, date, time):
-        if tp is kind:
-            return lambda v, k=kind: k.fromisoformat(v) if isinstance(v, str) else v
+    if tp in (datetime, date, time):
+        return lambda v: tp.fromisoformat(v) if isinstance(v, str) else v
     if tp is uuid.UUID:
         return lambda v: uuid.UUID(v) if isinstance(v, str) else v
     if tp is bytes:
@@ -265,10 +271,10 @@ def _reader_of(tp, _open: dict) -> Callable[[Any], Any] | None:
         readers = {f.name: _json_reader(hints.get(f.name), _open) for f in fields(tp)}
         init = {f.name for f in fields(tp) if f.init}
 
-        def _dataclass(v):
+        def _dataclass(v: Any) -> Any:
             if not isinstance(v, dict) or not set(v) <= set(readers):
                 return v
-            values = {k: x if x is None or readers[k] is None else readers[k](x)
+            values = {k: x if x is None or (read := readers[k]) is None else read(x)
                       for k, x in v.items()}
             obj = tp(**{k: x for k, x in values.items() if k in init})
             # A field with init=False was written too, and made the row come
@@ -304,7 +310,7 @@ def _reader_of(tp, _open: dict) -> Callable[[Any], Any] | None:
     return None
 
 
-def _json_text(stored):
+def _json_text(stored: Any) -> str | None:
     """A JSON list or object as esuls wrote it, with its non-ASCII characters
     as themselves instead of \\u escapes: what LIKE on such a column matches."""
     try:

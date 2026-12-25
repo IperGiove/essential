@@ -37,7 +37,7 @@ class _Opened:
         "wal_fd", "wal_sync", "flushing", "disk_fast", "off_loop_until", "wrote_much",
     )
 
-    def __init__(self, path: str):
+    def __init__(self, path: str) -> None:
         self.path = path
         # The writer and the readers' engine (`_get_engines`).
         self.engines: tuple[_Writer, Engine] | None = None
@@ -72,7 +72,7 @@ class _InLoop:
     __slots__ = ("lock", "owner", "queue", "init_lock", "init_owner", "read_conn",
                  "fsyncs", "checkpoints")
 
-    def __init__(self, file: _File):
+    def __init__(self, file: _File) -> None:
         self.lock = _WriteLock(file)
         # The task inside a `transaction()`, or making a table: it holds the lock.
         self.owner: asyncio.Task | None = None
@@ -115,7 +115,7 @@ class _File:
     __slots__ = ("path", "opened", "users", "metadata", "owners", "baton", "fsync_failed",
                  "generation", "given_up", "__weakref__")
 
-    def __init__(self, path: str):
+    def __init__(self, path: str) -> None:
         self.path = path
         self.opened = _Opened(path)
         # The AsyncDB instances using it: `close()` disposes the connections only
@@ -161,7 +161,7 @@ class _File:
             here = files[self] = _InLoop(self)
         return here
 
-    def let_go_in_other_loops(self, loop) -> None:
+    def let_go_in_other_loops(self, loop: asyncio.AbstractEventLoop) -> None:
         """In a thread, while `close()` holds the write lock in `loop`: have the
         others close what they keep of the file, each in its own thread if it runs."""
         with _db_state_guard:

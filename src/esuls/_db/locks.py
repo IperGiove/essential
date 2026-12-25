@@ -9,7 +9,7 @@ import sqlite3
 import threading
 from collections.abc import Callable
 from time import monotonic
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import sqlalchemy.exc as sa_exc
 
@@ -84,14 +84,14 @@ class _Baton:
     """
     __slots__ = ("_mutex", "_holder", "_waiting", "_handed", "__weakref__")
 
-    def __init__(self):
+    def __init__(self) -> None:
         self._mutex = threading.Lock()
         self._holder: object | None = None
         self._waiting: collections.deque = collections.deque()
         # When the holder was handed the baton, until it takes it.
         self._handed: float | None = None
 
-    def try_take(self, holder) -> bool:
+    def try_take(self, holder: _WriteLock) -> bool:
         with self._mutex:
             if self._holder is None:
                 self._holder = holder
@@ -99,7 +99,7 @@ class _Baton:
                 return True
             return False
 
-    async def take(self, holder, timeout: float) -> None:
+    async def take(self, holder: _WriteLock, timeout: float) -> None:
         """Wait for it, at most `timeout`; then "database is locked", as when
         another process keeps the file."""
         loop = asyncio.get_running_loop()
@@ -150,17 +150,17 @@ class _Baton:
                 ) from None
             raise
 
-    def lend(self, holder) -> None:
+    def lend(self, holder: _WriteLock) -> None:
         """`holder` is done with the writer, but its loop may not be running to
         say so: like a baton handed over, whoever waits may take it back."""
         with self._mutex:
             if self._holder is holder:
                 self._handed = monotonic()
 
-    def taken_by_another(self, holder) -> bool:
+    def taken_by_another(self, holder: _WriteLock) -> bool:
         return self._holder is not None and self._holder is not holder
 
-    def give(self, holder) -> None:
+    def give(self, holder: _WriteLock) -> None:
         with self._mutex:
             if self._holder is not holder:
                 return
@@ -196,7 +196,7 @@ class _WriteLock(asyncio.Lock):
     file's `_Baton` as well, so no other event loop of the process writes.
     """
 
-    def __init__(self, file: _File):
+    def __init__(self, file: _File) -> None:
         super().__init__()
         self.file = file
         self.turn = _Turn(file)
@@ -209,7 +209,7 @@ class _WriteLock(asyncio.Lock):
         self.pending: collections.deque = collections.deque()     # `_WriteQueue`'s
         self.thread = _WriterThread()
 
-    async def acquire(self) -> bool:
+    async def acquire(self) -> Literal[True]:
         if self.locked() or monotonic() - self._released < _IN_A_ROW:
             self._series = _SERIES
         elif self._series:
@@ -336,7 +336,7 @@ async def _retry_while_busy(
 
 
 async def _begin_immediate(
-    file: _File, writer: _Writer, dbapi, deadline: float,
+    file: _File, writer: _Writer, dbapi: sqlite3.Connection, deadline: float,
 ) -> None:
     """`BEGIN IMMEDIATE` on the writer, waiting for the lock ON THE LOOP.
 

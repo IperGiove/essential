@@ -5,7 +5,8 @@ import os
 import sqlite3
 import urllib.parse
 from time import monotonic, sleep
-from typing import TYPE_CHECKING, Any
+from types import TracebackType
+from typing import TYPE_CHECKING, Any, Self
 
 from loguru import logger
 from sqlalchemy import text
@@ -84,10 +85,13 @@ class _Lifecycle(_Schema[SchemaType]):
 
     # ──────────────── lifecycle ────────────────
 
-    async def __aenter__(self):
+    async def __aenter__(self) -> Self:
         return self
 
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
+    async def __aexit__(
+        self, exc_type: type[BaseException] | None, exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ) -> None:
         await self.close()
 
     async def close(self) -> None:
@@ -157,7 +161,7 @@ class _Lifecycle(_Schema[SchemaType]):
             lock.thread.stop()          # idle: its jobs run under this lock
             here.drop_read_conn()
             was = file.shut()
-            if was.engines is not None and await self._dispose(was):
+            if was.engines is not None and await self._dispose(was, *was.engines):
                 file.fsync_failed = None
             elif was.engines is not None and file.fsync_failed is not None:
                 # A reader of another process: what the failed fsync may have
@@ -173,9 +177,8 @@ class _Lifecycle(_Schema[SchemaType]):
         if not here.in_use():
             _this_loop().files.pop(file, None)
 
-    async def _dispose(self, was: _Opened) -> bool:
+    async def _dispose(self, was: _Opened, writer: _Writer, reader: Engine) -> bool:
         """Whether the WAL was emptied into the file."""
-        writer, reader = was.engines
         # Mark disposed BEFORE the actual dispose so a finalizer racing
         # against close() (rare but possible if GC kicks in mid-method)
         # sees the flag set and skips the warning.
@@ -184,8 +187,7 @@ class _Lifecycle(_Schema[SchemaType]):
         loop = asyncio.get_running_loop()
 
         def _teardown() -> bool:
-            if was.wal_sync.running():
-                was.wal_sync.thread.join()      # it has the -wal open
+            was.wal_sync.wait()                 # it has the -wal open
             self._file.let_go_in_other_loops(loop)
             _drop_wal_fd(was)
             for engine in (reader, writer.engine):

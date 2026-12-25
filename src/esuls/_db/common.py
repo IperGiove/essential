@@ -15,7 +15,7 @@ from sqlalchemy.dialects.sqlite import dialect as _sqlite_dialect
 _B64_PREFIX = "b64:"
 
 
-def _get_union_origin(tp):
+def _get_union_origin(tp: Any) -> Any:
     """Return Union/UnionType if `tp` is a Union (any form), else None.
 
     Handles both `typing.Optional[X]` / `Union[...]` and PEP 604 `X | None`
@@ -30,7 +30,7 @@ def _get_union_origin(tp):
     return None
 
 
-def _is_bytes_field(ftype) -> bool:
+def _is_bytes_field(ftype: Any) -> bool:
     """True for `bytes`, `Optional[bytes]`, and `bytes | None`."""
     if ftype is bytes:
         return True
@@ -39,7 +39,7 @@ def _is_bytes_field(ftype) -> bool:
     return False
 
 
-def _unwrap_optional(tp):
+def _unwrap_optional(tp: Any) -> Any:
     """Drop NoneType from a Union and return the lone remaining arg, if any.
 
     Returns `tp` unchanged when it's not a Union or has multiple non-None args.
@@ -52,7 +52,7 @@ def _unwrap_optional(tp):
     return tp
 
 
-def _resolve_alias(tp):
+def _resolve_alias(tp: Any) -> Any:
     """The type a `NewType` or a `type X = ...` alias stands for.
 
     Neither is a class, so both fell through to the JSON fallback: `Cents =
@@ -164,7 +164,7 @@ class _Done:
     """An awaitable already done, with nothing to give."""
     __slots__ = ()
 
-    def __await__(self):
+    def __await__(self) -> Any:         # typing wants a Generator, `await` an iterator
         return iter(())
 
 

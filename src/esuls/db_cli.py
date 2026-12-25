@@ -36,6 +36,8 @@ SQLite-specific concerns kept custom:
 The code is in `esuls._db`, a module for each concern; this one is what programs
 import.
 """
+from typing import Any
+
 from ._db import PARTS as _PARTS
 from ._db.asyncdb import AsyncDB
 from ._db.block import ConnLike
@@ -56,7 +58,7 @@ __all__ = [
 ]
 
 
-def __getattr__(name: str):
+def __getattr__(name: str) -> Any:
     """The rest, wherever it is: this was all one module up to 0.32."""
     for part in _PARTS:
         if name in vars(part):

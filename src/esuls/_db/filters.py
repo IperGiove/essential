@@ -10,6 +10,7 @@ from sqlalchemy import (
     Float,
     Integer,
     Numeric,
+    ScalarSelect,
     Text,
     bindparam,
     func,
@@ -19,9 +20,9 @@ from sqlalchemy import (
 )
 from sqlalchemy import cast as sa_cast
 from sqlalchemy.sql.elements import ColumnElement
-from sqlalchemy.types import NullType
+from sqlalchemy.types import NullType, TypeEngine
 
-from .block import _is_connection
+from .block import ConnLike, _is_connection
 from .common import _SQLITE, _UNSET
 from .core import _Core
 from .decimals import _is_number_type, _NumberColumn
@@ -29,7 +30,7 @@ from .models import SchemaType
 from .values import _FromJSONText, _is_clause
 
 
-def _many_values(lhs, values: list):
+def _many_values(lhs: ColumnElement[Any], values: list) -> ScalarSelect[Any] | None:
     """A long IN list as `SELECT CAST(value AS TEXT) FROM json_each(?)`, or None.
 
     Each value is first converted as the column converts it (a Decimal, a UUID,
@@ -64,7 +65,7 @@ def _many_values(lhs, values: list):
     return select(sa_cast(rows.c.value, Text())).scalar_subquery()
 
 
-def _holds_numbers(sa_type) -> bool:
+def _holds_numbers(sa_type: TypeEngine[Any]) -> bool:
     """Whether what has this type is stored, or computed, as a number."""
     if getattr(sa_type, "live_text", False):
         return False                    # a TEXT column of an older table
@@ -127,7 +128,7 @@ class _Filters(_Core[SchemaType]):
         name, _, op = key.partition("__")
         return name, op or "eq"
 
-    def _columns_first(self, into: dict, max_retries, conn):
+    def _columns_first(self, into: dict, max_retries: Any, conn: Any) -> ConnLike | None:
         """Move into `into` the keywords that name a column of the schema
         rather than the method's own parameter; returns the connection."""
         if not self._keyword_columns:

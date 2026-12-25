@@ -71,7 +71,7 @@ class _Checkpoints:
     """The background checkpoints of one file, in one event loop."""
     __slots__ = ("rows", "task", "last")
 
-    def __init__(self):
+    def __init__(self) -> None:
         # The writer's `total_changes` at the last look; the first write looks.
         self.rows: int | None = None
         self.task: asyncio.Task | None = None
@@ -87,13 +87,17 @@ class _WalSync:
     """
     __slots__ = ("thread", "done")
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.thread: threading.Thread | None = None
         # (salts, pages) of the WAL that the last fsync put on disk.
         self.done: tuple[bytes | None, int] = (None, 0)
 
     def running(self) -> bool:
         return self.thread is not None and self.thread.is_alive()
+
+    def wait(self) -> None:
+        if self.thread is not None:
+            self.thread.join()
 
 
 def _wal_salts_at(path: str, frame: int) -> bytes | None:
@@ -168,7 +172,7 @@ def _start_sync(opened: _Opened, salts: bytes, pages: int) -> None:
     opened.wal_sync.thread = thread
 
 
-def _after_commit(file: _File, dbapi) -> None:
+def _after_commit(file: _File, dbapi: sqlite3.Connection) -> None:
     """Start a background checkpoint, or an fsync of the WAL, if the commits so
     far made it long enough.
 
@@ -191,7 +195,7 @@ def _after_commit(file: _File, dbapi) -> None:
     )
     if salts != synced_salts:           # the WAL has started over since
         synced, unsynced = 0, unsynced_new
-    if unsynced and not sync.running() and not _needs_shared_fsync(file):
+    if unsynced and salts is not None and not sync.running() and not _needs_shared_fsync(file):
         _start_sync(opened, salts, synced + _SYNC_FRAMES)
     if not long or (cp.task is not None and not cp.task.done()):
         return
@@ -207,7 +211,9 @@ def _after_commit(file: _File, dbapi) -> None:
     cp.task = asyncio.Task(_run_checkpoint(cp, file), loop=asyncio.get_running_loop())
 
 
-def _checkpoint_file(path: str, writer=None) -> tuple[bytes | None, int]:
+def _checkpoint_file(
+    path: str, writer: sqlite3.Connection | None = None,
+) -> tuple[bytes | None, int]:
     """Checkpoint the file on a connection of its own; returns `_Checkpoints.last`.
 
     With `writer`, the writer connection in the empty transaction that holds
@@ -226,7 +232,9 @@ def _checkpoint_file(path: str, writer=None) -> tuple[bytes | None, int]:
     return salts, max(pages, 0)
 
 
-def _checkpoint_and_end(path: str, writer, lock: _WriteLock) -> tuple[bytes | None, int]:
+def _checkpoint_and_end(
+    path: str, writer: sqlite3.Connection, lock: _WriteLock,
+) -> tuple[bytes | None, int]:
     """`_checkpoint_file`, then the end of the writer's empty transaction, in
     this same thread. The loop may have stopped: a synchronous program goes from
     one `run_until_complete(db.save())` to the next, and the save that started
@@ -239,7 +247,7 @@ def _checkpoint_and_end(path: str, writer, lock: _WriteLock) -> tuple[bytes | No
         lock.baton.lend(lock)
 
 
-def _restart_wal(dbapi) -> bool:
+def _restart_wal(dbapi: sqlite3.Connection) -> bool:
     """Start the WAL over from its first page, in the checkpoint's thread.
 
     After a checkpoint has copied the whole WAL into the file, the next commit

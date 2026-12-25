@@ -9,13 +9,15 @@ import contextlib
 import sqlite3
 import threading
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 from sqlalchemy import Table
+from sqlalchemy.engine import Connection, Dialect
 
 from .common import _B64_PREFIX
+from .connections import _dbapi_of
 from .threads import _own_thread_to_the_end
 from .values import _unquoted
 
@@ -37,7 +39,7 @@ class _Look:
     can end it: SQLite interrupts a query.
     """
 
-    def __init__(self, path: str, queries: list[tuple[Any, str]]):
+    def __init__(self, path: str, queries: list[tuple[Any, str]]) -> None:
         self.path, self.queries = path, queries
         self.found: concurrent.futures.Future = concurrent.futures.Future()
         self.stopped = False
@@ -89,7 +91,7 @@ async def _end_date_checks(opened: _Opened) -> None:
         task = None if ref is None else ref()
         if task is not None and not task.done():
             tasks.append(task)
-    mine = [t for t in tasks if t.get_loop() is here]
+    mine = {t for t in tasks if t.get_loop() is here}
     if mine:
         _, mine = await asyncio.wait(mine, timeout=_DATES_GRACE)
     for task in tasks:
@@ -122,10 +124,10 @@ def _old_json_where(c: str, kind: str) -> str:
     return f"typeof({q}) = 'text' AND {q} GLOB '\"*' AND json_valid({q})"
 
 
-def _from_old_json(kind: str, sa_type, dialect) -> Callable[[Any], Any]:
+def _from_old_json(kind: str, sa_type: Any, dialect: Dialect) -> Callable[[Any], Any]:
     """A function for SQL: a value an older esuls wrote as JSON, as the column
     stores it now; anything else, and what the type cannot read, as it is."""
-    def _native(value):
+    def _native(value: Any) -> Any:
         if kind == "bool":
             return {"true": 1, "false": 0}.get(value, value)
         plain = _unquoted(value)
@@ -157,13 +159,13 @@ def _from_old_json(kind: str, sa_type, dialect) -> Callable[[Any], Any]:
 _OLD_JSON = "_esuls_old_json"
 
 
-def _has_old_json_list(conn) -> bool:
+def _has_old_json_list(conn: Connection) -> bool:
     return conn.exec_driver_sql(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (_OLD_JSON,)
     ).first() is not None
 
 
-def _list_old_json(conn) -> None:
+def _list_old_json(conn: Connection) -> None:
     """Make `_OLD_JSON`, with every column there is now."""
     conn.exec_driver_sql(
         f'CREATE TABLE "{_OLD_JSON}" (tbl TEXT NOT NULL COLLATE NOCASE, '
@@ -189,7 +191,7 @@ def _keeps_text(declared: str) -> bool:
 
 
 @contextlib.contextmanager
-def _keys_and_triggers_off(dbapi):
+def _keys_and_triggers_off(dbapi: sqlite3.Connection) -> Iterator[None]:
     """For rewriting a value as itself, in a transaction. A key and the rows
     that refer to it change one after the other, which SQLite refused at every
     start, or answered with ON UPDATE SET NULL; and a trigger would count it as
@@ -205,7 +207,7 @@ def _keys_and_triggers_off(dbapi):
             dbapi.setconfig(flag, on)
 
 
-def _linked_columns(conn) -> dict[tuple[str, str], set[tuple[str, str]]]:
+def _linked_columns(conn: Connection) -> dict[tuple[str, str], set[tuple[str, str]]]:
     """Each column in a foreign key -> those it refers to or is referred to by."""
     links: dict = collections.defaultdict(set)
     for table, col, parent, to in conn.exec_driver_sql(
@@ -221,7 +223,7 @@ def _linked_columns(conn) -> dict[tuple[str, str], set[tuple[str, str]]]:
     return links
 
 
-def _convert_old_json(conn, wanted: dict[tuple[str, str], tuple[str, Any]],
+def _convert_old_json(conn: Connection, wanted: dict[tuple[str, str], tuple[str, Any]],
                       pending: set | None = None) -> int:
     """Rewrite as native what an older esuls wrote as JSON in the columns
     `wanted`, (table, column) -> (kind, type), and in those tied to them by
@@ -230,7 +232,7 @@ def _convert_old_json(conn, wanted: dict[tuple[str, str], tuple[str, Any]],
     any; those settled here are taken out of it. Each value by itself: one the
     type cannot read, or a UNIQUE index already holds, stays. Returns how many
     were rewritten."""
-    dbapi = conn.connection.dbapi_connection
+    dbapi = _dbapi_of(conn)
     live = {(t.lower(), c.lower()): (t, c, ddl or "") for t, c, ddl in conn.exec_driver_sql(
         "SELECT m.name, c.name, c.type FROM sqlite_master m, pragma_table_info(m.name) c "
         "WHERE m.type = 'table' AND m.sql NOT LIKE 'CREATE VIRTUAL%'").fetchall()}
@@ -254,7 +256,7 @@ def _convert_old_json(conn, wanted: dict[tuple[str, str], tuple[str, Any]],
         keys = {(t.lower(), c.lower()) for t, c, _ in group}
         counts = [conn.exec_driver_sql(
             f'SELECT count("{c}"), count(CASE WHEN {_old_json_where(c, kind)} THEN 1 END) '
-            f'FROM "{t}"').first() for t, c, _ in group]
+            f'FROM "{t}"').one() for t, c, _ in group]
         values, quoted = sum(n for n, _ in counts), sum(q for _, q in counts)
         if not quoted:
             if pending is not None:
@@ -285,7 +287,7 @@ def _convert_old_json(conn, wanted: dict[tuple[str, str], tuple[str, Any]],
         native = _from_old_json(kind, sa_type, conn.dialect)
         left = 0
 
-        def _counted(value):
+        def _counted(value: Any) -> Any:
             nonlocal left
             new = native(value)
             left += new is value
@@ -311,7 +313,7 @@ def _convert_old_json(conn, wanted: dict[tuple[str, str], tuple[str, Any]],
     return total
 
 
-def _settle_old_json(conn, table: Table, others: list[Table]) -> None:
+def _settle_old_json(conn: Connection, table: Table, others: list[Table]) -> None:
     """At the first use of an existing `table`: what esuls up to 0.28 wrote as
     JSON in it becomes native, once for good (`_OLD_JSON`).
 
@@ -337,7 +339,7 @@ def _settle_old_json(conn, table: Table, others: list[Table]) -> None:
     before = set(pending)
     pending -= mine - set(wanted)       # declared as no alias: never was JSON
     if wanted:
-        with _keys_and_triggers_off(conn.connection.dbapi_connection):
+        with _keys_and_triggers_off(_dbapi_of(conn)):
             _convert_old_json(conn, wanted, pending)
     if (settled := before - pending):
         conn.exec_driver_sql(f'DELETE FROM "{_OLD_JSON}" WHERE tbl = ? AND col = ?', list(settled))

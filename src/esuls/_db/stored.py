@@ -5,7 +5,9 @@ import contextvars
 import weakref
 
 from loguru import logger
+from sqlalchemy.engine import Connection
 
+from .connections import _dbapi_of
 from .locked import _LockedWrites
 from .models import SchemaType
 from .old_json import _aliases_of, _convert_old_json, _keys_and_triggers_off, _Look, _old_json_where
@@ -88,11 +90,11 @@ class _StoredValues(_LockedWrites[SchemaType]):
                 opened.dates_looks.pop(table, None)
                 return 0
 
-            def _rewrite(conn) -> int:
+            def _rewrite(conn: Connection) -> int:
                 # In SQL, a row at a time: a value a UNIQUE index holds already
                 # stopped the whole table at every start, and a column of the
                 # user's named rowid got every row the same date.
-                dbapi = conn.connection.dbapi_connection
+                dbapi = _dbapi_of(conn)
                 dbapi.create_function("esuls_utc", 1, lambda v: _in_utc_text(v) or v)
                 done = 0
                 with _keys_and_triggers_off(dbapi):

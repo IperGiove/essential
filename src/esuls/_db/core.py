@@ -2,13 +2,13 @@
 """
 import asyncio
 import inspect
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import fields, is_dataclass
 from pathlib import Path
 from typing import Any, Generic
 
 from loguru import logger
-from sqlalchemy import Column, bindparam, select
+from sqlalchemy import Column, Select, Table, bindparam, select
 from sqlalchemy.engine import Engine
 
 from .block import _READ_KEYWORDS
@@ -23,7 +23,7 @@ from .values import _EnumDecorator, _UTCDateTimeDecorator, _UUIDDecorator
 from .writes import _FastRead, _FastStmt
 
 
-def _init_takes(cls) -> tuple | None:
+def _init_takes(cls: type) -> tuple[str, ...] | None:
     """The names `cls(...)` takes positionally, in order, or None if it takes
     anything else. Rows are made positionally only when these are exactly the
     table's columns: an `InitVar` or an `__init__` of its own shifted every
@@ -37,28 +37,30 @@ def _init_takes(cls) -> tuple | None:
     return tuple(p.name for p in params)
 
 
-def _row_makers(cls, names: tuple) -> tuple[Callable, Callable]:
+def _row_makers(
+    cls: type, names: tuple[str, ...],
+) -> tuple[Callable[[Mapping[str, Any]], Any], Callable[..., Any]]:
     """`make(mapping)` and `make_row(*values)`, the values in the order of `names`."""
     # The fields `__init__` takes, then the others (`field(init=False)`): passing
     # them made every read of the table fail.
     later = {f.name for f in fields(cls) if not f.init}
 
-    def make(row):
-        obj = cls(**{k: v for k, v in row.items() if k not in later})
-        for k in later:
-            if k in row:
-                object.__setattr__(obj, k, row[k])
-        return obj
-
-    if not later:
-        # Without a dict, when the dataclass takes its fields in that order.
+    if later:
+        def make(row: Mapping[str, Any]) -> Any:
+            obj = cls(**{k: v for k, v in row.items() if k not in later})
+            for k in later:
+                if k in row:
+                    object.__setattr__(obj, k, row[k])
+            return obj
+    else:
+        def make(row: Mapping[str, Any]) -> Any:
+            return cls(**row)
         if _init_takes(cls) == names:
-            return (lambda row: cls(**row)), cls
-        make = lambda row: cls(**row)           # noqa: E731
+            return make, cls            # the values as they are: no dict in between
     return make, lambda *values: make(dict(zip(names, values)))
 
 
-def _columns_with_index(table) -> tuple[set[str], set[str]]:
+def _columns_with_index(table: Table) -> tuple[set[str], set[str]]:
     """The columns a query can be bounded by, the primary key and those declared
     `index` or `unique`; and among them, those where a value is in one row at
     most."""
@@ -86,7 +88,7 @@ def _database_path(db_path: str | Path) -> Path:
     return Path(db_path).expanduser().resolve()
 
 
-def _synchronous_mode(value) -> str:
+def _synchronous_mode(value: str) -> str:
     mode = str(value).upper()
     if mode not in _SYNCHRONOUS_MODES:
         raise ValueError(f"synchronous={mode!r}: expected one of {_SYNCHRONOUS_MODES}")
@@ -112,7 +114,7 @@ class _Core(Generic[SchemaType]):
         *,
         strict_schema: bool = False,
         synchronous: str | None = None,
-    ):
+    ) -> None:
         """
         `strict_schema=True` promotes schema-drift warnings (type mismatch
         between dataclass and DB, NOT NULL violated by retrofit, orphan
@@ -222,7 +224,7 @@ class _Core(Generic[SchemaType]):
         # The compiled reads `find()` took, by the shape of its arguments.
         self._find_plans: dict[tuple, Any] = {}
         self._by_id: _FastRead | None = None
-        self._pk_target: tuple | None = None
+        self._pk_target: tuple[str, ...] | None = None
         # (loop, connection, sqlite3 connection) of the loop's shared reader.
         self._hot_read: tuple | None = None
         # Enum columns, and how a value written to them is checked.
@@ -235,7 +237,7 @@ class _Core(Generic[SchemaType]):
         self._indexed_columns, self._unique_columns = _columns_with_index(self._table)
 
     @property
-    def _stmt_by_id(self):
+    def _stmt_by_id(self) -> Select[Any]:
         """`SELECT * FROM <table> WHERE id = :pk_value`, built once per instance.
 
         The bind name is deliberately not a column name, so it cannot collide

@@ -3,15 +3,16 @@
 import importlib.util
 import re
 import sqlite3
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Generator, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 from loguru import logger
 from sqlalchemy import text
+from sqlalchemy.engine import Connection, CursorResult
 
-from .block import _AwaitableConn, _raw_conn
+from .block import _AwaitableConn
 
 if TYPE_CHECKING:
     from .block import ConnLike
@@ -187,18 +188,18 @@ class _Ran:
     """
     __slots__ = ("result",)
 
-    def __init__(self, result):
+    def __init__(self, result: CursorResult[Any]) -> None:
         self.result = result
 
-    def __await__(self):
+    def __await__(self) -> Generator[Any, None, CursorResult[Any]]:
         if False:
             yield
         return self.result
 
-    def __iter__(self):
+    def __iter__(self) -> Iterator[Any]:
         return iter(self.result)
 
-    def __getattr__(self, name):
+    def __getattr__(self, name: str) -> Any:
         return getattr(self.result, name)
 
 
@@ -209,7 +210,7 @@ _ENDS_TRANSACTION = re.compile(
 )
 
 
-def _no_transaction_end(action, *_):
+def _no_transaction_end(action: int, *_: Any) -> int:
     """SQLite authorizer for migrations: no BEGIN, COMMIT, END or ROLLBACK
     (savepoints, a ROLLBACK TO included, are another action and pass)."""
     return sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_TRANSACTION else sqlite3.SQLITE_OK
@@ -224,39 +225,39 @@ class _MigrationConn(_AwaitableConn):
     __slots__ = ()
 
     @staticmethod
-    def _refuse(what: str):
+    def _refuse(what: str) -> NoReturn:
         raise RuntimeError(
             f"a migration runs inside esuls's transaction and may not {what}: "
             f"esuls commits it, with PRAGMA user_version, when upgrade() returns"
         )
 
-    def _check(self, statement) -> None:
+    def _check(self, statement: Any) -> None:
         if _ENDS_TRANSACTION.match(str(statement)):
             self._refuse(f"run {str(statement).split()[0].upper()}")
 
-    def execute(self, statement, *args, **kwargs):
+    def execute(self, statement: Any, *args: Any, **kwargs: Any) -> _Ran:
         self._check(statement)
         return _Ran(self._conn.execute(statement, *args, **kwargs))
 
-    def exec_driver_sql(self, statement, *args, **kwargs):
+    def exec_driver_sql(self, statement: Any, *args: Any, **kwargs: Any) -> _Ran:
         self._check(statement)
         return _Ran(self._conn.exec_driver_sql(statement, *args, **kwargs))
 
-    def commit(self):
+    def commit(self) -> NoReturn:
         self._refuse("commit")
 
-    def rollback(self):
+    def rollback(self) -> NoReturn:
         self._refuse("roll back")
 
-    def begin(self):
+    def begin(self) -> NoReturn:
         self._refuse("begin a transaction")
 
-    def close(self):
+    def close(self) -> NoReturn:
         self._refuse("close the connection")
 
 
 async def _apply_pending_migrations(
-    conn: ConnLike, migrations_dir: Path
+    conn: Connection, migrations_dir: Path
 ) -> list[int]:
     """Apply all migrations whose `version` > current `PRAGMA user_version`.
 
@@ -282,7 +283,7 @@ async def _apply_pending_migrations(
         # `async def upgrade(conn): await conn.execute(...)`. They must keep
         # working untouched, so they get the awaitable adapter, never the
         # bare connection.
-        await m.upgrade(_MigrationConn(_raw_conn(conn)))
+        await m.upgrade(_MigrationConn(conn))
         # PRAGMA user_version doesn't accept bound parameters; embed an
         # already-validated int directly.
         conn.execute(text(f"PRAGMA user_version = {int(m.version)}"))

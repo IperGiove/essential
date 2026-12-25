@@ -5,8 +5,9 @@ import contextlib
 import functools
 import os
 import threading
+from collections.abc import Callable, Coroutine
 from time import monotonic
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import sqlalchemy.exc as sa_exc
 
@@ -63,22 +64,22 @@ class _WalFd:
     """
     __slots__ = ("fd", "ino", "guard")
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.fd: int | None = None
         self.ino: tuple | None = None
         self.guard = threading.Lock()
 
-    def keep(self, wal: str) -> bool:
-        """Have a descriptor of the -wal there is now; False if there is none."""
+    def keep(self, wal: str) -> int | None:
+        """A descriptor of the -wal there is now; None if there is none."""
         try:
             st = os.stat(wal)
         except FileNotFoundError:
-            return False
+            return None
         if self.ino != (st.st_dev, st.st_ino):
             fd = os.open(wal, os.O_RDONLY)  # a WAL made anew: the old one is gone
             self.drop()
             self.fd, self.ino = fd, (st.st_dev, st.st_ino)
-        return True
+        return self.fd
 
     def drop(self) -> None:
         if self.fd is not None:
@@ -109,10 +110,11 @@ def _fsync_wal(opened: _Opened, sync_dir: bool) -> None:
     """
     path, kept = opened.path, opened.wal_fd
     with kept.guard:
-        if not kept.keep(path + "-wal"):
+        fd = kept.keep(path + "-wal")
+        if fd is None:
             return  # no WAL: a checkpoint moved everything into the file, and synced it
         try:
-            _sync_fd(kept.fd)
+            _sync_fd(fd)
         except OSError as e:
             raise _FsyncFailed(*e.args) from e
     if sync_dir:
@@ -143,7 +145,7 @@ class _FsyncRounds:
     waited behind long reads, 15 s behind 24 unindexed finds."""
     __slots__ = ("next", "task", "dir_synced", "thread")
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.next: asyncio.Future | None = None
         self.task: asyncio.Task | None = None
         self.dir_synced = False
@@ -235,7 +237,9 @@ def _ticket_after_commit(file: _File, writer: _Writer) -> asyncio.Future | None:
     return _durability_ticket(file) if writer.shares_fsync else None
 
 
-def _started(loop, coro) -> asyncio.Task | None:
+def _started(
+    loop: asyncio.AbstractEventLoop, coro: Coroutine[Any, Any, None],
+) -> asyncio.Task[None] | None:
     """`loop.create_task(coro)`, or None if it already ran to its end: an eager
     task factory runs it at once, and its `finally` has cleared the field the
     caller is about to fill."""
@@ -293,7 +297,7 @@ def _note_fsync_time(opened: _Opened, took: float) -> None:
         opened.off_loop_until = monotonic() + _DISK_CALM
 
 
-def _timed(file: _File, fn, *args):
+def _timed[T](file: _File, fn: Callable[..., T], *args: Any) -> T:
     """`fn(*args)`, in a thread, noting how long it took (`_note_write_time`)."""
     t0 = monotonic()
     try:
@@ -302,7 +306,7 @@ def _timed(file: _File, fn, *args):
         _note_write_time(file, monotonic() - t0)
 
 
-def _timed_fsync(file: _File, fn, *args):
+def _timed_fsync[T](file: _File, fn: Callable[..., T], *args: Any) -> T:
     """`fn(*args)`, which fsyncs, noting how long it took (`_note_fsync_time`)."""
     t0 = monotonic()
     try:

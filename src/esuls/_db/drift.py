@@ -7,10 +7,12 @@ from dataclasses import fields
 
 import sqlalchemy.exc as sa_exc
 from loguru import logger
-from sqlalchemy import Boolean, CheckConstraint, Column, UniqueConstraint, text
-from sqlalchemy.engine import Connection
+from sqlalchemy import Boolean, CheckConstraint, Column, Index, UniqueConstraint, text
+from sqlalchemy.engine import Connection, Dialect
+from sqlalchemy.sql.elements import quoted_name
 
 from .common import _normalise_sql_type, _quoted, _types_equivalent
+from .connections import _dbapi_of
 from .core import _Core
 from .decimals import _DecimalDecorator
 from .errors import _in_transaction
@@ -47,7 +49,7 @@ class _Drift(_Core[SchemaType]):
         return any(ix.unique and [c.name for c in ix.columns] == [name]
                    for ix in self._table.indexes)
 
-    def _default_sql(self, col: Column, dialect) -> str:
+    def _default_sql(self, col: Column, dialect: Dialect) -> str:
         """` DEFAULT <value>` for a column added to an existing table, or "".
 
         The rows already there get the dataclass's default, as SQLite does for
@@ -78,7 +80,7 @@ class _Drift(_Core[SchemaType]):
         the table, `DEFAULT '"EUR"'`: a process of an older version of the
         application, which does not know the column, still wrote it, and it was
         read with its quotes."""
-        dbapi = conn.connection.dbapi_connection
+        dbapi = _dbapi_of(conn)
         for col in self._table.columns:
             kind, old = col.info.get("esuls_was_json"), defaults.get(col.name.lower())
             if not kind or not old or old[0] != "'":        # a string, as esuls wrote it
@@ -100,7 +102,7 @@ class _Drift(_Core[SchemaType]):
             return []
         (ddl,) = conn.exec_driver_sql(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
-            (self.table_name,)).fetchone()
+            (self.table_name,)).one()
         live = _checks_in(ddl)
         issues = []
         for check in declared:
@@ -119,9 +121,9 @@ class _Drift(_Core[SchemaType]):
                     f"not enforced. SQLite before 3.53 adds it only by rebuilding the table, in "
                     f"a migration.{also}")
                 continue
-            named = f"CONSTRAINT {_quoted(check.name)} " if check.name else ""
+            named = f"CONSTRAINT {_quoted(str(check.name))} " if check.name else ""
             add = f"ALTER TABLE {_quoted(self.table_name)} ADD {named}CHECK "
-            dbapi = conn.connection.dbapi_connection
+            dbapi = _dbapi_of(conn)
             try:                        # it reads the whole table
                 try:
                     await _own_thread_to_the_end(conn.exec_driver_sql, f"{add}({sql})")
@@ -164,30 +166,29 @@ class _Drift(_Core[SchemaType]):
         # What the table has, by columns and uniqueness: the same index under
         # another name (one made before C9's names, by a migration, by hand)
         # is no reason for a second one.
-        present: set = set()
+        present: set[tuple[tuple[str, ...], bool]] = set()
         for row in conn.execute(text(f'PRAGMA index_list("{self.table_name}")')).fetchall():
             if row[4]:
                 continue        # partial: it covers some of the rows
-            cols = tuple(r[2] for r in conn.execute(
-                text(f'PRAGMA index_info("{row[1]}")')).fetchall())
-            present.add((cols, bool(row[2])))
-        taken = dict(conn.execute(text(
-            "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index'"
-        )).fetchall())
+            indexed = conn.execute(text(f'PRAGMA index_info("{row[1]}")')).fetchall()
+            present.add((tuple(r[2] for r in indexed), bool(row[2])))
+        taken: dict[str, str] = {name: owner for name, owner in conn.execute(text(
+            "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index'"))}
 
         skipped: list[str] = []
         # The declared indexes, and the UNIQUE constraints
         # (`__unique_together__`, `__table_constraints__`): made only with a
         # new table, they were never added to an existing one.
-        wanted = [(index, [c.name for c in index.columns], bool(index.unique))
-                  for index in self._table.indexes]
+        wanted: list[tuple[Index | None, list[str], bool]] = [
+            (index, [c.name for c in index.columns], bool(index.unique))
+            for index in self._table.indexes]
         for constraint in self._table.constraints:
             if isinstance(constraint, UniqueConstraint) and len(constraint.columns):
                 wanted.append((None, [c.name for c in constraint.columns], True))
         for index, cols, unique in wanted:
             if (tuple(cols), unique) in present:
                 continue
-            name = index.name if index is not None else (
+            name = str(index.name) if index is not None else (
                 f"uq_{self.table_name}_" + "_".join(cols))
             if name in taken:
                 # Another table's, or this table's on other columns (a column
@@ -200,7 +201,7 @@ class _Drift(_Core[SchemaType]):
                     n += 1
                     name = f"{base}_{n}"
                 if index is not None:
-                    index.name = name
+                    index.name = quoted_name(name, None)
             taken[name] = self.table_name
             quoted = ", ".join(f'"{c}"' for c in cols)
 

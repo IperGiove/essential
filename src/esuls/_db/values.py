@@ -8,13 +8,16 @@ import functools
 import json
 import math
 import uuid
+from collections.abc import Callable
 from datetime import UTC, date, datetime, time
+from typing import Any
 
 from sqlalchemy import Boolean, Integer, LargeBinary, Text, literal
 from sqlalchemy import cast as sa_cast
+from sqlalchemy.engine import Dialect
 from sqlalchemy.sql import operators as sa_operators
 from sqlalchemy.sql.elements import ClauseElement
-from sqlalchemy.types import TypeDecorator
+from sqlalchemy.types import TypeDecorator, TypeEngine
 
 from .common import _B64_PREFIX
 
@@ -27,7 +30,7 @@ from .common import _B64_PREFIX
 # converted str-holding-"123" into int 123.
 
 
-def _unquoted(value):
+def _unquoted(value: Any) -> Any:
     """A value an older esuls stored as JSON text ('"9.50"'), as the text in
     it; anything else as it is. A NewType or `type X = ...` alias over a
     Decimal, a date, a UUID, a str... was a JSON column up to 0.28; a row a
@@ -42,7 +45,7 @@ def _unquoted(value):
     return value
 
 
-def _read_old_json(value, parse):
+def _read_old_json(value: Any, parse: Callable[[str], Any]) -> Any:
     """`parse` of the text in a value an older esuls stored as JSON; that text
     itself if the type cannot read it. Up to 0.28 a "" or an "N/A" under
     `NewType("Money", Decimal)` came back as it was; from 0.29 it made every
@@ -56,7 +59,7 @@ def _read_old_json(value, parse):
         return plain
 
 
-def _enum_member(enum_cls, value):
+def _enum_member(enum_cls: type[enum.Enum], value: Any) -> enum.Enum:
     """The member for a stored value, also when it was stored as text: an
     Enum whose values are ints, in a TEXT column or as a JSON key, comes back
     as '2', and `Level('2')` is no member.
@@ -109,14 +112,14 @@ class _UTCDateTimeDecorator(TypeDecorator):
     impl = Text
     cache_ok = True
 
-    def process_bind_param(self, value, dialect):
+    def process_bind_param(self, value: Any, dialect: Dialect) -> str | None:
         if value is None:
             return None
         if value.tzinfo is None:
             return value.replace(tzinfo=UTC).isoformat()
         return value.astimezone(UTC).isoformat()
 
-    def process_result_value(self, value, dialect):
+    def process_result_value(self, value: Any, dialect: Dialect) -> datetime | str | None:
         if value is None:
             return None
         if not isinstance(value, datetime):
@@ -140,7 +143,7 @@ _UTC_TEXT_GLOB = (
 )
 
 
-def _in_utc_text(value) -> str | None:
+def _in_utc_text(value: Any) -> str | None:
     """A stored date as `_UTCDateTimeDecorator` writes it, or None if it is none."""
     try:
         dt = datetime.fromisoformat(_unquoted(value))
@@ -170,12 +173,12 @@ class _TimeDecorator(TypeDecorator):
     impl = Text
     cache_ok = True
 
-    def process_bind_param(self, value, dialect):
+    def process_bind_param(self, value: Any, dialect: Dialect) -> str | None:
         if value is None:
             return None
         return value.isoformat()
 
-    def process_result_value(self, value, dialect):
+    def process_result_value(self, value: Any, dialect: Dialect) -> time | None:
         if value is None:
             return None
         if isinstance(value, time):
@@ -186,7 +189,7 @@ class _TimeDecorator(TypeDecorator):
             return _read_old_json(value, time.fromisoformat)
 
 
-def _is_clause(value) -> bool:
+def _is_clause(value: Any) -> bool:
     return isinstance(value, ClauseElement) or hasattr(value, "__clause_element__")
 
 
@@ -194,7 +197,7 @@ class _UUIDDecorator(TypeDecorator):
     impl = Text
     cache_ok = True
 
-    def coerce(self, value):
+    def coerce(self, value: Any) -> Any:
         """The value to be written, if it is a UUID or the text of one: any
         other text was saved, and every find() of the table then failed on it."""
         if not isinstance(value, uuid.UUID):
@@ -204,10 +207,10 @@ class _UUIDDecorator(TypeDecorator):
                 raise ValueError(f"{value!r} is not a UUID") from None
         return value
 
-    def process_bind_param(self, value, dialect):
+    def process_bind_param(self, value: Any, dialect: Dialect) -> Any:
         return None if value is None else str(value)
 
-    def process_result_value(self, value, dialect):
+    def process_result_value(self, value: Any, dialect: Dialect) -> Any:
         if value is None:
             return None
         try:
@@ -228,8 +231,8 @@ class _EnumDecorator(TypeDecorator):
     cache_ok = True
 
     class comparator_factory(TypeDecorator.Comparator):
-        def operate(self, op, *other, **kwargs):
-            t = self.expr.type
+        def operate(self, op: Callable[..., Any], *other: Any, **kwargs: Any) -> Any:
+            t: Any = self.expr.type
             if t.text_column and op in _ORDERING:
                 # Ints in a TEXT column: as text 10 < 5, and `prio >= MID`
                 # missed HIGH. Equality needs none.
@@ -237,7 +240,9 @@ class _EnumDecorator(TypeDecorator):
                 return op(sa_cast(self.expr, Integer()), *other, **kwargs)
             return super().operate(op, *other, **kwargs)
 
-    def __init__(self, enum_cls, *, impl_cls=Text):
+    def __init__(
+        self, enum_cls: type[enum.Enum], *, impl_cls: type[TypeEngine[Any]] = Text,
+    ) -> None:
         self.enum_cls = enum_cls
         self._impl_cls = impl_cls
         # Every value an int (and not a bool): compared as numbers.
@@ -251,25 +256,25 @@ class _EnumDecorator(TypeDecorator):
         super().__init__()
 
     @property
-    def python_type(self):
+    def python_type(self) -> type[Any]:
         return self.enum_cls
 
-    def load_dialect_impl(self, dialect):
+    def load_dialect_impl(self, dialect: Dialect) -> Any:
         return dialect.type_descriptor(self._impl_cls())
 
-    def coerce(self, value):
+    def coerce(self, value: Any) -> Any:
         """The member for a value about to be written; ValueError for one the
         enum does not have. Written as they were, values outside the enum made
         every later read of the row fail. Only writes check: a filter value may
         be a LIKE pattern."""
         return value if isinstance(value, self.enum_cls) else self.enum_cls(value)
 
-    def process_bind_param(self, value, dialect):
+    def process_bind_param(self, value: Any, dialect: Dialect) -> Any:
         if value is None:
             return None
         return value.value if isinstance(value, enum.Enum) else value
 
-    def process_result_value(self, value, dialect):
+    def process_result_value(self, value: Any, dialect: Dialect) -> Any:
         # An Enum (not an IntEnum) whose values are ints lives in a TEXT
         # column, which stores 2 as '2' (see `_enum_member`).
         if value is None:
@@ -291,29 +296,29 @@ class _FromJSONText(TypeDecorator):
     cache_ok = True
 
     class comparator_factory(TypeDecorator.Comparator):
-        def operate(self, op, *other, **kwargs):
-            t = self.expr.type
+        def operate(self, op: Callable[..., Any], *other: Any, **kwargs: Any) -> Any:
+            t: Any = self.expr.type
             if t.text_column and op in _ORDERING:
                 return op(sa_cast(self.expr, t._impl_type), *other, **kwargs)
             return super().operate(op, *other, **kwargs)
 
-    def __init__(self, impl_type):
+    def __init__(self, impl_type: Any) -> None:
         self._impl_type = impl_type
         # A TEXT column of an older table: compared by number with CAST. A
         # bool has no order to compare, but the text all the same.
         self.text_column = self.live_text = False
         super().__init__()
 
-    def load_dialect_impl(self, dialect):
+    def load_dialect_impl(self, dialect: Dialect) -> Any:
         return dialect.type_descriptor(self._impl_type)
 
-    def bind_processor(self, dialect):
+    def bind_processor(self, dialect: Dialect) -> Callable[[Any], Any] | None:
         return None                 # the number as it is: no conversion
 
-    def result_processor(self, dialect, coltype):
+    def result_processor(self, dialect: Dialect, coltype: Any) -> Callable[[Any], Any] | None:
         is_bool = isinstance(self._impl_type, Boolean)
 
-        def _process(value):
+        def _process(value: Any) -> Any:
             if isinstance(value, str):
                 try:
                     value = json.loads(value)
@@ -340,12 +345,12 @@ class _DateText(TypeDecorator):
     impl = Text
     cache_ok = True
 
-    def process_bind_param(self, value, dialect):
+    def process_bind_param(self, value: Any, dialect: Dialect) -> str | None:
         if value is None:
             return None
         return f"{value.year:04d}-{value.month:02d}-{value.day:02d}"
 
-    def process_result_value(self, value, dialect):
+    def process_result_value(self, value: Any, dialect: Dialect) -> date | None:
         if value is None or isinstance(value, date):
             return value
         return _read_old_json(value, date.fromisoformat)
@@ -357,7 +362,7 @@ class _BytesFromJSON(TypeDecorator):
     impl = LargeBinary
     cache_ok = True
 
-    def process_result_value(self, value, dialect):
+    def process_result_value(self, value: Any, dialect: Dialect) -> Any:
         if isinstance(value, str):
             text_ = _unquoted(value)
             if text_.startswith(_B64_PREFIX):
@@ -365,7 +370,7 @@ class _BytesFromJSON(TypeDecorator):
         return value
 
 
-def _is_integer_type(t) -> bool:
+def _is_integer_type(t: TypeEngine[Any]) -> bool:
     """INTEGER storage: also a NewType or alias over int (`_FromJSONText`),
     whose autoincrement key got a UUID and "datatype mismatch"."""
     return isinstance(t, Integer) or (

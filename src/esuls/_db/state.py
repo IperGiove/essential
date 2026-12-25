@@ -48,7 +48,7 @@ class _Loop:
     """What the process keeps of an event loop, until it ends (`_forget_loop`)."""
     __slots__ = ("files", "end")
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.files: dict[_File, _InLoop] = {}         # `_File.here`
         self.end: AsyncGenerator | None = None       # runs when the loop ends
 

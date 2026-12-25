@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import functools
 import sqlite3
+from collections.abc import Awaitable
 from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING
@@ -15,7 +16,7 @@ from sqlalchemy.engine import Connection
 
 from .block import _guarded, _raw_conn, _still_open, _TransactionConn
 from .common import _DONE
-from .connections import _WRITE_LOCK_TIMEOUT, _get_engines, _rollback_quietly
+from .connections import _WRITE_LOCK_TIMEOUT, _dbapi_of, _get_engines, _rollback_quietly
 from .drift import _Drift
 from .errors import _in_transaction
 from .fsync import _timed_fsync
@@ -88,7 +89,7 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
             raw = _raw_conn(conn)
             async with conn.alone():        # part of it runs in a thread
                 await self._init_or_migrate_schema(raw)
-            dbapi = raw.connection.dbapi_connection
+            dbapi = _dbapi_of(raw)
             conn.on_commit.append(functools.partial(
                 self._ready_after, dbapi, self._schema_now(dbapi)))
             return
@@ -123,7 +124,7 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
             _forget_moves(self._file)
             self._check_dates_once()
 
-    def _schema_now(self, dbapi) -> tuple:
+    def _schema_now(self, dbapi: sqlite3.Connection) -> tuple:
         """The table as it is in the file, with the columns still to convert."""
         out = dbapi.execute(
             "SELECT type, name, sql FROM sqlite_master WHERE tbl_name = ? COLLATE NOCASE "
@@ -135,7 +136,7 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
                 (self.table_name,)).fetchall())
         return tuple(map(str, out))
 
-    def _ready_after(self, dbapi, made: tuple) -> None:
+    def _ready_after(self, dbapi: sqlite3.Connection, made: tuple) -> None:
         """Once the transaction the table was first used in has ended. The block
         may have undone it and ended well: `conn.rollback()`, a savepoint rolled
         back. Marked as ready all the same, the table did not exist for the rest
@@ -398,7 +399,7 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
             added.add(col.name)
         return added
 
-    def _ready_on(self, conn: ConnLike):
+    def _ready_on(self, conn: ConnLike) -> Awaitable[None]:
         """`_ensure_schema_initialized(conn)`, as an awaitable that costs
         nothing in the usual case: an esuls transaction on this file, with
         the table ready. A coroutine made and awaited at every write of a

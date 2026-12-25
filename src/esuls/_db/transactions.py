@@ -3,9 +3,10 @@
 import asyncio
 import contextlib
 import sqlite3
+from collections.abc import AsyncIterator
 
 from .block import _AwaitableConn
-from .connections import _WRITE_LOCK_TIMEOUT
+from .connections import _WRITE_LOCK_TIMEOUT, _dbapi_of
 from .errors import _db_closed
 from .fsync import _ticket_after_commit, _until_durable
 from .lifecycle import _Lifecycle
@@ -17,7 +18,7 @@ class _Transactions(_Lifecycle[SchemaType]):
     """`transaction()`, on a file opened if need be."""
 
     @contextlib.asynccontextmanager
-    async def transaction(self, read_only: bool = False):
+    async def transaction(self, read_only: bool = False) -> AsyncIterator[_AwaitableConn]:
         """Yield a connection whose `execute()` you still `await`.
 
         - Writer (`read_only=False`): commits on a clean exit, rolls back on
@@ -75,11 +76,11 @@ class _Transactions(_Lifecycle[SchemaType]):
                 # Readers never conflict under WAL: no lock. A write fails:
                 # accepted and thrown away at the end of the block, it looked
                 # like it had worked.
-                with reader.connect() as conn:
-                    dbapi = conn.connection.dbapi_connection
+                with reader.connect() as sa_conn:
+                    dbapi = _dbapi_of(sa_conn)
                     dbapi.execute("PRAGMA query_only=1")
                     try:
-                        yield _AwaitableConn(conn)
+                        yield _AwaitableConn(sa_conn)
                     finally:
                         with contextlib.suppress(sqlite3.Error):
                             dbapi.execute("PRAGMA query_only=0")

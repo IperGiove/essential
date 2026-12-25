@@ -6,7 +6,7 @@ import sqlite3
 import warnings
 import weakref
 from collections.abc import Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import sqlalchemy.exc as sa_exc
 from loguru import logger
@@ -78,7 +78,7 @@ class _Writer:
     __slots__ = ("engine", "dialect", "synchronous", "durable", "shares_fsync", "marker",
                  "_dbapi", "__weakref__")
 
-    def __init__(self, engine: Engine, synchronous: str, marker: _EngineDisposalMarker):
+    def __init__(self, engine: Engine, synchronous: str, marker: _EngineDisposalMarker) -> None:
         self.engine = engine
         self.dialect = engine.dialect
         self.synchronous = synchronous
@@ -101,7 +101,7 @@ class _Writer:
             except sqlite3.Error as e:
                 raise _wrap_db_error(e, None, None, self.dialect) from e
             try:
-                self._dbapi = proxied.dbapi_connection
+                self._dbapi = cast(_WriterConnection, proxied.dbapi_connection)
             finally:
                 proxied.close()         # StaticPool keeps the connection open
         return self._dbapi
@@ -109,6 +109,11 @@ class _Writer:
     def forget_dbapi(self) -> None:
         """It turned out closed (the engine was disposed)."""
         self._dbapi = None
+
+
+def _dbapi_of(conn: Connection) -> sqlite3.Connection:
+    """The sqlite3 connection under SQLAlchemy's."""
+    return cast(sqlite3.Connection, conn.connection.dbapi_connection)
 
 
 def _on_connect(
@@ -122,7 +127,7 @@ def _on_connect(
     `synchronous` gives the mode, knowing whether the file is in WAL.
     """
     @event.listens_for(engine, "connect")
-    def _set_up(dbapi, _record):
+    def _set_up(dbapi: sqlite3.Connection, _record: Any) -> None:
         _register_decimal_sql(dbapi)
         dbapi.create_function("esuls_json_text", 1, _json_text, deterministic=True)
         cur = dbapi.cursor()
@@ -151,11 +156,11 @@ def _listen_on_reader(engine: Engine, synchronous: str, marker: _EngineDisposalM
     _on_connect(engine, lambda in_wal: synchronous, _BUSY_TIMEOUT_MS)
 
     @event.listens_for(engine, "begin")
-    def _do_begin(conn):
+    def _do_begin(conn: Connection) -> None:
         conn.exec_driver_sql("BEGIN")
 
     @event.listens_for(engine, "checkin")
-    def _on_checkin(_dbapi, record):
+    def _on_checkin(_dbapi: sqlite3.Connection, record: Any) -> None:
         # From a read that was running when `close()` disposed the engine: the
         # file stayed open until a garbage collection.
         if marker.disposed:
@@ -214,8 +219,8 @@ def _listen_on_writer(writer: _Writer) -> None:
     _on_connect(writer.engine, _synchronous, 0, _CHECKPOINT_BACKSTOP)
 
     @event.listens_for(writer.engine, "begin")
-    def _do_begin(conn):
-        dbapi = conn.connection.dbapi_connection
+    def _do_begin(conn: Connection) -> None:
+        dbapi = cast(_WriterConnection, _dbapi_of(conn))
         if dbapi.begun:
             dbapi.begun = False
             return
@@ -235,10 +240,12 @@ def _listen_on_writer(writer: _Writer) -> None:
             dbapi.execute("PRAGMA busy_timeout=0")
 
     @event.listens_for(writer.engine, "before_cursor_execute")
-    def _refuse_outside_the_transaction(conn, cursor, statement, *_):
+    def _refuse_outside_the_transaction(
+        conn: Connection, cursor: Any, statement: str, *_: Any,
+    ) -> None:
         # Only in one of esuls's transactions (`_guarded`), and not a BEGIN:
         # a caller who commits inside `transaction()` and goes on starts one.
-        dbapi = conn.connection.dbapi_connection
+        dbapi = cast(_WriterConnection, _dbapi_of(conn))
         if not dbapi.ours:
             return
         if not dbapi.in_transaction and statement.lstrip()[:5].upper() != "BEGIN":
@@ -265,7 +272,7 @@ class _EngineDisposalMarker:
     """
     __slots__ = ("disposed",)
 
-    def __init__(self):
+    def __init__(self) -> None:
         self.disposed = False
 
 
@@ -382,7 +389,7 @@ def _needs_shared_fsync(file: _File) -> bool:
     return pair is not None and pair[0].shares_fsync
 
 
-def _rollback_quietly(dbapi) -> None:
+def _rollback_quietly(dbapi: sqlite3.Connection) -> None:
     try:
         if dbapi.in_transaction:
             dbapi.rollback()
@@ -390,7 +397,7 @@ def _rollback_quietly(dbapi) -> None:
         pass
 
 
-def _begin(dbapi) -> None:
+def _begin(dbapi: sqlite3.Connection) -> None:
     """`BEGIN IMMEDIATE` on the writer, by whoever holds the file's locks.
 
     A transaction already open there is nobody's: Ctrl-C arrived in the middle
@@ -427,7 +434,7 @@ def _has_wal_reset_bug(version: tuple[int, int, int]) -> bool:
 _CHECKPOINT_BACKSTOP = 0 if _has_wal_reset_bug(sqlite3.sqlite_version_info) else 10_000
 
 
-def _changes(dbapi) -> int:
+def _changes(dbapi: sqlite3.Connection) -> int:
     """`total_changes`, or 0 on a connection closed under the transaction (its
     COMMIT then says so)."""
     try:

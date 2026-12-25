@@ -25,13 +25,14 @@ class _Moves:
     In 0.32.0 every delete on the parent of a table since dropped failed."""
     __slots__ = ("deleting", "probes", "columns", "stale")
 
-    def __init__(self, deleting: bool, probes: tuple, columns: frozenset, stale: bool = False):
+    def __init__(self, deleting: bool, probes: tuple[str, ...], columns: frozenset[str],
+                 stale: bool = False) -> None:
         self.deleting = deleting        # deleting it may move many rows...
         self.probes = probes            # ...only if one of these finds a row
         self.columns = columns          # changing these may; "": the primary key
         self.stale = stale              # to be asked again
 
-    def by_delete(self, dbapi, key: Callable[[], tuple]) -> bool:
+    def by_delete(self, dbapi: sqlite3.Connection, key: Callable[[], tuple]) -> bool:
         if not self.deleting:
             return False
         try:
@@ -54,7 +55,9 @@ def _forget_moves(file: _File) -> None:
             gone.stale = True           # for the instances that hold it
 
 
-def _moves(dbapi, file: _File, table: str, above: tuple[str, ...] = ()) -> _Moves:
+def _moves(
+    dbapi: sqlite3.Connection, file: _File, table: str, above: tuple[str, ...] = (),
+) -> _Moves:
     name = table.lower()
     known = file.opened.moves.get(name)
     if known is not None and not known.stale:
@@ -69,7 +72,9 @@ def _moves(dbapi, file: _File, table: str, above: tuple[str, ...] = ()) -> _Move
     return known
 
 
-def _look_for_moves(dbapi, file: _File, table: str, above: tuple[str, ...]) -> _Moves:
+def _look_for_moves(
+    dbapi: sqlite3.Connection, file: _File, table: str, above: tuple[str, ...],
+) -> _Moves:
     probes, columns = [], set()
     many = ("CASCADE", "SET NULL", "SET DEFAULT")
     blind = dbapi.execute(
@@ -99,6 +104,6 @@ def _look_for_moves(dbapi, file: _File, table: str, above: tuple[str, ...]) -> _
     return _Moves(blind or bool(probes), () if blind else tuple(probes), frozenset(columns))
 
 
-def _is_key(dbapi, table: str, column: str | None) -> bool:
+def _is_key(dbapi: sqlite3.Connection, table: str, column: str | None) -> bool:
     keys = [r[1].lower() for r in dbapi.execute(f"PRAGMA table_info({_quoted(table)})") if r[5]]
     return len(keys) == 1 and (column is None or column.lower() == keys[0])

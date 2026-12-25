@@ -6,22 +6,24 @@ import functools
 import inspect
 import random
 import sqlite3
+from collections.abc import AsyncIterator, Callable
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 import sqlalchemy.exc as sa_exc
 from loguru import logger
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, Dialect
 
 from .block import _guarded, _raw_conn, _still_open, _TransactionConn
 from .checkpoints import _after_commit
-from .connections import _WRITE_LOCK_TIMEOUT, _changes, _rollback_quietly
+from .connections import _WRITE_LOCK_TIMEOUT, _changes, _dbapi_of, _rollback_quietly
 from .core import _Core
 from .errors import _LOST, _db_closed, _in_transaction, _is_sqlite_busy, _wrap_db_error
 from .fsync import _commits_off_loop, _note_write_time, _ticket_after_commit, _timed, _until_durable
 from .locks import _open_write, _refuse_to_wait_for_itself, _transaction_here
 from .models import SchemaType
 from .threads import _INLINE_LIMIT, _WriterThread
+from .writes import _FastStmt
 
 if TYPE_CHECKING:
     from .block import ConnLike
@@ -44,7 +46,7 @@ class _LockedWrites(_Core[SchemaType]):
         tx = _transaction_here(self._path_str)
         return None if tx is None else _raw_conn(tx)
 
-    async def _on_conn(self, conn: ConnLike, fn, long: bool):
+    async def _on_conn[T](self, conn: ConnLike, fn: Callable[[], T], long: bool) -> T:
         """`fn()` for a `conn=` write: in the writer thread if `long`, as the
         same write without `conn=` runs. Inline, a batch of 50,000 held the
         loop 959 ms, `save_each` of 20,000 5.7 s. The transaction holds the
@@ -54,7 +56,9 @@ class _LockedWrites(_Core[SchemaType]):
         return fn()
 
     @contextlib.asynccontextmanager
-    async def _write_transaction(self, deadline: float, thread: _WriterThread):
+    async def _write_transaction(
+        self, deadline: float, thread: _WriterThread,
+    ) -> AsyncIterator[_TransactionConn]:
         """A `_TransactionConn` in a write transaction; the caller holds the lock.
 
         The lock is waited for on the loop (`_open_write`). The transaction
@@ -73,16 +77,14 @@ class _LockedWrites(_Core[SchemaType]):
                 # SQLite may have rolled the transaction back by itself (a
                 # full disk): a COMMIT would succeed on nothing, after what
                 # the block ran since was committed statement by statement.
-                if conn._lost:
+                trans = conn._trans
+                ended = trans is not None and not trans.is_active       # by the caller
+                if conn._lost or not (ended or dbapi.in_transaction):
                     raise sqlite3.OperationalError(_LOST)
-                if conn._sa is None:
-                    if not dbapi.in_transaction:
-                        raise sqlite3.OperationalError(_LOST)
+                if trans is None:
                     dbapi.commit()
-                elif conn._trans.is_active:     # else the caller ended it
-                    if not dbapi.in_transaction:
-                        raise sqlite3.OperationalError(_LOST)
-                    conn._trans.commit()
+                elif not ended:
+                    trans.commit()
             except sqlite3.Error as e:
                 raise _wrap_db_error(e, "COMMIT", None, writer.dialect) from e
 
@@ -113,7 +115,7 @@ class _LockedWrites(_Core[SchemaType]):
                 cancelled = conn.busy and await conn.settled()
                 conn._dbapi = None
                 conn.buffer_results()
-                if conn._sa is not None and conn._trans.is_active:
+                if conn._trans is not None and conn._trans.is_active:
                     conn._trans.rollback()
                 # Without SQLAlchemy; and after a COMMIT that SQLite refused (a
                 # deferred foreign key), which leaves the transaction open while
@@ -132,8 +134,8 @@ class _LockedWrites(_Core[SchemaType]):
                 dbapi.ours = False
                 conn._sa.close()
 
-    async def _execute_with_retry(self, action, *, max_retries: int = 3,
-                                  in_thread: bool = False):
+    async def _execute_with_retry(self, action: Callable[[], Any], *, max_retries: int = 3,
+                                  in_thread: bool = False) -> Any:
         """Run `action` (a SYNCHRONOUS no-arg callable) with BUSY/stale retries.
 
         Exponential backoff on BUSY/LOCKED; stale-connection errors drop the
@@ -183,7 +185,9 @@ class _LockedWrites(_Core[SchemaType]):
                 raise
         raise last_error  # pragma: no cover — loop always raises on last attempt
 
-    async def _locked_write(self, fn, *, max_retries: int = 3, in_thread: bool = False):
+    async def _locked_write[T](
+        self, fn: Callable[[Connection], T], *, max_retries: int = 3, in_thread: bool = False,
+    ) -> T:
         """Run `fn(conn)` in a write transaction of its own, holding the write lock.
 
         The path for writes that go through SQLAlchemy (batches, `update_many`,
@@ -201,11 +205,11 @@ class _LockedWrites(_Core[SchemaType]):
         deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
         used: list = []
 
-        async def _attempt():
+        async def _attempt() -> T:
             writer, dbapi = await _open_write(self._file, deadline)
             dbapi.begun = True
 
-            def _run():
+            def _run() -> T:
                 with _guarded(dbapi), writer.connect() as conn:
                     trans = conn.begin()        # takes over the transaction
                     try:
@@ -240,33 +244,35 @@ class _LockedWrites(_Core[SchemaType]):
         await _until_durable(ticket)
         return result
 
-    def _run_on(self, conn: ConnLike, stmt_for, values: dict[str, Any]) -> int:
+    def _run_on(
+        self, conn: ConnLike, stmt_for: Callable[[Dialect], _FastStmt], values: dict[str, Any],
+    ) -> int:
         """A point write on the caller's connection; returns its rowcount.
 
         `stmt_for(dialect)` gives the `_FastStmt`. In a `transaction()` that
         SQLAlchemy has no part in, it runs on the sqlite3 connection itself,
         and its errors are the ones SQLAlchemy would have raised.
         """
-        ours = isinstance(conn, _TransactionConn)
-        dbapi = conn._dbapi if ours else None
-        if dbapi is None:
+        ours = conn if isinstance(conn, _TransactionConn) else None
+        dbapi = None if ours is None else ours._dbapi
+        if ours is None or dbapi is None:
             raw = _raw_conn(conn)
             stmt = stmt_for(raw.dialect)
             params = stmt.bind(values)
-            dbapi = raw.connection.dbapi_connection
-            was_open = _in_transaction(dbapi)
+            sa_dbapi = _dbapi_of(raw)
+            was_open = _in_transaction(sa_dbapi)
             try:
                 return raw.exec_driver_sql(stmt.sql, params).rowcount
             except sa_exc.DBAPIError:
-                if ours and was_open and not _in_transaction(dbapi):
-                    conn._lost = True
+                if ours is not None and was_open and not _in_transaction(sa_dbapi):
+                    ours._lost = True
                 raise
-        stmt = stmt_for(conn._writer.dialect)
+        stmt = stmt_for(ours._writer.dialect)
         params = stmt.bind(values)
         try:
             return dbapi.execute(stmt.sql, params).rowcount
         except Exception as e:
-            conn._lost = not _in_transaction(dbapi)
-            if conn._lost:
-                conn._dbapi = None
+            ours._lost = not _in_transaction(dbapi)
+            if ours._lost:
+                ours._dbapi = None
             raise _wrap_db_error(e, stmt.sql, params, stmt.dialect) from e

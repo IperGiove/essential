@@ -32,7 +32,7 @@ def _forget_the_parents_connections() -> None:
     """
     # Made anew, not waited for: another thread of the parent may have held
     # it at the fork, and nobody in the child would ever release it.
-    _db_state_guard._at_fork_reinit()
+    _db_state_guard._at_fork_reinit()           # type: ignore[attr-defined]
     with _db_state_guard:
         files = list(_files.values())
         _inherited_at_fork.append((
@@ -56,7 +56,7 @@ def _leave_turns_to_the_parent() -> None:
     """In a forked child: an inherited descriptor would keep the parent's turn
     taken after the parent's death. The threads asleep in the queue are not
     in the child, and their places are the parent's."""
-    _turn_fds_guard._at_fork_reinit()
+    _turn_fds_guard._at_fork_reinit()           # type: ignore[attr-defined]
     for fd in list(_turn_fds):
         with contextlib.suppress(OSError):
             os.close(fd)

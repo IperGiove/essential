@@ -5,19 +5,21 @@ import functools
 import sqlite3
 import uuid
 import warnings
+from collections.abc import Callable, Iterable
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
 import sqlalchemy.exc as sa_exc
 from loguru import logger
 from sqlalchemy import bindparam, delete, update
+from sqlalchemy.dialects.sqlite import Insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, Dialect
 from sqlalchemy.sql.elements import ClauseElement
 
 from .block import _raw_conn
 from .common import _UNSET, utcnow
-from .connections import _WRITE_LOCK_TIMEOUT, _get_engines
+from .connections import _WRITE_LOCK_TIMEOUT, _dbapi_of, _get_engines
 from .errors import _in_transaction
 from .fsync import _started
 from .locks import _refuse_to_wait_for_itself
@@ -51,14 +53,11 @@ class _Writing(_Reading[SchemaType]):
              (order-insensitive).
         """
         if on_conflict is None:
-            target = self._pk_target
-            if target is None:
-                target = self._pk_target = (self._pk_column().name,)
-            return target
-        if isinstance(on_conflict, str):
-            targets = (on_conflict,)
-        else:
-            targets = tuple(on_conflict)
+            if self._pk_target is None:
+                self._pk_target = (self._pk_column().name,)
+            return self._pk_target
+        targets: tuple[str, ...] = (
+            (on_conflict,) if isinstance(on_conflict, str) else tuple(on_conflict))
 
         # Composite target: prefer matching a declared __unique_together__
         # (order-insensitive via frozenset). Otherwise fall back to "every
@@ -131,7 +130,7 @@ class _Writing(_Reading[SchemaType]):
             data["updated_at"] = now
         return data
 
-    def _build_upsert(self, conflict_target: tuple[str, ...]):
+    def _build_upsert(self, conflict_target: tuple[str, ...]) -> Insert:
         """Build the `INSERT ... ON CONFLICT(...) DO UPDATE SET ...` statement.
 
         `created_at` is excluded from the UPDATE branch so the original row's
@@ -164,7 +163,7 @@ class _Writing(_Reading[SchemaType]):
                                       self._file, self.table_name)
         return self._last_moves
 
-    def _is_long_delete(self, record_id, conn: ConnLike | None = None) -> bool:
+    def _is_long_delete(self, record_id: Any, conn: ConnLike | None = None) -> bool:
         """Whether this row takes many others with it."""
         moves = self._moves()
         if not moves.deleting:
@@ -174,11 +173,11 @@ class _Writing(_Reading[SchemaType]):
         if conn is None:
             dbapi = self._shared_read_dbapi(_get_engines(self._file)[1])
         else:                           # which sees what the block has written
-            dbapi = getattr(conn, "_dbapi", None) or _raw_conn(conn).connection.dbapi_connection
+            dbapi = getattr(conn, "_dbapi", None) or _dbapi_of(_raw_conn(conn))
         stmt = self._fast_delete(self._writer_dialect())
         return moves.by_delete(dbapi, lambda: stmt.bind({_PK_BIND: record_id}))
 
-    def _is_long_update(self, values) -> bool:
+    def _is_long_update(self, values: Iterable[str]) -> bool:
         """Whether changing these columns may change many rows of other tables."""
         columns = self._moves().columns
         if not columns:
@@ -212,10 +211,13 @@ class _Writing(_Reading[SchemaType]):
             queue.task = _started(loop, _drain_writes(queue, lock))
         return await fut
 
-    def _writer_dialect(self):
+    def _writer_dialect(self) -> Dialect:
         return (self._engines or _get_engines(self._file))[0].dialect
 
-    def _fast_stmt(self, key: tuple, build, dialect, column_keys=None) -> _FastStmt:
+    def _fast_stmt(
+        self, key: tuple[Any, ...], build: Callable[[], ClauseElement], dialect: Dialect,
+        column_keys: list[str] | None = None,
+    ) -> _FastStmt:
         """The compiled statement for `key`, compiling it on first use."""
         stmt = self._fast_cache.get(key)
         if stmt is None:
@@ -226,21 +228,21 @@ class _Writing(_Reading[SchemaType]):
             self._fast_cache[key] = stmt
         return stmt
 
-    def _fast_upsert(self, conflict_target: tuple, row: dict, dialect) -> _FastStmt:
+    def _fast_upsert(self, conflict_target: tuple, row: dict, dialect: Dialect) -> _FastStmt:
         # Keyed by the columns present: `id` is absent when SQLite assigns it.
         return self._fast_stmt(
             ("upsert", conflict_target, frozenset(row)),
             lambda: self._build_upsert(conflict_target), dialect, list(row),
         )
 
-    def _fast_update(self, values: dict, dialect) -> _FastStmt:
+    def _fast_update(self, values: dict, dialect: Dialect) -> _FastStmt:
         return self._fast_stmt(
             ("update", frozenset(values)),
             lambda: update(self._table).where(self._pk_column() == bindparam(_PK_BIND)),
             dialect, list(values),
         )
 
-    def _fast_delete(self, dialect) -> _FastStmt:
+    def _fast_delete(self, dialect: Dialect) -> _FastStmt:
         return self._fast_stmt(
             ("delete",),
             lambda: delete(self._table).where(self._pk_column() == bindparam(_PK_BIND)),
@@ -366,7 +368,7 @@ class _Writing(_Reading[SchemaType]):
         on_conflict: str | tuple[str, ...] | list[str] | None = None,
         max_retries: int = 3,
         conn: ConnLike | None = None,
-        **deprecated_kwargs,
+        **deprecated_kwargs: Any,
     ) -> int:
         """Save many items atomically via `executemany` — fail-fast.
 
@@ -428,7 +430,7 @@ class _Writing(_Reading[SchemaType]):
             # two in the transaction, committed if the caller handled the
             # error.
             raw = _raw_conn(conn)
-            dbapi = raw.connection.dbapi_connection
+            dbapi = _dbapi_of(raw)
 
             def _batch() -> int:
                 # The rows made here too, in the thread for a long batch.
@@ -450,7 +452,7 @@ class _Writing(_Reading[SchemaType]):
 
         await self._ensure_engines()
 
-        def _do(own_conn) -> int:
+        def _do(own_conn: Any) -> int:
             rows = [self._item_to_row(it, null_id=True) for it in items]
             stmt = self._build_upsert(conflict_target)
             own_conn.execute(stmt, rows)
@@ -503,7 +505,7 @@ class _Writing(_Reading[SchemaType]):
                     # full disk), and with it the items "saved" so far. Going
                     # on committed each next one by itself, and the count
                     # included rows no longer there.
-                    if not _in_transaction(c.connection.dbapi_connection):
+                    if not _in_transaction(_dbapi_of(c)):
                         raise
                     logger.warning(f"save_each skipped item: {e}")
                     continue
@@ -548,7 +550,7 @@ class _Writing(_Reading[SchemaType]):
         *,
         max_retries: int = _UNSET,
         conn: ConnLike | None = None,
-        **filters,
+        **filters: Any,
     ) -> int:
         """Delete every row matching `**filters`. `conn=` runs inline.
 
@@ -587,7 +589,7 @@ class _Writing(_Reading[SchemaType]):
         *,
         max_retries: int = _UNSET,
         conn: ConnLike | None = None,
-        **values,
+        **values: Any,
     ) -> bool:
         """Update specific fields by id, without round-tripping the full row.
 
@@ -606,7 +608,7 @@ class _Writing(_Reading[SchemaType]):
                 # An SQL expression, `n=db.col("n") + 1`: no value to bind, so
                 # not the compiled statement, which failed binding it.
                 # `update_many` builds it; one row, by its key.
-                key = {self._pk_column().name: record_id}
+                key: dict[str, Any] = {self._pk_column().name: record_id}
                 return (await self.update_many(values, conn=conn, **key)) > 0
         self._check_enums(values)
         # Only auto-set updated_at if the schema actually declares it
@@ -636,7 +638,7 @@ class _Writing(_Reading[SchemaType]):
         *,
         max_retries: int = _UNSET,
         conn: ConnLike | None = None,
-        **filters,
+        **filters: Any,
     ) -> int:
         """Update every row matching `**filters` with the `values` dict.
 

@@ -2,10 +2,14 @@
 """
 import decimal
 import functools
+import sqlite3
+from collections.abc import Callable
 from decimal import Decimal
+from typing import Any, cast
 
 from sqlalchemy import Integer, Numeric, Text, bindparam, func, literal, type_coerce
 from sqlalchemy import cast as sa_cast
+from sqlalchemy.engine import Dialect
 from sqlalchemy.sql import operators as sa_operators
 from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.types import TypeDecorator
@@ -37,7 +41,7 @@ _DEC_COLLATION = "esuls_decimal"
 _EXACT = decimal.Context(prec=1000, Emax=decimal.MAX_EMAX, Emin=decimal.MIN_EMIN)
 
 
-def _to_decimal(value) -> Decimal:
+def _to_decimal(value: Any) -> Decimal:
     """A stored value as a Decimal: text as written; a float (a NUMERIC column
     made by older code) by its shortest repr, so 0.1 reads 0.1 and not
     0.1000000000000000055…"""
@@ -51,7 +55,7 @@ def _to_decimal(value) -> Decimal:
 
 
 @functools.lru_cache(maxsize=8192)
-def _decimal_order(value):
+def _decimal_order(value: Any) -> tuple[Any, ...]:
     """Sort key: numbers in order, then NaN, then text that is no number."""
     try:
         d = _to_decimal(value)
@@ -65,8 +69,10 @@ def _compare_decimals(a: str, b: str) -> int:
     return (ka > kb) - (ka < kb)
 
 
-def _decimal_function(op):
-    def _run(a, b):
+def _decimal_function(
+    op: Callable[[Decimal, Decimal], Decimal],
+) -> Callable[[Any, Any], str | None]:
+    def _run(a: Any, b: Any) -> str | None:
         if a is None or b is None:
             return None
         try:
@@ -83,22 +89,22 @@ def _decimal_divide(a: Decimal, b: Decimal) -> Decimal:
 
 
 class _DecimalSum:
-    def __init__(self):
+    def __init__(self) -> None:
         self.total: Decimal | None = None
         self.n = 0
 
-    def step(self, value):
+    def step(self, value: Any) -> None:
         if value is not None:
             d = _to_decimal(value)
             self.total = d if self.total is None else _EXACT.add(self.total, d)
             self.n += 1
 
-    def finalize(self):
+    def finalize(self) -> str | None:
         return None if self.total is None else str(self.total)
 
 
 class _DecimalAvg(_DecimalSum):
-    def finalize(self):
+    def finalize(self) -> str | None:
         if self.total is None:
             return None
         # Exact where the quotient ends; a third is rounded, at 28 digits or at
@@ -117,7 +123,7 @@ _DECIMAL_FUNCTIONS = {
 }
 
 
-def _register_decimal_sql(dbapi_conn) -> None:
+def _register_decimal_sql(dbapi_conn: sqlite3.Connection) -> None:
     dbapi_conn.create_collation(_DEC_COLLATION, _compare_decimals)
     for name, fn in _DECIMAL_FUNCTIONS.items():
         dbapi_conn.create_function(name, 2, fn, deterministic=True)
@@ -125,8 +131,9 @@ def _register_decimal_sql(dbapi_conn) -> None:
         "esuls_dec_neg", 1,
         lambda a: None if a is None else str(_EXACT.minus(_to_decimal(a))), deterministic=True,
     )
-    dbapi_conn.create_aggregate("esuls_dec_sum", 1, _DecimalSum)
-    dbapi_conn.create_aggregate("esuls_dec_avg", 1, _DecimalAvg)
+    # typeshed has every aggregate take and return an int.
+    dbapi_conn.create_aggregate("esuls_dec_sum", 1, cast(Any, _DecimalSum))
+    dbapi_conn.create_aggregate("esuls_dec_avg", 1, cast(Any, _DecimalAvg))
 
 
 _DEC_COMPARE = frozenset({
@@ -140,7 +147,7 @@ _DEC_ARITHMETIC = {
 }
 
 
-def _is_number_type(t) -> bool:
+def _is_number_type(t: Any) -> bool:
     """INTEGER or REAL storage (a Decimal's is TEXT)."""
     if isinstance(t, _FromJSONText):
         t = t._impl_type
@@ -154,19 +161,19 @@ class _NumberColumn(TypeDecorator):
     column, whose arithmetic and comparisons with a Decimal column are the
     Decimal's. `col("qty") * col("price")` multiplied as REAL and stored 15
     digits of a total."""
-    impl = Integer
+    impl: Any = Integer
     cache_ok = True
 
-    def __init__(self, impl_type):
+    def __init__(self, impl_type: Any) -> None:
         super().__init__()
         self.impl = impl_type
 
-    def load_dialect_impl(self, dialect):
+    def load_dialect_impl(self, dialect: Dialect) -> Any:
         return dialect.type_descriptor(self.impl)
 
     class comparator_factory(TypeDecorator.Comparator):
-        def operate(self, op, *other, **kwargs):
-            right = other[0] if other else None
+        def operate(self, op: Callable[..., Any], *other: Any, **kwargs: Any) -> Any:
+            right: Any = other[0] if other else None
             if isinstance(right, Decimal):
                 # A plain Decimal, as a parameter of the column's own type, was
                 # refused by sqlite3.
@@ -180,7 +187,7 @@ class _NumberColumn(TypeDecorator):
             return super().operate(op, *other, **kwargs)
 
 
-def _decimal_ordered(expr) -> ColumnElement:
+def _decimal_ordered(expr: ColumnElement[Any]) -> ColumnElement:
     """`expr` as SQLite must compare it: by number (see `_DEC_COLLATION`)."""
     return type_coerce(expr, Text()).collate(_DEC_COLLATION)
 
@@ -197,10 +204,10 @@ class _DecimalDecorator(TypeDecorator):
     cache_ok = True
 
     class comparator_factory(TypeDecorator.Comparator):
-        def _value(self, value):
+        def _value(self, value: Any) -> Any:
             return value if _is_clause(value) else literal(value, type_=self.expr.type)
 
-        def _compared(self, value):
+        def _compared(self, value: Any) -> Any:
             # A column of numbers as text, for the collation to compare it by
             # number: with an INTEGER column on the other side SQLite turned
             # the Decimal into a REAL first.
@@ -208,7 +215,7 @@ class _DecimalDecorator(TypeDecorator):
                 return sa_cast(value, Text())
             return self._value(value)
 
-        def operate(self, op, *other, **kwargs):
+        def operate(self, op: Callable[..., Any], *other: Any, **kwargs: Any) -> Any:
             if op in _DEC_COMPARE and other[0] is not None:
                 return op(_decimal_ordered(self.expr), self._compared(other[0]))
             if op is sa_operators.between_op:
@@ -239,19 +246,19 @@ class _DecimalDecorator(TypeDecorator):
                 return func.esuls_dec_neg(self.expr, type_=self.expr.type)
             return super().operate(op, *other, **kwargs)
 
-        def reverse_operate(self, op, other, **kwargs):
+        def reverse_operate(self, op: Callable[..., Any], other: Any, **kwargs: Any) -> Any:
             if op in _DEC_ARITHMETIC:
                 return getattr(func, _DEC_ARITHMETIC[op])(
                     self._value(other), self.expr, type_=self.expr.type,
                 )
             return super().reverse_operate(op, other, **kwargs)
 
-    def process_bind_param(self, value, dialect):
+    def process_bind_param(self, value: Any, dialect: Dialect) -> str | None:
         if value is None:
             return None
         return str(value if isinstance(value, Decimal) else Decimal(str(value)))
 
-    def process_result_value(self, value, dialect):
+    def process_result_value(self, value: Any, dialect: Dialect) -> Decimal | None:
         if value is None:
             return None
         if isinstance(value, str) and value[:1] == '"':

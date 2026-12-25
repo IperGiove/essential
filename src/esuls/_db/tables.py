@@ -7,10 +7,11 @@ import itertools
 import re
 import sqlite3
 import uuid
+from collections.abc import Sequence
 from dataclasses import fields, is_dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
-from typing import TYPE_CHECKING, Literal, get_args, get_origin, get_type_hints
+from typing import TYPE_CHECKING, Any, Literal, get_args, get_origin, get_type_hints
 
 from loguru import logger
 from sqlalchemy import (
@@ -31,6 +32,8 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.engine import Connection
+from sqlalchemy.sql.elements import quoted_name
+from sqlalchemy.types import TypeEngine
 
 from .common import _get_union_origin, _resolve_alias, _unwrap_optional, _validate_identifier
 from .decimals import _DecimalDecorator
@@ -53,7 +56,7 @@ if TYPE_CHECKING:
 _NUMBERS = frozenset({int, float})
 
 
-def _literal_type(tp):
+def _literal_type(tp: Any) -> type | None:
     """The type of a `Literal`'s values when they share one: str or int."""
     values = get_args(tp)
     kinds = {type(v) for v in values}
@@ -110,7 +113,7 @@ def _shared_table(file: _File, table_name: str, schema_class: type) -> tuple[Met
         return metadata, table
 
 
-def _was_json_until_0_28(ftype, sa_type) -> str | None:
+def _was_json_until_0_28(ftype: Any, sa_type: TypeEngine[Any]) -> str | None:
     """How the rows an older esuls wrote for this column differ, if they do: a
     NewType or alias over anything but a number, a list or a dict was JSON
     text up to 0.28 (`_settle_old_json`). "str" text that may be a
@@ -129,7 +132,7 @@ def _was_json_until_0_28(ftype, sa_type) -> str | None:
     return "json"
 
 
-def _python_to_sa_type(ftype):
+def _python_to_sa_type(ftype: Any) -> TypeEngine[Any]:
     """Map a Python type (already unwrapped from Optional) to a SQLA type."""
     if ftype is not None and _resolve_alias(ftype) is not ftype:
         inner = _resolve_alias(ftype)
@@ -193,7 +196,7 @@ def _python_to_sa_type(ftype):
         # Dict[K, V] — read K and wire up key-coercion on the decoder so
         # the runtime keys match the annotation instead of always being
         # str (JSON's only key flavour).
-        args = getattr(ftype, "__args__", ())
+        args: tuple[Any, ...] = getattr(ftype, "__args__", ())
         key_type = args[0] if len(args) >= 1 else None
         return _JSONDecorator(
             key_coercion=_coercion_for_key_type(key_type), reader=_json_reader(ftype),
@@ -231,13 +234,13 @@ def _sql_tokens(sql: str) -> tuple[str, ...]:
     return _bare(out)
 
 
-def _bare(tokens) -> tuple[str, ...]:
+def _bare(tokens: Sequence[str]) -> tuple[str, ...]:
     while tokens[:1] in (["("], ("(",)) and _closes(tokens, 0) == len(tokens) - 1:
         tokens = tokens[1:-1]
     return tuple(tokens)
 
 
-def _closes(tokens, at: int) -> int:
+def _closes(tokens: Sequence[str], at: int) -> int:
     """Where the parenthesis open at `at` closes."""
     depth = 0
     for i in range(at, len(tokens)):
@@ -247,7 +250,7 @@ def _closes(tokens, at: int) -> int:
     return len(tokens)
 
 
-def _or_null(tokens) -> tuple[str, ...]:
+def _or_null(tokens: Sequence[str]) -> tuple[str, ...]:
     """A CHECK as `_ensure_checks` adds it to a table where it is NULL for some rows."""
     return ("(", *tokens, ")", "is", "not", "false")
 
@@ -261,7 +264,7 @@ def _checks_in(ddl: str) -> list[tuple[str, ...]]:
             for i in range(len(tokens) - 1) if tokens[i] == "check" and tokens[i + 1] == "("]
 
 
-def _sql_literal(stored) -> str:
+def _sql_literal(stored: Any) -> str:
     """A stored value as SQL, or "" if there is no constant for it."""
     if isinstance(stored, memoryview):
         stored = bytes(stored)
@@ -277,12 +280,12 @@ def _sql_literal(stored) -> str:
     return ""
 
 
-def _change_default(dbapi, table: str, column: str, old: str, new: str) -> None:
+def _change_default(dbapi: sqlite3.Connection, table: str, column: str, old: str, new: str) -> None:
     """Change the DEFAULT of a column added by esuls, in the table's definition:
     SQLite has no ALTER for it, and documents this way for what does not touch
     the rows (https://sqlite.org/lang_altertable.html#otheralter). In a savepoint,
     undone unless the table is then the same but for that default."""
-    def _columns():
+    def _columns() -> list[tuple[Any, ...]]:
         return [tuple(r) for r in dbapi.execute(f'PRAGMA table_info("{table}")')]
     name, ddl = dbapi.execute(
         "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
@@ -313,7 +316,7 @@ def _change_default(dbapi, table: str, column: str, old: str, new: str) -> None:
         dbapi.execute("RELEASE esuls_default")
 
 
-def _constraint(c, schema_class: type):
+def _constraint(c: Any, schema_class: type) -> CheckConstraint | UniqueConstraint:
     """A `__table_constraints__` entry as SQLAlchemy takes it.
 
     The README and the docstrings wrote them as SQL ("CHECK (age >= 0)"), which
@@ -454,7 +457,7 @@ def _table_from_schema(metadata: MetaData, table_name: str, schema_class: type) 
 _class_numbers = itertools.count(1)
 
 
-def _class_number(cls) -> int:
+def _class_number(cls: Any) -> int:
     """A number of the class's own, never given again (as id() is)."""
     if (n := cls.__dict__.get("_esuls_number")) is None:
         n = cls._esuls_number = next(_class_numbers)
@@ -472,12 +475,11 @@ def _clash_free_name(index: Index, table: str) -> str:
 def _unclash_index_names(conn: Connection, metadata: MetaData) -> None:
     """Rename, before they are created, the declared indexes whose name another
     table already has, in the file or among the declarations."""
-    taken = dict(conn.execute(text(
-        "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index'"
-    )).fetchall())
+    taken: dict[str, str] = {name: owner for name, owner in conn.execute(text(
+        "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index'"))}
     for table in sorted(metadata.tables.values(), key=lambda t: t.name):
         for index in table.indexes:
-            owner = taken.setdefault(index.name, table.name)
+            owner = taken.setdefault(str(index.name), table.name)
             if owner != table.name:
-                index.name = _clash_free_name(index, table.name)
+                index.name = quoted_name(_clash_free_name(index, table.name), None)
                 taken[index.name] = table.name

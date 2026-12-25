@@ -2,8 +2,10 @@
 they become SQLAlchemy's.
 """
 import sqlite3
+from typing import Any, cast
 
 import sqlalchemy.exc as sa_exc
+from sqlalchemy.engine import Dialect
 
 # ─── retry classification ────────────────────────────────────────────────
 
@@ -69,14 +71,16 @@ def _db_closed(exc: BaseException) -> bool:
 _LOST = "this transaction was rolled back after an earlier error"
 
 
-def _in_transaction(dbapi) -> bool:
+def _in_transaction(dbapi: sqlite3.Connection) -> bool:
     try:
         return dbapi.in_transaction
     except sqlite3.Error:               # closed under us
         return False
 
 
-def _wrap_db_error(exc: BaseException, statement: str | None, params, dialect):
+def _wrap_db_error(
+    exc: Exception, statement: str | None, params: Any, dialect: Dialect | None,
+) -> Exception:
     """The exception SQLAlchemy would have raised for `exc` on `statement`.
 
     The point-write path talks to sqlite3 directly, and callers catch
@@ -87,9 +91,10 @@ def _wrap_db_error(exc: BaseException, statement: str | None, params, dialect):
     """
     if isinstance(exc, sa_exc.SQLAlchemyError):
         return exc
-    return sa_exc.DBAPIError.instance(
+    # Without `connection_invalidated`, an Exception for an Exception.
+    return cast(Exception, sa_exc.DBAPIError.instance(
         statement, params, exc, sqlite3.Error, dialect=dialect,
-    )
+    ))
 
 
 def _io_error(e: BaseException) -> bool:

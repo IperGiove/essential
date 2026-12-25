@@ -10,7 +10,7 @@ import threading
 import weakref
 from collections.abc import Callable
 from time import monotonic
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
@@ -121,7 +121,7 @@ class _Generation:
     __slots__ = ("number", "next_at", "take_turn", "free_turn", "take_next",
                  "free_next", "ahead", "newer")
 
-    def __init__(self, number: int):
+    def __init__(self, number: int) -> None:
         turn = _TURN_AT + 2 * number
         self.number, self.next_at = number, turn + 1
         self.take_turn, self.free_turn = _flock("F_WRLCK", turn), _flock("F_UNLCK", turn)
@@ -170,7 +170,7 @@ def _close_turn_fd(fd: int) -> None:
             os.close(fd)
 
 
-def _detach(finalizer) -> None:
+def _detach(finalizer: weakref.finalize[Any, Any] | None) -> None:
     if finalizer is not None:
         finalizer.detach()
 
@@ -187,24 +187,27 @@ class _Place:
                  "has_next", "next_since", "got", "dropped", "over", "born", "looked",
                  "suspect", "next_try", "tries")
 
-    def __init__(self, file: _File, fd: int, gen: _Generation, loop,
-                 arrived: Callable[[_Place], None]):
-        self.file, self.fd, self.gen = file, fd, gen
+    def __init__(self, file: _File, fd: int, gen: _Generation, loop: asyncio.AbstractEventLoop,
+                 arrived: Callable[[_Place], None]) -> None:
+        self.file, self.gen = file, gen
+        self.fd: int | None = fd
         self.mutex = threading.Lock()
         self.answered = threading.Event()
         self.has_next = self.got = self.dropped = False
         self.over = False               # the thread has nothing left to do
         self._begin(loop, arrived)
 
-    def _begin(self, loop, arrived) -> None:
-        self.loop, self.arrived, self.future = loop, arrived, loop.create_future()
+    def _begin(self, loop: asyncio.AbstractEventLoop, arrived: Callable[[_Place], None]) -> None:
+        self.loop: asyncio.AbstractEventLoop | None = loop
+        self.arrived: Callable[[_Place], None] | None = arrived
+        self.future: asyncio.Future[None] | None = loop.create_future()
         self.born = self.next_since = monotonic()
         self.looked = False
         self.suspect = 0                # looks in a row that found the queue stuck
         self.next_try = self.born + _TURN_PATIENCE
         self.tries = 0                  # of `BEGIN`, as the next in line
 
-    def take_over(self, loop, arrived) -> bool:
+    def take_over(self, loop: asyncio.AbstractEventLoop, arrived: Callable[[_Place], None]) -> bool:
         """Wait in it again, for somebody else, if its thread is still asleep."""
         with self.mutex:
             if not self.dropped or self.fd is None or self.got or self.over:
@@ -243,7 +246,7 @@ class _Place:
             self.dropped = True
             if self.over:
                 self.close()
-            elif self.has_next:
+            elif self.has_next and self.fd is not None:
                 with contextlib.suppress(OSError):
                     fcntl.fcntl(self.fd, _OFD_SETLK, self.gen.free_next)
             self.loop = self.arrived = self.future = None
@@ -254,7 +257,10 @@ class _Place:
                 self.file.given_up.append(self)
 
 
-def _place_given_up(file: _File, gen: _Generation, loop, arrived) -> _Place | None:
+def _place_given_up(
+    file: _File, gen: _Generation, loop: asyncio.AbstractEventLoop,
+    arrived: Callable[[_Place], None],
+) -> _Place | None:
     if not file.given_up:
         return None
     with _turn_fds_guard:
@@ -271,10 +277,9 @@ def _place_given_up(file: _File, gen: _Generation, loop, arrived) -> _Place | No
     return found
 
 
-def _line_up(place: _Place) -> None:
+def _line_up(place: _Place, fd: int) -> None:
     """In a thread: sleep until the turn is ours, then tell the loop."""
-    fd, gen = place.fd, place.gen
-    got = False
+    gen, got = place.gen, False
     try:
         fcntl.fcntl(fd, _OFD_SETLKW, gen.take_next)
         with place.mutex:
@@ -294,6 +299,7 @@ def _line_up(place: _Place) -> None:
             return
         place.got, place.over = got, not got
         loop, arrived = place.loop, place.arrived
+    assert loop is not None and arrived is not None         # not dropped
     try:
         loop.call_soon_threadsafe(arrived, place)
     except RuntimeError:                # the loop is closed
@@ -331,22 +337,23 @@ class _Turn:
                  "passed", "_free",
                  "_writer", "_close", "_let_go", "__weakref__")
 
-    def __init__(self, file: _File):
+    def __init__(self, file: _File) -> None:
         self.file = file
         self.fd: int | None = None
-        self.gen = _generation(file.generation) if _TURNS else None
+        if _TURNS:                      # without, nothing here looks at it
+            self.gen = _generation(file.generation)
         self.held = False
         # The descriptor that holds the turn: `fd`, or the one of the `_Place`
         # it came to, and how to let it go.
         self.holder: int | None = None
-        self._free: bytes | None = None
-        self._let_go = None
+        self._free = b""
+        self._let_go: weakref.finalize[Any, Any] | None = None
         self.since = 0.0                # when the current turn began
         self.place: _Place | None = None     # while waiting for the turn
         self.missed = False             # it came while the loop was busy, and went on
         self.passed = 0                 # `got_past()` in a row
         self._writer: Callable[[], _Writer | None] = lambda: None
-        self._close = None
+        self._close: weakref.finalize[Any, Any] | None = None
 
     @property
     def line(self) -> asyncio.Future | None:
@@ -407,15 +414,16 @@ class _Turn:
         return monotonic() - self.since > _TURN_SECONDS
 
     def end(self) -> None:
-        if self.held:
-            self.held = False
-            if self.holder == self.fd:
-                with contextlib.suppress(OSError):
-                    fcntl.fcntl(self.fd, _OFD_SETLK, self._free)
-            else:
-                let_go, self._let_go = self._let_go, None
-                let_go()                # the place's descriptor, and its lock with it
-            self.holder = None
+        if not self.held:
+            return
+        self.held = False
+        holder, self.holder = self.holder, None
+        let_go, self._let_go = self._let_go, None
+        if let_go is not None:
+            let_go()                    # the place's descriptor, and its lock with it
+        elif holder is not None:
+            with contextlib.suppress(OSError):
+                fcntl.fcntl(holder, _OFD_SETLK, self._free)
 
     async def queue(self, lock: _WriteLock, deadline: float) -> bool:
         """Wait for the turn until the next look at the queue, at most until
@@ -438,7 +446,7 @@ class _Turn:
                 # Daemon: it sleeps in the kernel until another process is
                 # done, and this one must be able to exit meanwhile.
                 threading.Thread(
-                    target=_line_up, args=(place,), name="esuls-turn", daemon=True,
+                    target=_line_up, args=(place, fd), name="esuls-turn", daemon=True,
                 ).start()
             except RuntimeError as e:
                 # No more threads, or memory. Left there, a place nobody waits
@@ -449,6 +457,7 @@ class _Turn:
                     place.close()
                 return False
         timeout = min(place.next_look(monotonic()), deadline - loop.time())
+        assert place.future is not None                         # not dropped
         await asyncio.wait((place.future,), timeout=max(0.0, timeout))
         return True
 
@@ -487,13 +496,14 @@ class _Turn:
         with place.mutex:
             if place.got or place.dropped:
                 return _WAIT            # the answer is on its way
-            has_next = place.has_next
+            has_next, fd = place.has_next, place.fd
+            assert fd is not None       # its thread is asleep on it
             try:
-                newer = _found_at(fcntl.fcntl(place.fd, _OFD_GETLK, place.gen.newer))
+                newer = _found_at(fcntl.fcntl(fd, _OFD_GETLK, place.gen.newer))
                 turn_held = _found_at(
-                    fcntl.fcntl(place.fd, _OFD_GETLK, place.gen.take_turn)) is not None
+                    fcntl.fcntl(fd, _OFD_GETLK, place.gen.take_turn)) is not None
                 next_held = not has_next and _found_at(
-                    fcntl.fcntl(place.fd, _OFD_GETLK, place.gen.take_next)) is not None
+                    fcntl.fcntl(fd, _OFD_GETLK, place.gen.take_next)) is not None
             except OSError:
                 place.looked, place.next_try = True, now + _TURN_PATIENCE
                 return _TRY

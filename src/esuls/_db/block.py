@@ -5,17 +5,19 @@ import contextlib
 import sqlite3
 import threading
 import weakref
-from typing import TYPE_CHECKING
+from collections.abc import AsyncIterator, Callable, Iterator
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import sqlalchemy.exc as sa_exc
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, CursorResult, Dialect, RootTransaction
 from sqlalchemy.engine.cursor import (
     BufferedRowCursorFetchStrategy,
     CursorFetchStrategy,
     FullyBufferedCursorFetchStrategy,
+    ResultFetchStrategy,
 )
 
-from .connections import _Writer, _WriterConnection
+from .connections import _dbapi_of, _Writer, _WriterConnection
 from .errors import _LOST, _in_transaction, _wrap_db_error
 
 if TYPE_CHECKING:
@@ -40,17 +42,17 @@ class _AwaitableConn:
 
     __slots__ = ("_conn",)
 
-    def __init__(self, conn: Connection):
+    def __init__(self, conn: Connection) -> None:
         self._conn = conn
 
-    async def execute(self, *args, **kwargs):
+    async def execute(self, *args: Any, **kwargs: Any) -> CursorResult[Any]:
         return self._conn.execute(*args, **kwargs)
 
-    async def run_sync(self, fn, *args, **kwargs):
+    async def run_sync[T](self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
         """Mirror of AsyncConnection.run_sync — the connection IS sync now."""
         return fn(self._conn, *args, **kwargs)
 
-    def __getattr__(self, name):
+    def __getattr__(self, name: str) -> Any:
         return getattr(self._conn, name)
 
 
@@ -58,7 +60,7 @@ class _FetchInBlock(CursorFetchStrategy):
     """How the results of a `transaction()` block are read: as they were, and
     from memory once the block has ended (`_TransactionConn.buffer_results`)."""
 
-    def __init__(self, cursor, how: CursorFetchStrategy):
+    def __init__(self, cursor: Any, how: ResultFetchStrategy) -> None:
         self.cursor, self.how = cursor, how
 
     def buffer(self) -> None:
@@ -72,27 +74,27 @@ class _FetchInBlock(CursorFetchStrategy):
         self.how = FullyBufferedCursorFetchStrategy(cursor, initial_buffer=rows)
         cursor.close()
 
-    def soft_close(self, result, dbapi_cursor):
+    def soft_close(self, result: Any, dbapi_cursor: Any) -> None:
         self.how.soft_close(result, dbapi_cursor)
 
-    def hard_close(self, result, dbapi_cursor):
+    def hard_close(self, result: Any, dbapi_cursor: Any) -> None:
         self.how.hard_close(result, dbapi_cursor)
 
-    def yield_per(self, result, dbapi_cursor, num):
+    def yield_per(self, result: Any, dbapi_cursor: Any, num: int) -> None:
         # The plain one would put another strategy in the place of this.
         if type(self.how) is not CursorFetchStrategy:
             self.how.yield_per(result, dbapi_cursor, num)
 
-    def fetchone(self, result, dbapi_cursor, hard_close=False):
+    def fetchone(self, result: Any, dbapi_cursor: Any, hard_close: bool = False) -> Any:
         return self.how.fetchone(result, dbapi_cursor, hard_close)
 
-    def fetchmany(self, result, dbapi_cursor, size=None):
+    def fetchmany(self, result: Any, dbapi_cursor: Any, size: int | None = None) -> Any:
         return self.how.fetchmany(result, dbapi_cursor, size)
 
-    def fetchall(self, result, dbapi_cursor):
+    def fetchall(self, result: Any, dbapi_cursor: Any) -> Any:
         return self.how.fetchall(result, dbapi_cursor)
 
-    def handle_exception(self, result, dbapi_cursor, err):
+    def handle_exception(self, result: Any, dbapi_cursor: Any, err: BaseException) -> NoReturn:
         self.how.handle_exception(result, dbapi_cursor, err)
 
 
@@ -124,14 +126,14 @@ class _TransactionConn(_AwaitableConn):
     )
 
     def __init__(self, writer: _Writer, dbapi: _WriterConnection, path: str,
-                 thread: _WriterThread):
+                 thread: _WriterThread) -> None:
         self._writer = writer
         self._thread = thread           # free: the block holds the write lock
         # None once SQLAlchemy has taken over, or the transaction is over: a
         # late `save(conn=)` must not land in somebody else's.
-        self._dbapi: sqlite3.Connection | None = dbapi
+        self._dbapi: _WriterConnection | None = dbapi
         self._sa: Connection | None = None
-        self._trans = None
+        self._trans: RootTransaction | None = None
         # SQLite rolled the transaction back by itself, as it does on some
         # errors (a full disk). What the block still writes would commit on its
         # own, and `save()` may have swallowed the error: nothing runs any more,
@@ -155,7 +157,7 @@ class _TransactionConn(_AwaitableConn):
     async def free(self) -> None:
         """Wait until nobody keeps the connection. The caller must do what it
         has to without another `await`."""
-        if self.busy:
+        if self._keeping is not None and self._keeping.locked():
             async with self._keeping:
                 pass
 
@@ -170,7 +172,7 @@ class _TransactionConn(_AwaitableConn):
         return cancelled
 
     @contextlib.asynccontextmanager
-    async def alone(self):
+    async def alone(self) -> AsyncIterator[None]:
         """Keep the connection from the block's other tasks, over an `await`."""
         if self._keeping is None:
             self._keeping = asyncio.Lock()
@@ -179,9 +181,9 @@ class _TransactionConn(_AwaitableConn):
                 raise sa_exc.ResourceClosedError("This Connection is closed")
             yield
 
-    async def off_loop(self, fn):
+    async def off_loop[T](self, fn: Callable[[], T]) -> T:
         """`fn()` in the writer thread, alone on the connection."""
-        def _run():
+        def _run() -> T:
             self._user = threading.get_ident()
             try:
                 return fn()
@@ -190,7 +192,7 @@ class _TransactionConn(_AwaitableConn):
         async with self.alone():
             return await self._thread.run(_run)
 
-    async def execute(self, *args, **kwargs):
+    async def execute(self, *args: Any, **kwargs: Any) -> CursorResult[Any]:
         # On the loop, whatever it reads. In a thread (0.32.0) it had to be
         # looked at first, which reset `changes()`, and its rows read ahead,
         # which lost some; and at the `await` other tasks wrote in a savepoint
@@ -199,20 +201,20 @@ class _TransactionConn(_AwaitableConn):
             await self.free()
         return self._kept(self._conn.execute(*args, **kwargs))
 
-    async def run_sync(self, fn, *args, **kwargs):
+    async def run_sync[T](self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
         if self.busy:
             await self.free()
         return fn(self._conn, *args, **kwargs)
 
-    def exec_driver_sql(self, *args, **kwargs):
+    def exec_driver_sql(self, *args: Any, **kwargs: Any) -> CursorResult[Any]:
         return self._kept(self._conn.exec_driver_sql(*args, **kwargs))
 
-    def __getattr__(self, name):
+    def __getattr__(self, name: str) -> Any:
         if name in ("dialect", "engine", "info", "closed") and self._sa is not None:
             return getattr(self._sa, name)      # beside a batch too: they run nothing
         return getattr(self._conn, name)
 
-    def _kept(self, result):
+    def _kept(self, result: CursorResult[Any]) -> CursorResult[Any]:
         if result.returns_rows and result.cursor is not None:
             how = result.cursor_strategy = _FetchInBlock(result.cursor, result.cursor_strategy)
             self._results.append(weakref.ref(how))
@@ -233,7 +235,7 @@ class _TransactionConn(_AwaitableConn):
         self._results.clear()
 
     @property
-    def _conn(self) -> Connection:
+    def _conn(self) -> Connection:      # type: ignore[override]  # made on first use
         if self.busy and self._user != threading.get_ident():
             # `conn.commit()`, or anything else that cannot wait.
             raise sa_exc.InvalidRequestError(
@@ -251,7 +253,7 @@ class _TransactionConn(_AwaitableConn):
                     # The writer may have been disposed under the transaction:
                     # a new connection would run the rest of the block in
                     # autocommit, each statement committed by itself.
-                    if conn.connection.dbapi_connection is not dbapi:
+                    if _dbapi_of(conn) is not dbapi:
                         raise sa_exc.ResourceClosedError(
                             "the connection of this transaction was closed"
                         )
@@ -272,7 +274,7 @@ class _TransactionConn(_AwaitableConn):
 
 
 @contextlib.contextmanager
-def _guarded(dbapi):
+def _guarded(dbapi: _WriterConnection) -> Iterator[None]:
     dbapi.ours = True
     try:
         yield
@@ -280,7 +282,7 @@ def _guarded(dbapi):
         dbapi.ours = False
 
 
-def _still_open(dbapi, dialect) -> None:
+def _still_open(dbapi: sqlite3.Connection, dialect: Dialect) -> None:
     """Raise unless `dbapi` is still in the transaction it began: before a
     COMMIT, which would otherwise succeed on nothing."""
     if not _in_transaction(dbapi):
@@ -306,5 +308,5 @@ _READ_KEYWORDS = frozenset({
 })
 
 
-def _is_connection(value) -> bool:
+def _is_connection(value: Any) -> bool:
     return isinstance(value, (Connection, _AwaitableConn))

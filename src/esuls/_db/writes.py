@@ -6,10 +6,14 @@ import collections
 import functools
 import itertools
 import sqlite3
+from collections.abc import Callable
 from time import monotonic
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+from sqlalchemy import Select
+from sqlalchemy.engine import Compiled, Dialect
 from sqlalchemy.sql import operators as sa_operators
+from sqlalchemy.sql.compiler import SQLCompiler
 
 from .checkpoints import _after_commit
 from .connections import _WRITE_LOCK_TIMEOUT, _begin, _get_engines, _rollback_quietly, _Writer
@@ -55,8 +59,9 @@ class _FastStmt:
     """
     __slots__ = ("sql", "keys", "processors", "dialect", "_plain")
 
-    def __init__(self, compiled, dialect):
-        if compiled.positiontup is None:  # pragma: no cover - sqlite is qmark
+    def __init__(self, compiled: Compiled, dialect: Dialect) -> None:
+        if not isinstance(compiled, SQLCompiler) or compiled.positiontup is None:
+            # Never on SQLite, whose parameters are question marks.
             raise RuntimeError("the fast write path needs a positional dialect")
         self.sql: str = compiled.string
         self.keys: tuple[str, ...] = tuple(compiled.positiontup)
@@ -99,7 +104,7 @@ class _FastRead:
     """
     __slots__ = ("query", "fixed", "keys", "processors")
 
-    def __init__(self, stmt, dialect):
+    def __init__(self, stmt: Select[Any], dialect: Dialect) -> None:
         compiled = stmt.compile(dialect=dialect)
         self.query = _FastStmt(compiled, dialect)
         # Parameters SQLAlchemy put there with a value of their own — SQLite's
@@ -108,7 +113,7 @@ class _FastRead:
             k: b.effective_value for k, b in compiled.binds.items() if not b.required
         }
         columns = stmt.selected_columns
-        self.keys: tuple[str, ...] = tuple(c.key for c in columns)
+        self.keys: tuple[str, ...] = tuple(str(c.key) for c in columns)
         self.processors = tuple(
             (i, proc)
             for i, c in enumerate(columns)
@@ -116,7 +121,7 @@ class _FastRead:
             is not None
         )
 
-    def rows(self, dbapi, values: dict[str, Any]) -> list[dict[str, Any]]:
+    def rows(self, dbapi: sqlite3.Connection, values: dict[str, Any]) -> list[dict[str, Any]]:
         """The rows for `values`, as dicts keyed like `.mappings()`.
 
         With the connection in autocommit, the SELECT runs in a read
@@ -139,7 +144,9 @@ class _FastRead:
             out.append(dict(zip(keys, r)))
         return out
 
-    def objects(self, dbapi, values: dict[str, Any], make) -> list:
+    def objects[T](
+        self, dbapi: sqlite3.Connection, values: dict[str, Any], make: Callable[..., T],
+    ) -> list[T]:
         """The rows for `values` as `make(*row)`: no dict in between."""
         params = self.query.bind({**self.fixed, **values} if self.fixed else values)
         try:
@@ -180,7 +187,7 @@ _NOT_NOW = object()
 _PK_BIND = "0pk"
 
 
-def _try_inline_write(lock: _WriteLock, stmt: _FastStmt, params: tuple):
+def _try_inline_write(lock: _WriteLock, stmt: _FastStmt, params: tuple) -> Any:
     """The uncontended point write: BEGIN, the statement, COMMIT, right here.
 
     The caller has checked that nothing in this process holds or awaits the
@@ -211,7 +218,9 @@ def _try_inline_write(lock: _WriteLock, stmt: _FastStmt, params: tuple):
         lock.baton.give(lock)
 
 
-def _inline_write(file: _File, writer: _Writer, dbapi, stmt: _FastStmt, params: tuple):
+def _inline_write(
+    file: _File, writer: _Writer, dbapi: sqlite3.Connection, stmt: _FastStmt, params: tuple,
+) -> Any:
     what = "BEGIN IMMEDIATE"
     try:
         try:
@@ -255,11 +264,15 @@ class _Queued(NamedTuple):
     long: bool                      # its group runs in the writer's thread
 
 
+# What became of a member of a group: its rowcount, or the error.
+type _Outcome = tuple[int | None, Any]
+
+
 class _WriteQueue:
     """Point writes waiting for one database file, in one event loop."""
     __slots__ = ("pending", "task", "timer")
 
-    def __init__(self, pending: collections.deque[_Queued]):
+    def __init__(self, pending: collections.deque[_Queued]) -> None:
         self.pending = pending          # the `_WriteLock`'s, which looks at it
         self.task: asyncio.Task | None = None
         self.timer: asyncio.TimerHandle | None = None
@@ -286,7 +299,7 @@ class _WriteQueue:
             self.timer = None
 
 
-def _expire_at_deadline(queue: _WriteQueue, loop) -> None:
+def _expire_at_deadline(queue: _WriteQueue, loop: asyncio.AbstractEventLoop) -> None:
     """While the drain waits for the write lock: fail each write queued at its
     own deadline. Behind transactions that came later, a `save()` waited up to
     twice its 30 s."""
@@ -301,7 +314,7 @@ def _expire_at_deadline(queue: _WriteQueue, loop) -> None:
     queue.timer = loop.call_at(at, _expire_at_deadline, queue, loop)
 
 
-def _run_group(dbapi, batch: list) -> list:
+def _run_group(dbapi: sqlite3.Connection, batch: list[_Queued]) -> list[_Outcome]:
     """Run a group of point writes in the open transaction, then COMMIT.
 
     Returns one `(rowcount, error)` per member. Each member of a multi-write
@@ -310,7 +323,7 @@ def _run_group(dbapi, batch: list) -> list:
     when every write had its own transaction. What the members DO share is the
     COMMIT: if it fails, every write in the group fails with it.
     """
-    outcomes: list = []
+    outcomes: list[_Outcome] = []
     if len(batch) == 1:
         stmt, params, *_ = batch[0]
         try:
@@ -354,7 +367,9 @@ def _run_group(dbapi, batch: list) -> list:
 _REQUEUED = object()
 
 
-def _settle_when_durable(batch: list, outcomes: list, ticket: asyncio.Future) -> None:
+def _settle_when_durable(
+    batch: list[_Queued], outcomes: list[_Outcome], ticket: asyncio.Future[None],
+) -> None:
     """`_settle`, once the fsync covering the group's COMMIT has run."""
     if ticket.cancelled():
         for item in batch:
@@ -367,7 +382,7 @@ def _settle_when_durable(batch: list, outcomes: list, ticket: asyncio.Future) ->
     _settle(batch, outcomes)
 
 
-def _settle(batch: list, outcomes: list) -> None:
+def _settle(batch: list[_Queued], outcomes: list[_Outcome]) -> None:
     for item, (result, error) in zip(batch, outcomes):
         fut = item.fut
         if fut.done():                 # its caller was cancelled meanwhile
@@ -378,7 +393,9 @@ def _settle(batch: list, outcomes: list) -> None:
             fut.set_exception(error)
 
 
-def _fail_group(queue: _WriteQueue, batch: list, error: Exception, now: float) -> None:
+def _fail_group(
+    queue: _WriteQueue, batch: list[_Queued], error: Exception, now: float,
+) -> None:
     """The group's transaction did not begin. When the file was locked, only the
     writes whose deadline has come have waited enough."""
     if "database is locked" in str(error):
@@ -387,7 +404,9 @@ def _fail_group(queue: _WriteQueue, batch: list, error: Exception, now: float) -
     _settle(batch, [(None, error)] * len(batch))
 
 
-async def _commit_group(lock: _WriteLock, writer: _Writer, dbapi, batch: list) -> tuple:
+async def _commit_group(
+    lock: _WriteLock, writer: _Writer, dbapi: sqlite3.Connection, batch: list[_Queued],
+) -> tuple[list[_Outcome], bool]:
     """`_run_group`, on the loop or in the writer's thread: its outcomes, and
     whether this task was cancelled meanwhile."""
     file, cancelled = lock.file, False

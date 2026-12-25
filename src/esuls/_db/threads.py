@@ -9,7 +9,7 @@ import contextvars
 import functools
 import queue
 import threading
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
@@ -44,7 +44,7 @@ def _wake(fut: asyncio.Future | None) -> None:
         fut.set_result(None)
 
 
-async def _own_thread_to_the_end(fn, *args):
+async def _own_thread_to_the_end[T](fn: Callable[..., T], *args: Any) -> T:
     """`fn(*args)` in a thread of its own (`_in_own_thread`), where a
     cancellation waits for the thread first: for work on a connection, or for
     one that waits for the disk."""
@@ -55,7 +55,7 @@ async def _own_thread_to_the_end(fn, *args):
     return fut.result()
 
 
-async def _in_thread_to_the_end(fn, *args):
+async def _in_thread_to_the_end[T](fn: Callable[..., T], *args: Any) -> T:
     """`asyncio.to_thread`, where a cancellation waits for the thread first.
 
     For work on a connection that goes back to the pool afterwards: a cancelled
@@ -90,7 +90,7 @@ async def _wait_out(fut: asyncio.Future) -> bool:
 _WRITER_THREAD_IDLE = 1.0
 
 
-async def _when_the_loop_ends(call: Callable[[], None]):
+async def _when_the_loop_ends(call: Callable[[], None]) -> AsyncGenerator[None]:
     """Started once and left there: `asyncio.run()` closes the async generators
     still open when it is over, after the last task and before it returns."""
     try:
@@ -116,12 +116,12 @@ class _WriterThread:
     """
     __slots__ = ("_jobs", "_guard", "_thread", "_loop_end", "_name")
 
-    def __init__(self, name: str = "esuls-writer"):
+    def __init__(self, name: str = "esuls-writer") -> None:
         self._name = name
         self._jobs: queue.SimpleQueue = queue.SimpleQueue()
         self._guard = threading.Lock()
         self._thread: threading.Thread | None = None
-        self._loop_end = None
+        self._loop_end: AsyncGenerator[None] | None = None
 
     def submit(self, fn: Callable[[], Any]) -> asyncio.Future:
         """Hand over `fn`, which runs in the caller's context, as `to_thread`
@@ -201,7 +201,7 @@ class _WriterThread:
         return True
 
 
-def _in_own_thread(fn, *args) -> asyncio.Future:
+def _in_own_thread[T](fn: Callable[..., T], *args: Any) -> asyncio.Future:
     """Run `fn` in a thread that ends with it.
 
     Not in the loop's shared pool: a checkpoint could wait there, holding the
