@@ -88,6 +88,11 @@ On such a column `find(order_by="c", limit=10)` sorted the table on the event lo
   `transaction()`, begun while the block was ending, with `synchronous="FULL"` or a
   slow disk. Tried again, it was there twice: 3,850 batches of 18,669 made so on
   purpose. Refused now, before it writes.
+- With `synchronous="FULL"` and two event loops on a file, **a write was confirmed
+  just after an fsync had failed**, if the two loops' fsyncs came together: Linux
+  tells the error once. The writes after it were refused, as they should be.
+- With `synchronous="FULL"`, a commit made as another program emptied the `-wal` could
+  be told failed ("not confirmed on disk"), being safe.
 - `aggregate()` with a `group_by` column that has the name of an aggregate (`count`)
   says so, in place of SQLAlchemy's "Ambiguous column name"; a column given twice is
   taken once.

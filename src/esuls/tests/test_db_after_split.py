@@ -1,7 +1,9 @@
 """What the review of the branch that divided `db_cli` found. One test per defect; each
 fails on the code before its fix."""
 import asyncio
-import sqlite3
+import errno
+import os
+import threading
 import time
 from dataclasses import dataclass, field
 
@@ -80,3 +82,91 @@ async def test_a_write_as_the_block_ends_is_refused_and_not_there(tmp_path, monk
     await db.close()
     assert "late" not in told.values()
     assert there == {id for id, what in told.items() if what == "saved"}
+
+
+# ─── synchronous="FULL", with more than one loop ─────────────────────────
+
+def _in_loops(*mains):
+    threads = [threading.Thread(target=asyncio.run, args=(main,)) for main in mains]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+
+
+def test_a_failed_fsync_is_of_every_loop(tmp_path, monkeypatch):
+    """Linux reports it once for each descriptor, and the loops share one: the second,
+    whose fsync waited for the first's, was told that its write was safe."""
+    db = AsyncDB(tmp_path / "a.db", "rows", _Row, synchronous="FULL")
+    asyncio.run(db.save(_Row(id="0"), skip_errors=False))
+    real, failing = db_cli._sync_fd, threading.Event()
+
+    def _sync_fd(fd):
+        if not failing.is_set():
+            failing.set()
+            time.sleep(0.1)
+            raise OSError(errno.EIO, "Input/output error")
+        real(fd)
+    monkeypatch.setattr(db_cli, "_sync_fd", _sync_fd)
+    told = {}
+
+    async def _save(id):
+        if id == "second":
+            await asyncio.to_thread(failing.wait)
+        try:
+            told[id] = await db.save(_Row(id=id), skip_errors=False)
+        except sa_exc.OperationalError as e:
+            told[id] = "refused" if "fsync" in str(e) else str(e)
+
+    _in_loops(_save("first"), _save("second"))
+    assert told == {"first": "refused", "second": "refused"}
+    asyncio.run(db.close())
+
+
+def _open_wals(path):
+    found = []
+    for fd in os.listdir("/proc/self/fd"):
+        try:
+            found.append(os.readlink(f"/proc/self/fd/{fd}"))
+        except OSError:                 # the listing's own
+            continue
+    return [name for name in found if name.startswith(f"{path}-wal")]
+
+
+def test_an_fsync_that_comes_after_close_leaves_no_descriptor(tmp_path, monkeypatch):
+    """Of another loop than the one that closes: each left a deleted -wal open."""
+    db = AsyncDB(tmp_path / "a.db", "rows", _Row, synchronous="FULL")
+    real, late, closed = db_cli._fsync_wal, threading.Event(), threading.Event()
+
+    def _fsync_wal(opened, sync_dir):
+        late.set()
+        closed.wait(10)
+        real(opened, sync_dir)
+
+    async def _close():
+        await asyncio.to_thread(late.wait)
+        await db.close()
+        await db.count()                # another -wal, for the late fsync to open
+        closed.set()
+
+    async def _save():
+        await db.save(_Row(id="a"), skip_errors=False)
+
+    asyncio.run(db.count())
+    monkeypatch.setattr(db_cli, "_fsync_wal", _fsync_wal)
+    _in_loops(_save(), _close())
+    asyncio.run(db.close())
+    assert _open_wals(db.db_path) == []
+
+
+async def test_a_wal_deleted_while_it_is_being_opened_is_no_wal(tmp_path, monkeypatch):
+    kept, wal, real = db_cli._WalFd(), tmp_path / "a.db-wal", os.stat
+    wal.touch()
+
+    def _stat(path, **kwargs):
+        found = real(path, **kwargs)
+        if path == str(wal):
+            wal.unlink()
+        return found
+    monkeypatch.setattr(os, "stat", _stat)
+    assert kept.keep(str(wal)) is None

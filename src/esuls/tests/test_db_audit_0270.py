@@ -463,7 +463,7 @@ async def test_running_out_of_descriptors_once_does_not_distrust_the_file(tmp_pa
     committing, until the process restarted."""
     db = AsyncDB(tmp_path / "x.db", "rows", _Row, synchronous="FULL")
     await db.save(_Row(id="a"), skip_errors=False)
-    db_cli._drop_wal_fd(db._file.opened)
+    db._file.opened.wal_fd.drop()
     real, fail = os.open, [True, True]     # right after the commit, then in the round
 
     def _once(p, *a, **k):

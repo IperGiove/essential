@@ -50,24 +50,29 @@ class _WalFd:
     opened later only if nobody has seen it yet. Opened for each fsync, it could
     miss the error, and confirm as durable commits that are lost.
     """
-    __slots__ = ("fd", "ino", "guard")
+    __slots__ = ("fd", "ino", "guard", "closed", "failed")
 
     def __init__(self) -> None:
         self.fd: int | None = None
         self.ino: tuple | None = None
         self.guard = threading.Lock()
+        self.closed = False             # by `close()`: nobody would close it again
+        # The error of an fsync that failed. The kernel tells it once: not to the event
+        # loop whose fsync came next.
+        self.failed: _FsyncFailed | None = None
 
     def keep(self, wal: str) -> int | None:
         """A descriptor of the -wal there is now; None if there is none."""
         try:
             st = os.stat(wal)
+            if self.ino == (st.st_dev, st.st_ino):
+                return self.fd
+            fd = os.open(wal, os.O_RDONLY)  # a WAL made anew: the old one is gone
         except FileNotFoundError:
             return None
-        if self.ino != (st.st_dev, st.st_ino):
-            fd = os.open(wal, os.O_RDONLY)  # a WAL made anew: the old one is gone
-            self.drop()
-            self.fd, self.ino = fd, (st.st_dev, st.st_ino)
-        return self.fd
+        self.drop()
+        self.fd, self.ino = fd, (st.st_dev, st.st_ino)
+        return fd
 
     def drop(self) -> None:
         if self.fd is not None:
@@ -82,11 +87,13 @@ def _keep_wal_fd(opened: _Opened) -> None:
     kept = opened.wal_fd
     if kept.fd is None:
         with kept.guard, contextlib.suppress(OSError):
-            kept.keep(opened.path + "-wal")
+            if not kept.closed:
+                kept.keep(opened.path + "-wal")
 
 
 def _drop_wal_fd(opened: _Opened) -> None:
     with opened.wal_fd.guard:
+        opened.wal_fd.closed = True
         opened.wal_fd.drop()
 
 
@@ -104,7 +111,11 @@ def _fsync_wal(opened: _Opened, sync_dir: bool) -> None:
         try:
             _sync_fd(fd)
         except OSError as e:
-            raise _FsyncFailed(*e.args) from e
+            kept.failed = _FsyncFailed(*e.args)
+            raise kept.failed from e
+        finally:
+            if kept.closed:             # before this thread had its turn
+                kept.drop()
     if sync_dir:
         try:
             dir_fd = os.open(os.path.dirname(path) or ".", os.O_RDONLY)
@@ -175,12 +186,14 @@ async def _run_fsyncs(rounds: _FsyncRounds, file: _File) -> None:
         while rounds.next is not None:
             current, rounds.next = rounds.next, None
             try:
-                failed = file.fsync_failed
+                opened, failed = file.opened, file.fsync_failed
+                if failed is None:
+                    await rounds.thread.run(
+                        functools.partial(_fsync_wal, opened, not rounds.dir_synced)
+                    )
+                    failed = opened.wal_fd.failed
                 if failed is not None:
                     raise failed.with_traceback(None)       # it grew at every raise
-                await rounds.thread.run(
-                    functools.partial(_fsync_wal, file.opened, not rounds.dir_synced)
-                )
             except Exception as e:
                 if isinstance(e, _FsyncFailed):
                     file.fsync_failed = file.fsync_failed or e
