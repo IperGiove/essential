@@ -207,8 +207,23 @@ def _in_own_thread[T](fn: Callable[..., T], *args: Any) -> asyncio.Future:
         except BaseException as e:
             done.set_exception(e)
 
-    threading.Thread(target=_run, name="esuls-checkpoint").start()
+    _OwnThread(asyncio.get_running_loop(), _run).start()
     return asyncio.wrap_future(done)
+
+
+class _OwnThread(threading.Thread):
+    """A thread of `_in_own_thread`, and the loop that started it."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, run: Callable[[], None]) -> None:
+        super().__init__(target=run, name="esuls-checkpoint")
+        self.loop = loop
+
+
+def _wait_for_threads_of(loop: asyncio.AbstractEventLoop) -> None:
+    """Those a loop that has ended left at work."""
+    for thread in threading.enumerate():
+        if isinstance(thread, _OwnThread) and thread.loop is loop:
+            thread.join()
 
 
 # The largest LIMIT a read may run with on the event loop (`AsyncDB._bounded`).

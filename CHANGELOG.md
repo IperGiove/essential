@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+### Writes told True and lost, after an event loop closed at once (0.31.0, 0.32.0)
+
+A program with one loop for all it does was never touched, nor one that calls
+`asyncio.run()` each time, but for a task that saves a long batch as it is cancelled.
+It takes `loop.run_until_complete(...)` and `loop.close()`, then another loop:
+
+- after a batch long enough to start a checkpoint, the checkpoint went on in its
+  thread, on the connection the next loop was writing with, and ended its
+  transactions: 18 saves of 48,000 told True were not in the file, and transactions
+  were committed in part. Now 0 of 48,000. The new loop waits for the checkpoint, up
+  to ~0.1 s, at its first use of the file;
+- a task left inside `transaction()` was undone when the garbage collector destroyed
+  it, and with it the transaction another loop had open then: 148 saves of 316,000.
+  Until then it kept the file locked, for every process. It is undone at once now, by
+  the next loop that uses the file or by one that waits to write;
+- a migration left halfway made every later write fail with "not authorized".
+
 ### Wrong results in 0.32.0: `await conn.execute()` in a `transaction()`
 
 0.32.0 moved it to a thread. A review of that version found that it

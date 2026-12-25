@@ -13,6 +13,7 @@ from sqlalchemy import MetaData
 from sqlalchemy.engine import Connection, Engine
 
 from .checkpoints import _Checkpoints, _WalSync
+from .connections import _replace_writer
 from .fsync import _FsyncRounds, _WalFd
 from .locks import _Baton, _WriteLock
 from .state import _db_state_guard, _Loop, _loops, _this_loop
@@ -93,14 +94,16 @@ class _InLoop:
                 conn.close()
 
     def end(self) -> None:
-        """The loop ends, or has nothing to do with the file any more."""
+        """The loop has ended, or has nothing to do with the file any more."""
         self.drop_read_conn()
         lock = self.lock
+        lock.thread.stop()              # after the job it may be running
+        if lock.baton.in_use_by(lock):
+            _replace_writer(lock.file)
         lock.baton.give(lock)           # left with it, it would block the others
         lock.turn.drop()
         lock.turn.end()
         lock.turn.close()
-        lock.thread.stop()
 
 
 class _File:

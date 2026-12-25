@@ -7,6 +7,7 @@ import contextlib
 import contextvars
 import sqlite3
 import threading
+import weakref
 from collections.abc import AsyncIterator, Callable
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal
@@ -24,8 +25,8 @@ from .connections import (
 )
 from .errors import _in_transaction, _is_sqlite_busy, _is_stale_connection, _wrap_db_error
 from .fsync import _timed_fsync
-from .state import _migrating
-from .threads import _own_thread_to_the_end, _wake, _WriterThread
+from .state import _forget_loop, _migrating
+from .threads import _in_own_thread, _own_thread_to_the_end, _wake, _WriterThread
 from .turns import _AGAIN, _WAIT, _Turn
 
 if TYPE_CHECKING:
@@ -80,7 +81,7 @@ class _Baton:
         # Reentrant: under it the garbage collector may destroy a task left waiting in a
         # closed loop, whose clean-up comes here (`take`, `give`) in the same thread.
         self._mutex = threading.RLock()
-        self._holder: object | None = None
+        self._holder: _WriteLock | None = None
         self._waiting: collections.deque = collections.deque()
         # When the holder was handed the baton, until it takes it.
         self._handed: float | None = None
@@ -115,6 +116,11 @@ class _Baton:
                         self._leave(place)
                         place = (holder, loop, loop.create_future())
                         self._waiting.append(place)
+                    left_by = self._holder.loop
+                if left_by.is_closed():
+                    # Closed in the middle of a write: nobody else would end it, if no
+                    # loop starts (`_this_loop`).
+                    _in_own_thread(_forget_loop, weakref.ref(left_by))
                 left = end - loop.time()
                 if left <= 0:
                     raise sa_exc.OperationalError(
@@ -143,6 +149,11 @@ class _Baton:
         with self._mutex:
             if self._holder is holder:
                 self._handed = monotonic()
+
+    def in_use_by(self, holder: _WriteLock) -> bool:
+        """Whether `holder` has it, and is not done with the writer."""
+        with self._mutex:
+            return self._holder is holder and self._handed is None
 
     def taken_by_another(self, holder: _WriteLock) -> bool:
         return self._holder is not None and self._holder is not holder
@@ -184,6 +195,7 @@ class _WriteLock(asyncio.Lock):
 
     def __init__(self, file: _File) -> None:
         super().__init__()
+        self.loop = asyncio.get_running_loop()
         self.file = file
         self.turn = _Turn(file)
         self.baton = file.baton

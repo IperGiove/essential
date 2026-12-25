@@ -9,7 +9,7 @@ import weakref
 from collections.abc import AsyncGenerator
 from typing import TYPE_CHECKING
 
-from .threads import _when_the_loop_ends
+from .threads import _wait_for_threads_of, _when_the_loop_ends
 
 if TYPE_CHECKING:
     from .files import _File, _InLoop
@@ -69,13 +69,17 @@ def _this_loop() -> _Loop:
 def _forget_loop(ref: weakref.ref) -> None:
     """When a loop ends: give back what it keeps of each file, its shared read
     connection above all. What is kept refers to the loop, through its locks and
-    futures: the weak key alone never lets go of it."""
+    futures: the weak key alone never lets go of it.
+
+    It waits for what a loop closed at once left at work in a thread: a checkpoint, a
+    batch."""
     loop = ref()
     if loop is None:
         return
     with _db_state_guard:
         this = _loops.pop(loop, None)
     if this is not None:
+        _wait_for_threads_of(loop)
         for here in list(this.files.values()):
             here.end()
 

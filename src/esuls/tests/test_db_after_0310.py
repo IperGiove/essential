@@ -9,6 +9,7 @@ import os
 import sqlite3
 import threading
 import time
+import types
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import NewType
@@ -328,7 +329,7 @@ async def test_a_queued_save_that_fails_leaves_no_noise(db, monkeypatch):
     monkeypatch.setattr(db_cli, "_WRITE_LOCK_TIMEOUT", 0.05)
     said = []
     asyncio.get_running_loop().set_exception_handler(lambda loop, what: said.append(what))
-    another = object()
+    another = types.SimpleNamespace(loop=asyncio.get_running_loop())
     baton = _turn_of(db).baton
     assert baton.try_take(another)
     with pytest.raises(sa_exc.OperationalError, match="database is locked"):

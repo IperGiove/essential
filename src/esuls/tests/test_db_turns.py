@@ -21,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 from dataclasses import dataclass, field
 
 import pytest
@@ -789,10 +790,15 @@ def _ends(call) -> bool:
     return not thread.is_alive()
 
 
+def _a_lock():
+    """All the baton knows of a `_WriteLock`."""
+    return types.SimpleNamespace(loop=asyncio.get_running_loop())
+
+
 async def test_a_destroyed_wait_for_the_baton_does_not_stop_its_thread():
     """The thread waited for ever for the lock it had, and with it all the
     writes of the process."""
-    baton, holder, waiting = db_cli._Baton(), object(), object()
+    baton, holder, waiting = db_cli._Baton(), _a_lock(), _a_lock()
     assert baton.try_take(holder)
     wait = baton.take(waiting, 30)
     wait.send(None)                     # in the queue, asleep
@@ -808,7 +814,7 @@ async def test_a_destroyed_wait_for_the_baton_does_not_stop_its_thread():
 
 
 async def test_a_destroyed_holder_of_the_baton_does_not_stop_its_thread():
-    baton, holder = db_cli._Baton(), object()
+    baton, holder = db_cli._Baton(), _a_lock()
     assert baton.try_take(holder)
 
     def collected():
@@ -816,7 +822,7 @@ async def test_a_destroyed_holder_of_the_baton_does_not_stop_its_thread():
             baton.give(holder)
 
     assert _ends(collected)
-    assert baton.try_take(object())
+    assert baton.try_take(_a_lock())
 
 
 async def test_a_destroyed_wait_for_the_turn_lets_its_descriptor_go(db, other):

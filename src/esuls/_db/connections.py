@@ -1,6 +1,7 @@
 """A file's two engines, the writer and the readers, with their PRAGMAs; and a
 transaction's BEGIN, COMMIT and ROLLBACK on the raw connection.
 """
+import contextlib
 import re
 import sqlite3
 import warnings
@@ -15,7 +16,7 @@ from sqlalchemy.engine import URL, Connection, Engine
 from sqlalchemy.pool import StaticPool
 
 from .decimals import _register_decimal_sql
-from .errors import _LOST, _wrap_db_error
+from .errors import _LOST, _in_transaction, _wrap_db_error
 from .json_values import _json_text
 from .state import _db_state_guard, _refuse_if_open_in_the_parent
 
@@ -76,10 +77,15 @@ class _Writer:
     one; the point writes use it directly (`dbapi`). Under the write lock, both.
     """
     __slots__ = ("engine", "dialect", "synchronous", "durable", "shares_fsync", "marker",
-                 "_dbapi", "__weakref__")
+                 "_dbapi", "_warning", "__weakref__")
 
-    def __init__(self, engine: Engine, synchronous: str, marker: _EngineDisposalMarker) -> None:
-        self.engine = engine
+    def __init__(self, path: str, synchronous: str, marker: _EngineDisposalMarker) -> None:
+        self.engine = engine = create_engine(
+            _url(path),
+            poolclass=StaticPool,       # one underlying conn; write lock serialises
+            connect_args={"timeout": 30.0, "check_same_thread": False,
+                          "factory": _WriterConnection},
+        )
         self.dialect = engine.dialect
         self.synchronous = synchronous
         # Its commits must survive a power cut.
@@ -88,6 +94,8 @@ class _Writer:
         self.shares_fsync = False
         self.marker = marker
         self._dbapi: _WriterConnection | None = None
+        _listen_on_writer(self)
+        self._warning = _warn_if_not_disposed(engine, path, marker)
 
     def connect(self) -> Connection:
         return self.engine.connect()
@@ -109,6 +117,22 @@ class _Writer:
     def forget_dbapi(self) -> None:
         """It turned out closed (the engine was disposed)."""
         self._dbapi = None
+
+    def leave(self) -> None:
+        """To whom was writing on it, and does not run any more."""
+        self._warning.detach()
+        dbapi = self._dbapi
+        if dbapi is None:
+            return
+        if _in_transaction(dbapi):
+            logger.warning("an event loop ended in the middle of a write: rolled back")
+            dbapi.set_authorizer(None)              # a migration's, which refuses it
+            _rollback_quietly(dbapi)
+            return                      # open: a task destroyed later ends it once more
+        with contextlib.suppress(sqlite3.Error):
+            # The last connection to a file checkpoints it: this may be on a loop.
+            dbapi.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+            dbapi.close()
 
 
 def _dbapi_of(conn: Connection) -> sqlite3.Connection:
@@ -257,6 +281,19 @@ def _maybe_warn_undisposed_engine(db_path: str, marker: _EngineDisposalMarker) -
     )
 
 
+def _warn_if_not_disposed(
+    engine: Engine, path: str, marker: _EngineDisposalMarker,
+) -> weakref.finalize[Any, Any]:
+    # It takes the marker, not what holds it, so that it survives until then.
+    return weakref.finalize(engine, _maybe_warn_undisposed_engine, path, marker)
+
+
+def _url(path: str) -> URL:
+    """Built, not parsed: in "sqlite:///shop?1.db" the "?" starts the URL's
+    query, and shop?1.db and shop?2.db were both the file "shop"."""
+    return URL.create("sqlite", database=path)
+
+
 def _get_engines(file: _File) -> tuple[_Writer, Engine]:
     """The process-wide writer and readers' engine of the file. Dropped without
     `close()`, they give a `ResourceWarning`: a finalizer may run anywhere, so it
@@ -267,32 +304,21 @@ def _get_engines(file: _File) -> tuple[_Writer, Engine]:
     key = file.path
     _refuse_if_open_in_the_parent(key)
 
-    # Built, not parsed: in "sqlite:///shop?1.db" the "?" starts the URL's
-    # query, and shop?1.db and shop?2.db were both the file "shop".
-    url = URL.create("sqlite", database=key)
     synchronous = _synchronous_by_path.get(key, "NORMAL")
     marker = _EngineDisposalMarker()
-    writer = _Writer(create_engine(
-        url,
-        poolclass=StaticPool,           # one underlying conn; write lock serialises
-        connect_args={"timeout": 30.0, "check_same_thread": False,
-                      "factory": _WriterConnection},
-    ), synchronous, marker)
+    writer = _Writer(key, synchronous, marker)
     # No limit on the reader connections: a checkout happens on the event loop,
     # and would wait there for a free one. Past `pool_size` a connection is closed
     # when it is given back.
     reader = create_engine(
-        url,
+        _url(key),
         pool_size=4,
         max_overflow=-1,
         pool_recycle=3600,
         connect_args={"timeout": 30.0, "check_same_thread": False},
     )
-    _listen_on_writer(writer)
     _listen_on_reader(reader, synchronous, marker)
-    # They take the marker, not what holds it, so that it survives until then.
-    for engine in (writer.engine, reader):
-        weakref.finalize(engine, _maybe_warn_undisposed_engine, key, marker)
+    _warn_if_not_disposed(reader, key, marker)
 
     with _db_state_guard:
         # Another thread may have built the pair while we were: keep theirs and
@@ -305,6 +331,22 @@ def _get_engines(file: _File) -> tuple[_Writer, Engine]:
         file.opened.engines = (writer, reader)
         file.keep()
     return writer, reader
+
+
+def _replace_writer(file: _File) -> None:
+    """The loop that was writing has ended, with its threads. What it left halfway, a
+    task inside `transaction()` or a migration, still refers to the connection, and will
+    end its transaction and restore its settings when the garbage collector destroys it,
+    at any time: on a connection that nobody else uses."""
+    with _db_state_guard:
+        pair = file.opened.engines
+    if pair is None:
+        return
+    left, reader = pair
+    writer = _Writer(file.path, left.synchronous, left.marker)
+    with _db_state_guard:
+        file.opened.engines = (writer, reader)
+    left.leave()
 
 
 # PRAGMA synchronous per database FILE, as declared by `AsyncDB(synchronous=)`.
