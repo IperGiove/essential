@@ -451,6 +451,7 @@ async def test_a_checkpoint_io_error_counts_as_a_failed_fsync(tmp_path, monkeypa
         raise e
 
     monkeypatch.setattr(db_cli, "_checkpoint_file", _eio)
+    monkeypatch.setattr(db_cli, "_CHECKPOINT_FRAMES", 1)
     cp = db_cli._Checkpoints()
     await db_cli._run_checkpoint(cp, db._file)
     with pytest.raises(sa_exc.OperationalError, match="fsync"):
@@ -878,7 +879,7 @@ def test_a_fork_while_another_thread_holds_the_guard_does_not_hang_the_child():
 # ─── the disk's waits stay off the loop (L10, and the CI of 0.28.0) ─────
 
 
-async def test_the_checkpoint_starts_the_wal_over_itself(tmp_path):
+async def test_the_checkpoint_starts_the_wal_over_itself(tmp_path, monkeypatch):
     """After a checkpoint the next commit starts the WAL over and fsyncs its
     header: on the loop, 0.3-1.5 s on a CI runner's disk. The checkpoint's
     thread does it now, so the commits after it append to a WAL already
@@ -890,7 +891,9 @@ async def test_the_checkpoint_starts_the_wal_over_itself(tmp_path):
     key = str(path)
     before = db_cli._wal_salts_at(key, 1)
     cp = db_cli._Checkpoints()
-    await db_cli._run_checkpoint(cp, db._file)
+    with monkeypatch.context() as short:
+        short.setattr(db_cli, "_CHECKPOINT_FRAMES", 1)
+        await db_cli._run_checkpoint(cp, db._file)
     after = db_cli._wal_salts_at(key, 1)
     assert before is not None and after != before          # started over already
     assert cp.last == (after, 0)

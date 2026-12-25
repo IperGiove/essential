@@ -267,6 +267,9 @@ async def _run_checkpoint(cp: _Checkpoints, file: _File) -> None:
                 return                  # closed meanwhile, and `close()` checkpoints
             dbapi = lock.writer().dbapi
             await _begin_immediate(lock, dbapi, loop.time() + _WRITE_LOCK_TIMEOUT)
+            if _wal_salts_at(key, _CHECKPOINT_FRAMES) is None:
+                _rollback_quietly(dbapi)
+                return                  # another event loop or process has done it
             try:
                 fut = _in_own_thread(_checkpoint_and_end, key, dbapi)
             except BaseException:       # no thread to end the transaction

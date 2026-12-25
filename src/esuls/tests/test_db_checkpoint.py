@@ -304,6 +304,31 @@ async def test_the_wal_starts_over_with_another_process_writing(db, spy):
     )
 
 
+async def test_a_wal_emptied_while_waiting_for_the_file_is_left_alone(db, spy, monkeypatch):
+    """Every process and event loop that finds the WAL long queues for the file to
+    checkpoint it: with three processes, half of the checkpoints were for nothing."""
+    file = db._file
+    real, waited = db_cli._begin_immediate, []
+
+    async def _begin_immediate(lock, dbapi, deadline):
+        if not waited:
+            waited.append(True)
+            with contextlib.closing(sqlite3.connect(file.path, isolation_level=None)) as other:
+                other.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                other.execute("CREATE TABLE theirs (n)")        # the WAL starts over
+        await real(lock, dbapi, deadline)
+
+    monkeypatch.setattr(db_cli, "_after_commit", lambda file, writer: None)
+    async with db.transaction() as conn:
+        for i in range(200):
+            await db.save(_Row(name=f"{i}" * 1000), conn=conn, skip_errors=False)
+    assert db_cli._wal_salts_at(file.path, FRAMES) is not None
+    monkeypatch.setattr(db_cli, "_begin_immediate", _begin_immediate)
+    await db_cli._run_checkpoint(file.here().checkpoints, file)
+    assert waited and not spy.results
+    assert not file.here().lock.writer().dbapi.in_transaction
+
+
 async def test_an_old_snapshot_does_not_cause_a_checkpoint_per_write(db, spy):
     """A reader that stays open keeps the WAL from starting over: try again as it
     grows, not at every look — each try holds the write lock."""

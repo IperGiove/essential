@@ -321,8 +321,10 @@ def test_a_checkpoint_ends_although_its_loop_has_stopped(tmp_path, monkeypatch):
     async def _start():
         await db.save(_Row(id="a"), skip_errors=False)
         cp = db_cli._Checkpoints()
-        cp.task = asyncio.ensure_future(db_cli._run_checkpoint(cp, db._file))
-        await asyncio.sleep(0.03)
+        with monkeypatch.context() as short:
+            short.setattr(db_cli, "_CHECKPOINT_FRAMES", 1)
+            cp.task = asyncio.ensure_future(db_cli._run_checkpoint(cp, db._file))
+            await asyncio.sleep(0.03)
         return cp
 
     cp = loop.run_until_complete(_start())
