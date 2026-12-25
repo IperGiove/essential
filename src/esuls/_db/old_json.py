@@ -281,7 +281,7 @@ def _convert_old_json(conn: Connection, wanted: dict[tuple[str, str], tuple[str,
         native = _from_old_json(kind, sa_type, conn.dialect)
         left = 0
 
-        def _counted(value: Any) -> Any:
+        def _counted(value: Any, native: Callable[[Any], Any] = native) -> Any:
             nonlocal left
             new = native(value)
             left += new is value

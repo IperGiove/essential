@@ -421,8 +421,8 @@ def _class_number(cls: Any) -> int:
 
 def _index_owners(conn: Connection) -> dict[str, str]:
     """The table of each index in the file, by the index's name."""
-    return {name: table for name, table in conn.execute(text(
-        "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index'"))}
+    return dict(conn.execute(text(
+        "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index'")).tuples().all())
 
 
 def _clash_free_name(index: Index, table: str) -> str:
