@@ -274,6 +274,9 @@ class _TransactionConn(_AwaitableConn):
 
     @property
     def _conn(self) -> Connection:      # type: ignore[override]  # made on first use
+        if self.done:
+            # Also while the COMMIT runs in its thread: a write would be in it, or not.
+            raise sa_exc.ResourceClosedError("This Connection is closed")
         if self.busy and self._user != threading.get_ident():
             # `conn.commit()`, or anything else that cannot wait.
             raise sa_exc.InvalidRequestError(
@@ -281,9 +284,8 @@ class _TransactionConn(_AwaitableConn):
         if self._lost:
             raise sa_exc.ResourceClosedError(_LOST)
         if self._sa is None:
-            if self._dbapi is None:
-                raise sa_exc.ResourceClosedError("This Connection is closed")
             dbapi, self._dbapi = self._dbapi, None
+            assert dbapi is not None    # else `done`, or `_lost`
             dbapi.begun = True
             try:
                 conn = self.writer.connect()

@@ -84,6 +84,10 @@ On such a column `find(order_by="c", limit=10)` sorted the table on the event lo
 - `save_batch()` of a generator failed with an SQL syntax error (`near "ON"`), while
   `save_each()` took it. And a list the caller went on filling or emptying while the
   batch waited for the file was saved as it was by then, not as it was at the call.
+- **A write told failed and saved all the same**: one of another task of a
+  `transaction()`, begun while the block was ending, with `synchronous="FULL"` or a
+  slow disk. Tried again, it was there twice: 3,850 batches of 18,669 made so on
+  purpose. Refused now, before it writes.
 - `aggregate()` with a `group_by` column that has the name of an aggregate (`count`)
   says so, in place of SQLAlchemy's "Ambiguous column name"; a column given twice is
   taken once.
