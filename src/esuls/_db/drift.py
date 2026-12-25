@@ -23,7 +23,6 @@ from .tables import (
     _checks_in,
     _clash_free_name,
     _index_owners,
-    _or_null,
     _sql_literal,
     _sql_tokens,
 )
@@ -99,15 +98,17 @@ class _Drift(_Core[SchemaType]):
             (self.table_name,)).one()
         live = _checks_in(ddl)
         issues = []
+        # Each as declared, and as it is added where it is NULL for some rows.
+        ours = []
         for check in declared:
             sql = str(check.sqltext.compile(
                 dialect=conn.dialect, compile_kwargs={"literal_binds": True}))
-            tokens = _sql_tokens(sql)
-            if tokens in live or _or_null(tokens) in live:
+            ours.append((check, sql, f"({sql}) IS NOT FALSE"))
+        written = {_sql_tokens(form) for _, *forms in ours for form in forms}
+        others = [" ".join(tokens) for tokens in live if tokens not in written]
+        for check, sql, or_null in ours:
+            if _sql_tokens(sql) in live or _sql_tokens(or_null) in live:
                 continue
-            ours = [_sql_tokens(str(c.sqltext)) for c in declared]
-            others = [" ".join(t) for t in live
-                      if t not in ours and t not in [_or_null(o) for o in ours]]
             also = f" The table has CHECK ({'), CHECK ('.join(others)}) too." if others else ""
             if sqlite3.sqlite_version_info < (3, 53):
                 issues.append(
@@ -126,8 +127,7 @@ class _Drift(_Core[SchemaType]):
                         raise
                     # ADD CHECK refuses the rows for which it is NULL, that a
                     # CHECK made with the table accepts: `age >= 0` of no age.
-                    await _own_thread_to_the_end(
-                        conn.exec_driver_sql, f"{add}(({sql}) IS NOT FALSE)")
+                    await _own_thread_to_the_end(conn.exec_driver_sql, f"{add}({or_null})")
             except sa_exc.DBAPIError as e:
                 if not _in_transaction(dbapi):
                     raise

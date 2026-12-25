@@ -289,6 +289,24 @@ async def test_a_check_that_is_null_for_some_rows_is_added(tmp_path):
     await jobs.close()
 
 
+@adds_checks
+@pytest.mark.parametrize("check", [
+    "(age >= 0)", "((age >= 0))", "(age >= 0 AND age < 200)", "(age >= 0) AND (age < 200)",
+    "(status IN ('new', 'old'))", "age IS NOT FALSE", "(age >= 0) IS NOT FALSE",
+])
+async def test_a_check_null_for_some_rows_is_added_once_however_written(tmp_path, check):
+    """In parentheses of its own, it was added again at every start."""
+    @dataclass
+    class _Checked(_Job):
+        __table_constraints__ = (CheckConstraint(check),)
+
+    path = tmp_path / "j.db"
+    jobs = AsyncDB(path, "jobs", _Job)
+    await jobs.save(_Job(id="ageless"))
+    await jobs.close()
+    assert await _starts(path, _Checked, strict_schema=True) == [1, 1, 1]
+
+
 async def test_a_default_that_is_a_bare_word(tmp_path):
     raw = sqlite3.connect(tmp_path / "p.db")
     raw.execute("CREATE TABLE prices (id TEXT PRIMARY KEY, currency TEXT DEFAULT EUR)")

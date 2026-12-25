@@ -222,11 +222,6 @@ def _closes(tokens: Sequence[str], at: int) -> int:
     return len(tokens)
 
 
-def _or_null(tokens: Sequence[str]) -> tuple[str, ...]:
-    """A CHECK as `_ensure_checks` adds it to a table where it is NULL for some rows."""
-    return ("(", *tokens, ")", "is", "not", "false")
-
-
 def _checks_in(ddl: str) -> list[tuple[str, ...]]:
     """The CHECKs of a CREATE TABLE."""
     tokens = _sql_tokens(ddl)
