@@ -105,6 +105,18 @@ On such a column `find(order_by="c", limit=10)` sorted the table on the event lo
   says so, in place of SQLAlchemy's "Ambiguous column name"; a column given twice is
   taken once.
 
+### `esuls.db_cli` is made of parts
+
+The code is in `esuls._db`, a module for each concern; `esuls.db_cli` gives the same
+names. What a program could notice:
+
+- the log's messages come from `esuls._db.tables`, `esuls._db.drift` and so on: a loguru
+  `filter="esuls.db_cli"`, or `logger.disable("esuls.db_cli")`, misses them, the
+  warnings about the schema too. Use `esuls`;
+- `mock.patch("esuls.db_cli.utcnow")`, or of any other name there, does nothing: patch
+  it in its own module, `esuls._db.writing.utcnow`;
+- `from esuls.db_cli import *` gives the ten public names, not all of them.
+
 ## 0.32.0 — 2026-12-24
 
 ### Data loss since 0.28.0: tasks of one `transaction()` beside a long batch
