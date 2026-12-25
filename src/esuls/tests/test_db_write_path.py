@@ -15,6 +15,7 @@ second process would, without the cost of spawning one.
 """
 import asyncio
 import contextlib
+import contextvars
 import enum
 import sqlite3
 import subprocess
@@ -685,3 +686,30 @@ async def test_synchronous_cannot_change_once_the_file_is_open(tmp_path):
             AsyncDB(path, "b", _Durable, synchronous="FULL")
     finally:
         await first.close()
+
+
+# ─── what a batch saves ───────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("write", ["save_batch", "save_each"])
+@pytest.mark.parametrize("in_block", [False, True], ids=["alone", "conn="])
+async def test_a_batch_of_a_generator(db, write, in_block):
+    async with db.transaction() if in_block else contextlib.nullcontext() as conn:
+        given = {"conn": conn} if in_block else {}
+        assert await getattr(db, write)((_Row(id=str(n), n=n) for n in range(3)), **given) == 3
+        assert await getattr(db, write)(iter(()), **given) == 0
+    assert sorted(r.n for r in await db.find()) == [0, 1, 2]
+
+
+@pytest.mark.parametrize("write", ["save_batch", "save_each"])
+async def test_a_batch_is_what_the_list_held_at_the_call(db, write):
+    """It waits for the file here, and the caller goes on with its list."""
+    await db.count()
+    items = [_Row(id="a"), _Row(id="b")]
+    async with db.transaction():
+        saving = asyncio.create_task(getattr(db, write)(items), context=contextvars.Context())
+        await asyncio.sleep(0.01)
+        items.clear()
+        items.append(_Row(id="c"))
+    assert await saving == 2
+    assert sorted(r.id for r in await db.find()) == ["a", "b"]

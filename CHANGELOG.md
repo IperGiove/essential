@@ -59,6 +59,9 @@ On such a column `find(order_by="c", limit=10)` sorted the table on the event lo
   lost.
 - `save_batch(..., max_retries=0)` and `save_each(..., max_retries=0)` saved nothing and
   raised "exceptions must derive from BaseException". Now one attempt, as with 1.
+- `save_batch()` of a generator failed with an SQL syntax error (`near "ON"`), while
+  `save_each()` took it. And a list the caller went on filling or emptying while the
+  batch waited for the file was saved as it was by then, not as it was at the call.
 - `aggregate()` with a `group_by` column that has the name of an aggregate (`count`)
   says so, in place of SQLAlchemy's "Ambiguous column name"; a column given twice is
   taken once.

@@ -380,7 +380,7 @@ class _Writing(_Reading[SchemaType]):
 
     async def save_batch(
         self,
-        items: list[SchemaType],
+        items: Iterable[SchemaType],
         *,
         on_conflict: str | tuple[str, ...] | list[str] | None = None,
         max_retries: int = 3,
@@ -428,6 +428,8 @@ class _Writing(_Reading[SchemaType]):
                 f"{list(deprecated_kwargs)}"
             )
 
+        # Read more than once, and while the caller may go on with its own list.
+        items = list(items)
         if not items:
             return 0
         conflict_target = self._resolve_conflict_target(on_conflict)
@@ -457,7 +459,7 @@ class _Writing(_Reading[SchemaType]):
 
     async def save_each(
         self,
-        items: list[SchemaType],
+        items: Iterable[SchemaType],
         *,
         on_conflict: str | tuple[str, ...] | list[str] | None = None,
         max_retries: int = 3,
@@ -477,10 +479,10 @@ class _Writing(_Reading[SchemaType]):
         `conn` (optional) lets the caller run this inside their own open
         transaction — see `save()` for the semantics and caveats.
         """
+        items = list(items)             # as in `save_batch`
         if not items:
             return 0
         conflict_target = self._resolve_conflict_target(on_conflict)
-
         await self._before_sql(conn)
 
         def _loop(c: Connection) -> int:
