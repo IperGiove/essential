@@ -251,6 +251,9 @@ print(await db.list_migrations())
   the middle of a write is rolled back, and its connection closed, the next time
   the process uses esuls from another loop. Until then the file stays locked for
   other processes: end a loop with `asyncio.run()`, which cancels its tasks.
+  It turns a Ctrl-C into a cancellation too. With `loop.run_until_complete()`
+  Python raises it wherever the code is, and a lock of that loop may be left
+  held: do not go on with the loop, close it.
 - Inside `transaction()` every write to the same file goes through `conn=conn`.
   A write without it, from the block's own task, would wait for the block
   forever: it raises `RuntimeError` at once. A table used for the first time
@@ -377,8 +380,10 @@ print(await db.list_migrations())
   file are in use leaves them open, and the last one to close waits for the
   writes in flight, then closes them. Any event loop may close it: what the
   others keep of the file is closed too, and a loop that is inside a write is
-  waited for, up to 30 s. A write that another loop starts, or has queued,
-  meanwhile opens the file again: close once more after it.
+  waited for, up to 30 s. One that has stopped after a write, with a checkpoint
+  still to conclude, closes its connection when it goes on, or ends. A write
+  that another loop starts, or has queued, meanwhile opens the file again:
+  close once more after it.
 
 ### HTTP Request Client
 

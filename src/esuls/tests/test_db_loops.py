@@ -373,9 +373,9 @@ def test_a_loop_that_opens_another_file_meanwhile_leaves_nothing_of_this_one(
     assert took < 5 and not left
 
 
-def test_close_does_not_wait_for_a_checkpoint_that_is_over(temp_db, monkeypatch):
-    """The task that ran it gives the lock back when its loop runs again, which may be
-    never: 30 s."""
+@pytest.mark.parametrize("at", ["over", "waiting for its turn"])
+def test_close_does_not_wait_for_a_checkpoint_whose_loop_has_stopped(temp_db, monkeypatch, at):
+    """Its task gives the lock back when the loop runs again, which may be never: 30 s."""
     db = AsyncDB(temp_db, "items", TestItem)
     loop = asyncio.new_event_loop()
     begun, go, ended = (threading.Event() for _ in range(3))
@@ -389,24 +389,64 @@ def test_close_does_not_wait_for_a_checkpoint_that_is_over(temp_db, monkeypatch)
         finally:
             ended.set()
     monkeypatch.setattr(db_cli, "_checkpoint_and_end", _slow)
+    another = sqlite3.connect(temp_db, isolation_level=None)
 
     async def _save():
         await db.save(TestItem(name="a", value=0), skip_errors=False)
+        if at != "over":
+            another.execute("BEGIN IMMEDIATE")
         with monkeypatch.context() as short:
             short.setattr(db_cli, "_CHECKPOINT_FRAMES", 1)
             started.append(asyncio.ensure_future(db_cli._run_checkpoint(db._file)))
-            await asyncio.to_thread(begun.wait, 10)
+            await asyncio.to_thread(begun.wait, 10 if at == "over" else 0.05)
     started = []
     loop.run_until_complete(_save())
     go.set()
-    assert ended.wait(10) and not started[0].done()
+    assert ended.wait(10) is True if at == "over" else not begun.is_set()
+    another.close()
+    assert not started[0].done()
     t0 = time.monotonic()
     asyncio.run(db.close())
-    assert time.monotonic() - t0 < 5 and not _open_files(temp_db)
-    # And the loop can go on.
+    assert time.monotonic() - t0 < 5
+    # The loop goes on, and lets go of the file as it was.
     assert loop.run_until_complete(db.save(TestItem(name="next", value=0), skip_errors=False))
     loop.run_until_complete(db.close())
+    assert not _open_files(temp_db)
     loop.close()
+    assert _names(temp_db) == {"a", "next"}
+
+
+async def test_a_ctrl_c_as_a_thread_starts_waits_for_its_work(monkeypatch):
+    """The checkpoint's went on, on a connection that its task had given back."""
+    real, over = db_cli._OwnThread.start, []
+
+    def _start(thread):
+        real(thread)
+        raise KeyboardInterrupt
+    monkeypatch.setattr(db_cli._OwnThread, "start", _start)
+
+    def _work():
+        time.sleep(0.05)
+        over.append(True)
+    began = 0
+    for _ in range(5):
+        with pytest.raises(KeyboardInterrupt):
+            db_cli._in_own_thread(_work)
+        began = len(over)
+        await asyncio.sleep(0.1)
+        assert len(over) == began       # or it never begins
+
+
+async def test_a_mutex_replaced_while_another_loop_lets_go(temp_db, monkeypatch):
+    """`close()` failed at the end of it, and did all of it again on the event loop."""
+    async with AsyncDB(temp_db, "items", TestItem) as db:
+        await db.save(TestItem(name="a", value=0), skip_errors=False)
+        here = db._file.here()
+
+        def _replaced(there):
+            there.lock.mutex = threading.RLock()
+        monkeypatch.setattr(db_cli._InLoop, "drop_read_conn_if_shut", _replaced)
+        assert here.close_if_shut()
 
 
 def test_a_ctrl_c_that_leaves_the_mutex_held_blocks_nobody(temp_db, monkeypatch):

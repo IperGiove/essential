@@ -130,15 +130,16 @@ class _InLoop:
 
     def close_if_shut(self) -> bool:
         """From any thread, after another loop has closed the file. False: the loop is
-        using a connection. Or a Ctrl-C came just as it took the mutex, before the `with`
-        that gives it back: it is held for good, and not to be waited for."""
-        if not self.lock.mutex.acquire(timeout=0.1):
-            return False
+        using a connection. One that has stopped is not: a Ctrl-C came just as it took
+        the mutex, before the `with` that gives it back, and it is held for good."""
+        mutex = self.lock.mutex         # `free_mutex` may change it
+        if not mutex.acquire(timeout=0.1):
+            return not self.lock.loop.is_running()
         try:
             self.drop_read_conn_if_shut()
             self.lock.close_if_shut()
         finally:
-            self.lock.mutex.release()
+            mutex.release()
         return True
 
     def end(self) -> None:
@@ -224,16 +225,19 @@ class _File:
             with _db_state_guard:
                 others = [
                     kept.files.get(self) for other, kept in _loops.items() if other is not loop]
-            busy = False
+            busy, resting = False, set()
             for there in others:
-                if there is not None and not there.close_if_shut():
-                    busy = True
+                if there is not None:
+                    if not there.close_if_shut():
+                        busy = True
+                    resting.add(there.lock.resting())
             with was.no_writers:
                 while was.spare:
                     was.spare.pop().close()
-                # A loop closed or stopped in the middle of a write wakes nobody.
-                if was.no_writers.wait_for(lambda: not was.writers, 0.1) and not busy:
+                if was.writers <= resting and not busy:
                     return
+                # A loop closed or stopped in the middle of a write wakes nobody.
+                was.no_writers.wait(0.1)
             if monotonic() > deadline:
                 logger.warning(f"{self.path} closed, but another event loop still writes to it")
                 return

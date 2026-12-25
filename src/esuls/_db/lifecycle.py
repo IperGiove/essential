@@ -196,12 +196,12 @@ class _Lifecycle(_Schema[SchemaType]):
                 raw.close()
 
         try:
-            fut = asyncio.ensure_future(asyncio.to_thread(_teardown))
-            if await _wait_out(fut):
-                raise asyncio.CancelledError()
-            return fut.result()
+            fut = loop.run_in_executor(None, _teardown)
         except RuntimeError:
             return _teardown()          # interpreter exiting (atexit): no new threads
+        if await _wait_out(fut):
+            raise asyncio.CancelledError()
+        return fut.result()
 
     async def checkpoint(self, mode: str = "PASSIVE") -> tuple[int, int, int]:
         """Run `PRAGMA wal_checkpoint(<mode>)`. Returns (busy, log, checkpointed).

@@ -189,12 +189,21 @@ def _in_own_thread[T](fn: Callable[..., T], *args: Any) -> asyncio.Future:
     done: concurrent.futures.Future = concurrent.futures.Future()
 
     def _run() -> None:
+        if not done.set_running_or_notify_cancel():
+            return
         try:
             done.set_result(fn(*args))
         except BaseException as e:
             done.set_exception(e)
 
-    _OwnThread(asyncio.get_running_loop(), _run).start()
+    try:
+        _OwnThread(asyncio.get_running_loop(), _run).start()
+    except BaseException:
+        # A Ctrl-C, in `start()`: the thread may be there all the same, at work on a
+        # connection that the caller now gives back.
+        if not done.cancel():
+            concurrent.futures.wait((done,))
+        raise
     return asyncio.wrap_future(done)
 
 

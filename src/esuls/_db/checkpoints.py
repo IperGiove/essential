@@ -12,7 +12,7 @@ from loguru import logger
 from .connections import _CHECKPOINT_FRAMES, _WRITE_LOCK_TIMEOUT, _rollback_quietly, _Writer
 from .errors import _io_error
 from .fsync import _SLOW_DISK, _fsync_wal, _note_fsync_time
-from .locks import _begin_immediate, _WriteLock
+from .locks import _begin_immediate
 from .threads import _in_own_thread, _wait_out
 
 if TYPE_CHECKING:
@@ -201,9 +201,7 @@ def _checkpoint_file(
     return salts, max(pages, 0)
 
 
-def _checkpoint_and_end(
-    path: str, writer: sqlite3.Connection, lock: _WriteLock,
-) -> tuple[bytes | None, int]:
+def _checkpoint_and_end(path: str, writer: sqlite3.Connection) -> tuple[bytes | None, int]:
     """`_checkpoint_file`, then the end of the writer's empty transaction, in
     this same thread. The loop may have stopped: a synchronous program goes from
     one `run_until_complete(db.save())` to the next, and the save that started
@@ -213,7 +211,6 @@ def _checkpoint_and_end(
         return _checkpoint_file(path, writer)
     finally:
         _rollback_quietly(writer)
-        lock.idle = True
 
 
 def _restart_wal(dbapi: sqlite3.Connection) -> bool:
@@ -265,7 +262,7 @@ async def _run_checkpoint(file: _File) -> None:
                 _rollback_quietly(dbapi)
                 return                  # another event loop or process has done it
             try:
-                fut = _in_own_thread(_checkpoint_and_end, key, dbapi, lock)
+                fut = _in_own_thread(_checkpoint_and_end, key, dbapi)
             except BaseException:       # no thread to end the transaction
                 _rollback_quietly(dbapi)
                 raise
