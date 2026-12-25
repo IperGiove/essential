@@ -112,7 +112,10 @@ class _InLoop:
 
     def holds_nothing(self) -> bool:
         """Whether the loop can forget it: what it keeps open, only this one closes."""
-        return self.read_conn is None and not self.lock.connected and not self.in_use()
+        return not self.connected() and not self.in_use()
+
+    def connected(self) -> bool:
+        return self.lock.connected or self.read_conn is not None
 
     def drop_read_conn(self) -> None:
         with self.lock.mutex:
@@ -225,16 +228,14 @@ class _File:
             with _db_state_guard:
                 others = [
                     kept.files.get(self) for other, kept in _loops.items() if other is not loop]
-            busy, resting = False, set()
+            busy = False
             for there in others:
-                if there is not None:
-                    if not there.close_if_shut():
-                        busy = True
-                    resting.add(there.lock.resting())
+                if there is not None and not there.close_if_shut():
+                    busy = True
             with was.no_writers:
                 while was.spare:
                     was.spare.pop().close()
-                if was.writers <= resting and not busy:
+                if not was.writers and not busy:
                     return
                 # A loop closed or stopped in the middle of a write wakes nobody.
                 was.no_writers.wait(0.1)

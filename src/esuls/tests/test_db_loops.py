@@ -373,9 +373,9 @@ def test_a_loop_that_opens_another_file_meanwhile_leaves_nothing_of_this_one(
     assert took < 5 and not left
 
 
-@pytest.mark.parametrize("at", ["over", "waiting for its turn"])
-def test_close_does_not_wait_for_a_checkpoint_whose_loop_has_stopped(temp_db, monkeypatch, at):
-    """Its task gives the lock back when the loop runs again, which may be never: 30 s."""
+def test_close_does_not_wait_for_a_checkpoint_whose_loop_has_stopped(temp_db, monkeypatch):
+    """Its task gives the lock back when the loop runs again, which may be never: 30 s.
+    Nor does it leave the connection open: a child forked then lost what it saved."""
     db = AsyncDB(temp_db, "items", TestItem)
     loop = asyncio.new_event_loop()
     begun, go, ended = (threading.Event() for _ in range(3))
@@ -389,31 +389,69 @@ def test_close_does_not_wait_for_a_checkpoint_whose_loop_has_stopped(temp_db, mo
         finally:
             ended.set()
     monkeypatch.setattr(db_cli, "_checkpoint_and_end", _slow)
-    another = sqlite3.connect(temp_db, isolation_level=None)
 
     async def _save():
         await db.save(TestItem(name="a", value=0), skip_errors=False)
-        if at != "over":
-            another.execute("BEGIN IMMEDIATE")
         with monkeypatch.context() as short:
             short.setattr(db_cli, "_CHECKPOINT_FRAMES", 1)
             started.append(asyncio.ensure_future(db_cli._run_checkpoint(db._file)))
-            await asyncio.to_thread(begun.wait, 10 if at == "over" else 0.05)
+            await asyncio.to_thread(begun.wait, 10)
     started = []
     loop.run_until_complete(_save())
     go.set()
-    assert ended.wait(10) is True if at == "over" else not begun.is_set()
-    another.close()
+    assert ended.wait(10)
     assert not started[0].done()
     t0 = time.monotonic()
     asyncio.run(db.close())
     assert time.monotonic() - t0 < 5
+    assert not _open_files(temp_db)
     # The loop goes on, and lets go of the file as it was.
     assert loop.run_until_complete(db.save(TestItem(name="next", value=0), skip_errors=False))
     loop.run_until_complete(db.close())
     assert not _open_files(temp_db)
     loop.close()
     assert _names(temp_db) == {"a", "next"}
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")       # a fork, with threads
+@linux
+def test_a_child_refuses_a_file_that_close_could_not_close(temp_db, monkeypatch):
+    """A loop stopped as its write waited: `close()` gives up on it with a warning, and
+    the child, that saw a file closed, lost rows it had been told were saved."""
+    monkeypatch.setattr(db_cli, "_WRITE_LOCK_TIMEOUT", 0.3)
+    db = AsyncDB(temp_db, "items", TestItem)
+    loop = asyncio.new_event_loop()
+    loop.run_until_complete(db.save(TestItem(name="a", value=0), skip_errors=False))
+    another = sqlite3.connect(temp_db, isolation_level=None)
+
+    async def _stop_as_it_waits():
+        another.execute("BEGIN IMMEDIATE")
+        kept.append(asyncio.ensure_future(db.save(TestItem(name="late", value=0))))
+        await _until(db._file.here().lock.locked)
+    kept = []
+    loop.run_until_complete(_stop_as_it_waits())
+    another.close()
+    asyncio.run(db.close())
+    assert _open_files(temp_db)
+    ours, childs = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            asyncio.run(db.save(TestItem(name="child", value=0), skip_errors=False))
+            os.write(childs, b"saved")
+        except BaseException as e:
+            os.write(childs, type(e).__name__.encode())
+        finally:
+            os._exit(0)
+    os.waitpid(pid, 0)
+    os.close(childs)
+    with open(ours) as answer:
+        assert answer.read() == "RuntimeError"
+    kept[0].cancel()
+    loop.run_until_complete(asyncio.wait(kept))
+    loop.run_until_complete(db.close())
+    loop.close()
+    assert not _open_files(temp_db)
 
 
 async def test_a_ctrl_c_as_a_thread_starts_waits_for_its_work(monkeypatch):

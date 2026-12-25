@@ -30,6 +30,10 @@ def _forget_the_parents_connections() -> None:
     _db_state_guard._at_fork_reinit()           # type: ignore[attr-defined]
     with _db_state_guard:
         files = list(_files.values())
+        # Also by a loop that `close()` waited for in vain.
+        connected = {
+            file for this in _loops.values() for file, here in this.files.items()
+            if here.connected()}
         _inherited_at_fork.append((
             [file.opened for file in files], list(_loops.values()),
         ))
@@ -37,7 +41,7 @@ def _forget_the_parents_connections() -> None:
         _kept.clear()
     for file in files:
         was = file.opened
-        if was.reader is not None:
+        if was.reader is not None or file in connected:
             _open_in_the_parent.add(file.path)
         was.wal_fd.drop()               # the child's copy of the parent's
         file.opened, file.fsync_failed = _Opened(file.path), None

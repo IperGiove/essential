@@ -380,10 +380,9 @@ print(await db.list_migrations())
   file are in use leaves them open, and the last one to close waits for the
   writes in flight, then closes them. Any event loop may close it: what the
   others keep of the file is closed too, and a loop that is inside a write is
-  waited for, up to 30 s. One that has stopped after a write, with a checkpoint
-  still to conclude, closes its connection when it goes on, or ends. A write
-  that another loop starts, or has queued, meanwhile opens the file again:
-  close once more after it.
+  waited for, up to 30 s; past them a warning says that the file is still open,
+  and a child forked then refuses it. A write that another loop starts, or has
+  queued, meanwhile opens the file again: close once more after it.
 
 ### HTTP Request Client
 

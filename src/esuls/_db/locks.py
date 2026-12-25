@@ -22,7 +22,7 @@ from .connections import (
 )
 from .errors import _in_transaction, _is_sqlite_busy, _is_stale_connection, _wrap_db_error
 from .fsync import _timed_fsync
-from .state import _forget_closed_loops, _migrating
+from .state import _forget_closed_loops, _migrating, _this_loop
 from .threads import _own_thread_to_the_end, _WriterThread
 from .turns import _AGAIN, _WAIT, _Turn
 
@@ -102,7 +102,7 @@ class _WriteLock(asyncio.Lock):
         with self.mutex:
             if self._writer is None or self._writer.opened.shut:
                 self._let_go()
-                self.file.here()        # known again to a `close()` in another loop
+                _this_loop().files[self.file] = self.here      # for `close()` to find
                 self._writer = _writer_of(self.file)
             return self._writer
 
@@ -125,17 +125,27 @@ class _WriteLock(asyncio.Lock):
         """From any thread, after another loop has closed the file. Whoever is writing
         does it at the end (`release`)."""
         with self.mutex:
-            if self._writer is not None and self._writer.opened.shut and not self.locked():
+            # In this order: under the lock a checkpoint's thread may take it away.
+            if (not self.locked() and self._writer is not None
+                    and self._writer.opened.shut):
                 self.close()
 
-    def resting(self) -> _Writer | None:
-        """From any thread: the connection, if the loop has stopped with nothing halfway
-        on it, as after a write that started a checkpoint. Not to be waited for: the loop
-        may never run again. Nor to be closed, as it may: `release()` will, or its end."""
-        writer = self._writer
-        if writer is None or self.loop.is_running() or _in_transaction(writer.dbapi):
-            return None
-        return writer
+    def hand_over(self) -> None:
+        """From the thread of a checkpoint, when it is over: the connection goes to
+        whoever writes next, or is closed if the file is. The task that has the lock, and
+        waits for this thread, gives it back when its loop runs again, which may be never:
+        `close()` in another loop would wait for it."""
+        writer, self._writer = self._writer, None
+        # The turn, first: `close()` waits for the writer. It may be coming just now, on
+        # the loop (`_Turn._arrived`). Not for ever: see `free_mutex`.
+        ours = self.mutex.acquire(timeout=1)
+        try:
+            self._let_go()
+        finally:
+            if ours:
+                self.mutex.release()
+            if writer is not None and not writer.leave_to_the_next():
+                writer.close()
 
     def free_mutex(self) -> None:
         """Of a loop that has ended: a Ctrl-C may have left it held (`close_if_shut` of
