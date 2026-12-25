@@ -41,10 +41,8 @@ class _Lifecycle(_Schema[SchemaType]):
     async def _ensure_engines(self) -> tuple[_Writer, Engine]:
         """Get/create the (writer, reader) pair; run schema init if needed.
 
-        Every call starts here, and here the loop gets a step every
-        `_YIELD_EVERY`: point reads and writes run inline without awaiting
-        anything, so `for x in xs: await db.save(x)` held the loop for as long
-        as the list lasted, 1.5 s for 20,000.
+        Here the loop gets a step every `_YIELD_EVERY`: point reads and writes await
+        nothing, so `for x in xs: await db.save(x)` would hold it to the end.
         """
         now = monotonic()
         if now - _yielded.t > _YIELD_EVERY:
@@ -80,29 +78,16 @@ class _Lifecycle(_Schema[SchemaType]):
     async def close(self) -> None:
         """Let the file go; the last AsyncDB on it also closes its connections.
 
-        The connections are one per FILE, shared by every AsyncDB on it, so
-        closing one instance while another is in use leaves them alone: a
-        request doing `async with AsyncDB(...)` must not dispose the writer
-        under another instance's transaction or batch. Instances never closed
-        count as in use until they are garbage collected.
+        They are one per FILE: closed by one instance, they would go from under the
+        others' transactions. Instances never closed count as in use until they are
+        garbage collected.
 
-        The last one runs PRAGMA optimize + checkpoint, then disposes both
-        engines. First it lets the writes in flight end: point writes still
-        queued on this loop are committed, a checkpoint under way is waited
-        for, and the write lock is taken, so no transaction, batch or other
-        event loop is writing; then the fsyncs durable commits are waiting for
-        are run. The rest runs in a thread: it fsyncs, and it can wait for
-        another process inside SQLite. Closing inside this AsyncDB's own
-        write `transaction()` would wait for the block to end, so it fails.
+        The last one lets the writes in flight end first: those queued, a checkpoint
+        under way, any transaction, the fsyncs waited for. Then, in a thread, PRAGMA
+        optimize and a checkpoint. Inside this AsyncDB's own write `transaction()` it
+        would wait for the block to end, so it fails.
 
-        Idempotent — a second call is a no-op. The `initialized` flag is
-        cleared too so the next operation re-runs schema init against fresh
-        engines.
-
-        Flips each engine's `_EngineDisposalMarker.disposed` flag BEFORE
-        calling `dispose()` so the GC finalizer, when it later fires,
-        recognises this as a clean teardown and does NOT emit the
-        "engine GC'd without close" `ResourceWarning`.
+        A second call does nothing. The next operation opens the file again.
         """
         file, key = self._file, self._path_str
         here = file.here()
@@ -147,9 +132,8 @@ class _Lifecycle(_Schema[SchemaType]):
             if was.engines is not None and await self._dispose(was, *was.engines):
                 file.fsync_failed = None
             elif was.engines is not None and file.fsync_failed is not None:
-                # A reader of another process: what the failed fsync may have
-                # lost is still only in the -wal, and the writes confirmed
-                # after reopening went with it.
+                # A reader of another process: what the failed fsync may have lost is
+                # still only in the -wal, and would be read back on reopening.
                 logger.error(
                     f"{key} closed after an fsync failed, but another process reads it "
                     f"and its -wal could not be emptied: no write will be confirmed as "
@@ -178,24 +162,15 @@ class _Lifecycle(_Schema[SchemaType]):
                     engine.dispose()
                 except Exception:
                     pass
-            # The checkpoint runs LAST, on a connection of its own, because
-            # `wal_checkpoint(TRUNCATE)` needs every other connection to the
-            # file closed — and both pools were still holding theirs. It has
-            # been failing this whole time, logging "database table is locked"
-            # at DEBUG (i.e. nowhere) and leaving the -wal file to carry across
-            # restarts instead of folding back into the database. Cheap to do
-            # right, invisible when wrong.
-            #
-            # PRAGMA optimize runs there too, in autocommit: on the writer it
-            # ran inside a BEGIN IMMEDIATE that was then rolled back, and the
-            # statistics it computed never reached the file. A fresh connection
-            # has run no queries, hence 0x10002: look at every table.
-            # `mode=rw`: a file deleted meanwhile is not created again, empty.
+            # On a connection of its own, the others closed: TRUNCATE needs that.
+            # PRAGMA optimize too: on the writer it would run in a transaction,
+            # rolled back with its statistics. A new connection has run no queries,
+            # hence 0x10002: look at every table. `mode=rw`: a file deleted
+            # meanwhile is not created again, empty.
             uri = "file:" + urllib.parse.quote(self._path_str) + "?mode=rw"
             try:
-                # A reader keeps the WAL from being emptied: a stream() left open
-                # made close() wait 5 s for nothing. It matters after an fsync
-                # failed (`_File.fsync_failed`).
+                # A reader keeps the WAL from being emptied, perhaps for long (a stream()
+                # left open). Worth waiting for after an fsync failed (`_File.fsync_failed`).
                 patience = 5.0 if self._file.fsync_failed is not None else 1.0
                 raw = sqlite3.connect(uri, uri=True, timeout=patience)
             except sqlite3.Error as e:
@@ -212,10 +187,9 @@ class _Lifecycle(_Schema[SchemaType]):
                 except sqlite3.Error as e:
                     logger.debug(f"close(): PRAGMA optimize skipped: {e}")
                 if not _has_wal_reset_bug(sqlite3.sqlite_version_info):
-                    # SQLite waits for the readers with the write lock in hand:
-                    # every writer waited for a stream() of another process.
-                    # So it does not wait, and is asked again. (An older one,
-                    # that finds a writer, would run beside it: see there.)
+                    # With a timeout SQLite waits for the readers holding the write
+                    # lock, and every writer with it. So it does not wait, and is
+                    # asked again.
                     raw.execute("PRAGMA busy_timeout=0")
                     until = monotonic() + (patience if patience > 1 else 0.1)
                     while monotonic() < until:
@@ -241,17 +215,14 @@ class _Lifecycle(_Schema[SchemaType]):
     async def checkpoint(self, mode: str = "PASSIVE") -> tuple[int, int, int]:
         """Run `PRAGMA wal_checkpoint(<mode>)`. Returns (busy, log, checkpointed).
 
-        It queues for the file's write lock like a write, for up to 30 s, and
-        writers wait while it runs. Beside them, a commit at the wrong instant
-        lost committed rows on SQLite up to 3.51.2 (see `_CHECKPOINT_FRAMES`);
-        and one asked for while the background checkpoint ran did nothing
-        (busy=1). Inside a `transaction()` of its own the lock is already held.
+        It queues for the file's write lock like a write, for up to 30 s, and writers
+        wait while it runs: beside them, SQLite up to 3.51.2 could lose committed rows
+        (see `_CHECKPOINT_FRAMES`). Inside a `transaction()` of its own the lock is
+        already held.
 
-        On a connection of its own, as SQLite refuses a checkpoint inside a
-        write transaction ("database table is locked"): PASSIVE runs beside an
-        empty one on the writer. The other modes take SQLite's write lock by
-        themselves, before they look at the WAL, so there only this process's
-        writers are kept out here.
+        On a connection of its own: SQLite refuses a checkpoint inside a write
+        transaction. PASSIVE runs beside an empty one on the writer; the other modes
+        take SQLite's write lock by themselves.
         """
         if mode not in ("PASSIVE", "FULL", "RESTART", "TRUNCATE"):
             raise ValueError(f"Invalid checkpoint mode: {mode!r}")
@@ -288,18 +259,10 @@ class _Lifecycle(_Schema[SchemaType]):
             await self._ready_on(conn)
 
     async def list_migrations(self) -> list[dict[str, Any]]:
-        """List all migrations next to this db with their applied status.
+        """The migrations next to this db: `{version, description, source, applied}`.
 
-        Returns a list of dicts: ``{version, description, source, applied}``.
-        Because the AsyncDB constructor (well, first-use of any method)
-        applies any pending migrations automatically, in normal usage
-        every entry comes back ``applied=True``. The method is most
-        useful right after writing a new migration to verify it was
-        picked up — or in a health-check endpoint that wants to log
-        which schema version is live.
-
-        For pre-apply discovery (e.g. CI dry-runs), call the
-        module-level `discover_migrations(path)` instead.
+        The pending ones are applied at first use, so here they are normally all
+        applied. To look at the files alone: `discover_migrations(path)`.
         """
         if not self.migrations_dir.is_dir():
             return []

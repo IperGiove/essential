@@ -116,27 +116,18 @@ class _Core(Generic[SchemaType]):
         synchronous: str | None = None,
     ) -> None:
         """
-        `strict_schema=True` promotes schema-drift warnings (type mismatch
-        between dataclass and DB, NOT NULL violated by retrofit, orphan
-        columns in the DB) into `RuntimeError`. Default is to log a
-        warning and proceed — useful for dev/iteration but a footgun in
-        prod, hence the opt-in strict mode.
+        `strict_schema=True` raises `RuntimeError` where the table differs from the
+        dataclass (a type, a NOT NULL that could not be added, a column no longer
+        declared) instead of logging a warning.
 
-        `synchronous` sets SQLite's `PRAGMA synchronous` for the FILE:
-        `"NORMAL"` (the default) or `"FULL"`. Both keep the database
-        consistent; they differ on a power cut or an OS crash, where NORMAL
-        can lose the last transactions it had already reported committed
-        and FULL cannot: a write returns only once it is on disk. On a WAL
-        file (the default) the commits do not fsync one by one: each caller
-        waits for an fsync of the WAL, run in a thread after the write lock
-        is released and shared by every commit that finished before it, so
-        the disk's cost is paid per group, not per write — measured with 64
-        concurrent tasks, durable transactions went from ~220/s to ~2,100/s.
-        For the length of that fsync a reader may already see a commit that
-        is not on disk yet. Every AsyncDB on the same file shares its
-        connections, so
-        their declarations must agree and must precede the file's first use;
-        `None` takes whatever the file was declared with.
+        `synchronous` sets SQLite's `PRAGMA synchronous` for the FILE. Both modes
+        keep the database consistent. In a power cut or a crash of the system
+        `"NORMAL"`, the default, can lose the last transactions already confirmed;
+        `"FULL"` cannot: a write returns once it is on disk. The writes under way
+        share one fsync, so the disk is waited for once per group.
+
+        Every AsyncDB on a file shares its connections: their declarations must
+        agree, and come before its first use. `None` takes what the file has.
         """
         if not is_dataclass(schema_class):
             raise TypeError(f"Schema must be a dataclass, got {schema_class}")
@@ -152,11 +143,7 @@ class _Core(Generic[SchemaType]):
         self.strict_schema = strict_schema
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
-        # Migrations convention: `./migrations/` next to the db file.
-        # Probed on every `_init_or_migrate_schema`; an absent or empty
-        # directory is silently a no-op (so callers without migrations
-        # pay no cost). Per-instance attribute so users can override it
-        # for testing without monkeypatching constants.
+        # Looked at before each first use; an absent or empty folder is no error.
         self.migrations_dir: Path = self.db_path.parent / "migrations"
 
         # Validate field identifiers up front so a bad schema fails at
@@ -181,9 +168,8 @@ class _Core(Generic[SchemaType]):
         self._composite_conflict_targets: set[frozenset[str]] = {
             frozenset(cols) for cols in unique_together
         }
-        # Of the class, not of its name: a second `Order` from another module,
-        # or the same with strict_schema, found the table "ready" and was never
-        # checked against it.
+        # Of the class, not of its name: another `Order`, from another module, is to
+        # be checked against the table too, and so is the same one with strict_schema.
         self._db_key = (self.table_name, _class_number(schema_class), strict_schema)
 
         # Build the SQLA Table synchronously — pure-Python, no I/O. The
@@ -192,10 +178,7 @@ class _Core(Generic[SchemaType]):
         self._metadata, self._table = _shared_table(
             self._file, self.table_name, schema_class
         )
-        # Engines + schema flag cached on the instance: every call used to walk
-        # a WeakKeyDictionary keyed on the running loop and a dict keyed on the
-        # path just to reach them, and at 4 microseconds of actual query that
-        # bookkeeping is not a rounding error.
+        # Kept here: reaching them through the file's registry cost as much as a query.
         self._engines: tuple[_Writer, Engine] | None = None
         self._schema_ready = False
         # The background rewrite of dates stored in another zone, if started.
@@ -211,8 +194,8 @@ class _Core(Generic[SchemaType]):
                 f"parameter of find()/aggregate()/stream(), which takes the keyword: "
                 f"filter them as {shadowed[0]}__eq=..."
             )
-        # created_at / updated_at are set by esuls only when they are dates: a
-        # schema with `updated_at: float` failed every save.
+        # created_at / updated_at are set by esuls only when they are dates: a schema
+        # may have an `updated_at: float` of its own.
         self._stamps_created, self._stamps_updated = (
             isinstance(getattr(self._table.c.get(n), "type", None), _UTCDateTimeDecorator)
             for n in ("created_at", "updated_at")

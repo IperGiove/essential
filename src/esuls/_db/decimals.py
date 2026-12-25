@@ -18,19 +18,12 @@ from .values import _FromJSONText, _is_clause, _read_old_json, _unquoted
 
 # ─── Decimal: stored as text, compared and computed as numbers ───────────
 #
-# A Decimal is stored as its text, the only lossless form SQLite has. Text is
-# also how SQLite compared it, though: "9.50" > "50", "-5" < "-20", an ORDER BY
-# that put 1E+3 between 2 and 100.25, `delete_many(amount__lt=5)` that deleted
-# 7 rows of 8. `col("amount") + 5` was a concatenation (100 + 5 = 1005) and
-# SUM/AVG went through floating point.
-#
-# The stored text stays as it is, readable and writable by anything. What
-# changes is what esuls asks SQLite: comparisons, ORDER BY, GROUP BY, MIN and
-# MAX on a Decimal column use the collation `esuls_decimal`, which compares the
-# numbers; + - * / and SUM/AVG call functions that compute in Decimal. Both are
-# registered on every connection esuls opens (`_on_connect`). An index on
-# the column is BINARY and cannot serve these comparisons: a filter on a
-# Decimal column scans, and runs in a thread like any scan (`_bounded`).
+# Text is the only lossless form SQLite has for a Decimal, but it compares as text:
+# "9.50" > "50". So comparisons, ORDER BY, GROUP BY, MIN and MAX on a Decimal column
+# use the collation `esuls_decimal`, which compares the numbers, and + - * /, SUM and
+# AVG call functions that compute in Decimal: registered on every connection esuls
+# opens (`_on_connect`). An index on the column is BINARY and cannot serve these
+# comparisons: a filter on it scans, in a thread like any scan (`_bounded`).
 
 _DEC_COLLATION = "esuls_decimal"
 
@@ -193,13 +186,8 @@ def _decimal_ordered(expr: ColumnElement[Any]) -> ColumnElement:
 
 
 class _DecimalDecorator(TypeDecorator):
-    """Lossless Decimal roundtrip via TEXT storage, compared as a number.
-
-    SQLite's NUMERIC affinity coerces high-precision decimals through
-    `float`, losing digits past ~15-17. Storing the Decimal as its string
-    representation in a TEXT column preserves arbitrary precision; the
-    comparator below makes SQL compare and compute it as a number.
-    """
+    """A Decimal in a TEXT column, compared as a number: the NUMERIC affinity would
+    pass it through a float, 15-17 digits."""
     impl = Text
     cache_ok = True
 

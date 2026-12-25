@@ -56,10 +56,8 @@ class _Opened:
         self.wal_sync = _WalSync()
         # Since when a thread is fsyncing the WAL (monotonic), if one is.
         self.flushing: float | None = None
-        # Whether the last fsync of the WAL took less than `_SLOW_DISK`. Until
-        # one has, the COMMITs made during an fsync run in the thread: on a disk
-        # not yet known, the first fsync held the loop up to 0.2 s, before it
-        # could show the disk slow.
+        # Whether the last fsync of the WAL took less than `_SLOW_DISK`. Until one
+        # has, the COMMITs made during an fsync run in the thread.
         self.disk_fast = False
         # The COMMITs run in the writer thread until this time (monotonic).
         self.off_loop_until = 0.0
@@ -106,11 +104,9 @@ class _InLoop:
 
 
 class _File:
-    """One database file, for as long as something in the process refers to it.
-
-    An `AsyncDB` does, open or closed, and the write lock of each event loop. It
-    is one object for all of them: with two, two loops wrote on the one writer
-    connection together.
+    """One database file, for as long as something in the process refers to it: an
+    `AsyncDB`, open or closed, or the write lock of an event loop. One object for all
+    of them: with two, two loops would write on the one writer connection together.
     """
     __slots__ = ("path", "opened", "users", "metadata", "owners", "baton", "fsync_failed",
                  "generation", "given_up", "__weakref__")
@@ -119,32 +115,22 @@ class _File:
         self.path = path
         self.opened = _Opened(path)
         # The AsyncDB instances using it: `close()` disposes the connections only
-        # when the last of them closes. One instance per table is the layout the
-        # library encourages: a request doing `async with AsyncDB(...)` used to
-        # dispose the writer under every other instance's transaction or batch.
-        # Up to 0.22.0 that failed the transaction, from 0.23.0 it committed half
-        # of it; a batch in its thread could also commit in part, or crash the
-        # process. An instance that is garbage collected without `close()` leaves
-        # the set by itself.
+        # when the last of them closes, so that a request doing `async with
+        # AsyncDB(...)` does not end the others' transactions. One that is garbage
+        # collected leaves the set by itself.
         self.users: weakref.WeakSet = weakref.WeakSet()
-        # One MetaData for all of them, and the reason is foreign keys.
-        # SQLAlchemy resolves `ForeignKey("parent.id")` by looking `parent` up in
-        # the SAME MetaData as the child, so with one per AsyncDB, the natural
-        # shape with one instance per table, a cross-table FK could never resolve
-        # and DDL died with `NoReferencedTableError`. The file is the right
-        # boundary: SQLite cannot express a constraint across two files.
+        # One for all of them: SQLAlchemy looks for the table a `ForeignKey` refers
+        # to in the MetaData of the child.
         self.metadata = MetaData()
         # Table -> the schema class that declared it, so a second AsyncDB claiming
         # the table can be told apart from a re-import of the same one.
         self.owners: dict[str, type] = {}
         self.baton = _Baton()           # the turn among the process's event loops
-        # The error of an fsync of the WAL that failed. Linux may drop the pages a
-        # failed fsync was writing and report success on the next one: every
-        # commit after it was confirmed as durable, and a power cut lost them all,
-        # the WAL being unreadable past the hole. So no durable commit is
-        # confirmed on the file any more, until the last AsyncDB on it closes and
-        # the next open reads what the disk has. SQLite does the same for its own
-        # fsyncs: after an I/O error it gives up on the file.
+        # The error of a failed fsync of the WAL. Linux may drop the pages it was
+        # writing and report success on the next fsync, with the WAL unreadable past
+        # the hole. So no durable commit is confirmed on the file any more, until the
+        # last AsyncDB on it closes and the next open reads what the disk has. SQLite
+        # does the same for its own fsyncs.
         self.fsync_failed: BaseException | None = None
         # The newest generation this process has queued in (`_Turn`).
         self.generation = 0

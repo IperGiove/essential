@@ -22,8 +22,8 @@ def _is_sqlite_busy(exc: BaseException) -> bool:
     code = getattr(inner, "sqlite_errorcode", None)
     if code in _RETRYABLE_SQLITE_CODES:
         return True
-    # Its own text: SQLAlchemy's has the SQL and the values as well, and a
-    # value saying "database is locked" ran a failed batch three times.
+    # Its own text: SQLAlchemy's has the SQL and the values as well, and a value may
+    # say "database is locked".
     msg = str(inner).lower()
     return "database is locked" in msg or "database is busy" in msg
 
@@ -36,13 +36,7 @@ _STALE_CONNECTION_TYPES: tuple[type, ...] = (
 
 
 def _is_stale_connection(exc: BaseException) -> bool:
-    """True if `exc` indicates the pooled connection is dead.
-
-    Prefers SQLA's typed exceptions (`ResourceClosedError`,
-    `DisconnectionError`, `InvalidRequestError`); falls back to string
-    match on the wrapped DBAPI error for cases that don't surface a
-    typed SQLA exception (e.g. raw aiosqlite errors leaking through).
-    """
+    """Whether `exc` says the connection is dead, by its type or by its text."""
     if isinstance(exc, _STALE_CONNECTION_TYPES):
         return True
     inner = getattr(exc, "orig", None) or exc
@@ -53,14 +47,8 @@ def _is_stale_connection(exc: BaseException) -> bool:
 
 
 def _db_closed(exc: BaseException) -> bool:
-    """A DATABASE error saying a connection was closed under us.
-
-    `_is_stale_connection` alone matches any exception whose text says
-    "closed": a `ValueError("market closed")` raised by the caller's own code
-    inside `transaction()` used to throw away the file's engines under every
-    other task, and a durable commit running meanwhile skipped its fsync. A
-    transaction SQLite rolled back by itself is not a closed connection either.
-    """
+    """A DATABASE error saying a connection was closed under us: not the caller's own
+    `ValueError("market closed")`, nor a transaction SQLite rolled back by itself."""
     return (
         isinstance(exc, (sa_exc.SQLAlchemyError, sqlite3.Error))
         and _LOST not in str(exc)
@@ -81,14 +69,9 @@ def _in_transaction(dbapi: sqlite3.Connection) -> bool:
 def _wrap_db_error(
     exc: Exception, statement: str | None, params: Any, dialect: Dialect | None,
 ) -> Exception:
-    """The exception SQLAlchemy would have raised for `exc` on `statement`.
-
-    The point-write path talks to sqlite3 directly, and callers catch
-    `sqlalchemy.exc.IntegrityError`, `OperationalError`, `StatementError`…
-    — the tests do too. `DBAPIError.instance` is the factory SQLAlchemy uses
-    itself: a sqlite3 error becomes its typed counterpart with `.orig` set, any
-    other exception (a type processor rejecting a value) a `StatementError`.
-    """
+    """The exception SQLAlchemy would have raised for `exc` on `statement`: what
+    callers catch. A sqlite3 error becomes its typed counterpart, with `.orig`; any
+    other, from a type that refuses a value, a `StatementError`."""
     if isinstance(exc, sa_exc.SQLAlchemyError):
         return exc
     # Without `connection_invalidated`, an Exception for an Exception.

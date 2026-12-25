@@ -16,13 +16,11 @@ _FEW_CHILDREN = 100
 
 
 class _Moves:
-    """What writing one row of a table does to the tables that refer to it:
-    100,000 children gone by CASCADE held the loop 230 ms.
+    """What writing one row of a table does to the tables that refer to it: a CASCADE
+    may delete any number of rows, too many for the loop.
 
-    Only to choose where a write runs. The schema may have changed since, by
-    another process or a `DROP TABLE` of the block's: whatever fails here means
-    "in the thread", and the write itself says what is wrong, if anything is.
-    In 0.32.0 every delete on the parent of a table since dropped failed."""
+    Only to choose where a write runs. The schema may have changed since: whatever
+    fails here means "in the thread", and the write itself says what is wrong."""
     __slots__ = ("deleting", "probes", "columns", "stale")
 
     def __init__(self, deleting: bool, probes: tuple[str, ...], columns: frozenset[str],

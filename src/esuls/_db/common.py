@@ -53,13 +53,9 @@ def _unwrap_optional(tp: Any) -> Any:
 
 
 def _resolve_alias(tp: Any) -> Any:
-    """The type a `NewType` or a `type X = ...` alias stands for.
-
-    Neither is a class, so both fell through to the JSON fallback: `Cents =
-    NewType("Cents", int)` was stored as text and compared as text, 10 < 9. An
-    `Annotated` in one too: `get_type_hints` takes off only those it sees, and
-    `type Money = Annotated[Decimal, "EUR"]` was JSON still.
-    """
+    """The type a `NewType` or a `type X = ...` alias stands for, an `Annotated` in
+    it taken off (`get_type_hints` takes off only those it sees). Neither is a class:
+    unresolved, `NewType("Cents", int)` would be stored as JSON, and 10 < 9."""
     for _ in range(16):
         if hasattr(tp, "__supertype__"):            # NewType
             tp = tp.__supertype__
@@ -76,28 +72,15 @@ _VALID_IDENTIFIER = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
 
 
 def _validate_identifier(name: str) -> str:
-    """Reject SQL identifiers that don't match `[a-zA-Z_][a-zA-Z0-9_]*`.
-
-    The schema-column whitelist on AsyncDB is the primary defence; this
-    second gate exists so the table_name argument (which isn't a schema
-    column) is still validated.
-    """
+    """Refuse a name that is not `[a-zA-Z_][a-zA-Z0-9_]*`: it goes in the SQL as it is."""
     if not _VALID_IDENTIFIER.match(name):
         raise ValueError(f"Invalid SQL identifier: {name!r}")
     return name
 
 
 def utcnow() -> datetime:
-    """Timezone-aware UTC `now`.
-
-    The canonical clock for everything in this module: `BaseModel` /
-    `TimestampedModel` / `TimestampedIntModel` defaults, `_item_to_row`,
-    `update_fields`. Public so callers that build their own
-    `TimestampedXxxModel`-style bases can stay consistent.
-
-    Centralised so a future swap (e.g. injectable clock for testing) only
-    touches this one symbol.
-    """
+    """Now, in UTC and timezone-aware: the clock of `created_at` and `updated_at`.
+    Public for models with timestamps of their own."""
     return datetime.now(UTC)
 
 
@@ -106,21 +89,10 @@ def utcnow() -> datetime:
 _utcnow = utcnow
 
 
-# Pairs of SQL type names that SQLite treats as functionally interchangeable
-# (same type affinity). The drift detector uses this to avoid false-positive
-# warnings when a live table was created with one of these names by an
-# older version of the code (or by hand) and the dataclass would now
-# declare the other.
-#
-#   BOOLEAN <-> INTEGER : both have NUMERIC affinity; bool is stored as
-#                         0/1 either way. An older table built with
-#                         `Integer` for a bool field is functionally
-#                         identical to a fresh one built with `Boolean`.
-#   DATETIME <-> TEXT   : we now store datetimes via _UTCDateTimeDecorator
-#                         (TEXT), but older code used `DateTime(timezone=True)`
-#                         which rendered as DATETIME.
-#   VARCHAR  <-> TEXT   : SQLA's `String` without length renders VARCHAR;
-#                         our `Text` renders TEXT. Both have TEXT affinity.
+# Pairs of SQL type names with the same affinity in SQLite, not reported as drift: a
+# table made by hand, or by an older esuls, may have one where the dataclass gives the
+# other. A bool is 0/1 in both of the first; `DateTime(timezone=True)` gave DATETIME;
+# SQLAlchemy's `String` without a length gives VARCHAR.
 _EQUIVALENT_TYPES: frozenset[frozenset[str]] = frozenset({
     frozenset({"BOOLEAN", "INTEGER"}),
     frozenset({"DATETIME", "TEXT"}),
@@ -129,12 +101,8 @@ _EQUIVALENT_TYPES: frozenset[frozenset[str]] = frozenset({
 
 
 def _normalise_sql_type(t: str) -> str:
-    """Reduce a SQL type declaration to a comparable head token.
-
-    Strips length / precision parens (`VARCHAR(36)` → `VARCHAR`) and
-    multi-word modifiers (`UNSIGNED INTEGER` → `UNSIGNED`), then
-    uppercases. Returns "" for falsy input.
-    """
+    """A SQL type name to compare: upper case, without length and modifiers
+    (`VARCHAR(36)` → `VARCHAR`, `UNSIGNED INTEGER` → `UNSIGNED`)."""
     if not t:
         return ""
     head = t.split("(", 1)[0].strip().split()[0]
@@ -142,13 +110,7 @@ def _normalise_sql_type(t: str) -> str:
 
 
 def _types_equivalent(live: str, declared: str) -> bool:
-    """True if two SQL type names compare equal under SQLite's affinity rules.
-
-    Both inputs are normalised via `_normalise_sql_type` (strips
-    `(length)` parens, takes the first whitespace-separated token,
-    uppercases). The `_EQUIVALENT_TYPES` map then declares a small set
-    of "same-affinity" pairs the drift detector should treat as equal.
-    """
+    """Whether SQLite treats the two SQL types alike (`_EQUIVALENT_TYPES`)."""
     a = _normalise_sql_type(live)
     b = _normalise_sql_type(declared)
     if a == b:

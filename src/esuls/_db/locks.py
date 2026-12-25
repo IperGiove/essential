@@ -35,23 +35,17 @@ if TYPE_CHECKING:
 
 # ─── event loops take turns too ──────────────────────────────────────────
 #
-# The writer connection is one per file in the whole process, `_WriteLock` one
-# per file and EVENT LOOP: it is an asyncio.Lock. Two loops in two threads (a
-# thread running `asyncio.run()` beside the main loop) each took their own and
-# wrote on the one connection together: the statements of one ran inside the
-# other's transaction, a ROLLBACK undid writes already confirmed, a batch was
-# committed in part. So whoever holds a `_WriteLock` holds the file's `_Baton`
-# too, one per file in the process. The loops queue for it in order of arrival,
-# each asleep on a future of its own until the one before hands it over: no
-# polling. With a single loop it is always free, and taking it costs a lock of
-# the threading module.
+# The writer connection is one per file in the process; `_WriteLock` is an
+# asyncio.Lock, one per file and EVENT LOOP. Two loops in two threads would write
+# on the one connection together, one's ROLLBACK undoing the other's writes. So
+# who holds a `_WriteLock` holds the file's `_Baton` too, one in the process. The
+# loops queue for it, each asleep on a future of its own.
 
 
-# The write transaction the running code is in: set by `transaction()` for its
-# block, and seen by the tasks the block starts, which inherit the context. A
-# table used for the first time in there prepares its schema IN that
-# transaction (`_ensure_schema_initialized`): with a transaction of its own it
-# would wait for the write lock the block holds.
+# The write transaction the running code is in, seen by the tasks it starts too. A
+# table first used in there prepares its schema IN that transaction
+# (`_ensure_schema_initialized`): in one of its own it would wait for the write lock
+# the block holds.
 _open_transaction: contextvars.ContextVar[_TransactionConn | None] = (
     contextvars.ContextVar("esuls_open_transaction", default=None)
 )
@@ -75,13 +69,10 @@ _BATON_ANSWER = 0.1
 class _Baton:
     """Which `_WriteLock`, and so which event loop, may write to a file.
 
-    Handed over to the next waiting loop, which takes it when it runs. A loop
-    that does not run (stopped between two `run_until_complete()`, or busy)
-    kept it: every other loop's writes failed after 30 s with the file free,
-    and for good once that loop closed. So the waiting loops look every
-    `_BATON_ANSWER`, and take back a baton handed over longer ago than that and
-    not yet taken. The slow loop's writer finds it gone when its loop runs, and
-    waits again.
+    Handed over to the next waiting loop, which takes it when it runs. One that
+    does not run (stopped between two `run_until_complete()`, or busy) would keep
+    it from all the others: they look every `_BATON_ANSWER`, and take back a baton
+    handed over longer ago than that and not taken.
     """
     __slots__ = ("_mutex", "_holder", "_waiting", "_handed", "__weakref__")
 
@@ -185,8 +176,7 @@ class _WriteLock(asyncio.Lock):
 
     The turn is taken by `_begin_immediate`, under this lock, and outlives it
     while more writes are ready here: handing the file to another process after
-    each one would cost more than the writes. Holding it means holding the
-    file's `_Baton` as well, so no other event loop of the process writes.
+    each one would cost more than the writes.
     """
 
     def __init__(self, file: _File) -> None:
@@ -234,11 +224,9 @@ class _WriteLock(asyncio.Lock):
     def settle(self) -> None:
         """End the turn if it is over, or if nobody here is writing or about to.
 
-        Where writes come in series, "about to" includes the next two steps of
-        the loop, enough for a task that yields with `sleep(0)`: it would change
-        process at each. Not where they come one at a time: the loop may not run
-        again for long (a synchronous program between two `run_until_complete()`,
-        work on the CPU), and the others paid for it, 84-94 ms a transaction.
+        In a series of writes "about to" includes the next two steps of the loop,
+        enough for a task that yields with `sleep(0)`. Not where writes come one at
+        a time: the loop may not run again for long, and the others would wait.
         """
         if self.locked():
             return
@@ -303,13 +291,9 @@ def _refuse_to_wait_for_itself(file: _File, what: str) -> None:
 async def _retry_while_busy(
     attempt: Callable[[], Any], deadline: float, *, in_thread: bool = False,
 ) -> Any:
-    """Run `attempt()` until SQLite stops answering "busy", pausing ON THE LOOP.
-
-    The pauses are SQLite's own schedule (`_BUSY_DELAYS`). Gives up with
-    SQLite's "database is locked" once `deadline` (loop time) has passed —
-    however many attempts that took. With `in_thread`, each attempt runs in a
-    thread of its own, for one that can wait for the disk.
-    """
+    """Run `attempt()` until SQLite stops answering "busy", pausing on the loop
+    as SQLite would (`_BUSY_DELAYS`), up to `deadline` (loop time). With
+    `in_thread`, for an attempt that can wait for the disk, each in a thread."""
     loop = asyncio.get_running_loop()
     step = 0
     while True:
@@ -331,12 +315,10 @@ async def _retry_while_busy(
 async def _begin_immediate(
     file: _File, writer: _Writer, dbapi: sqlite3.Connection, deadline: float,
 ) -> None:
-    """`BEGIN IMMEDIATE` on the writer, waiting for the lock ON THE LOOP.
+    """`BEGIN IMMEDIATE` on the writer, waiting for the lock on the loop.
 
-    The writer runs with `busy_timeout=0`, so a lock held by another process
-    fails at once instead of freezing the loop for up to 30 s. The wait happens
-    here, 30 s in total: for this process's turn (`_Turn`), and, if the file is
-    locked by somebody who does not take turns, in pauses as SQLite's.
+    It waits for this process's turn (`_Turn`) and, if the file is locked by
+    somebody who does not take turns, in pauses.
 
     The caller holds the file's `_WriteLock`, whose release ends the turn.
     """
@@ -368,10 +350,8 @@ async def _begin_immediate(
         except sqlite3.OperationalError as e:
             if not _is_sqlite_busy(e):
                 raise
-            # The next in line may have begun in the gap between our COMMIT and
-            # the end of our turn, and moved to a newer generation. Looked for
-            # only once, it was not there yet: this process then met the others
-            # at BEGIN, up to 30 s and "database is locked" (before 0.32.1).
+            # The next in line may have begun between our COMMIT and the end of our
+            # turn, and moved to a newer generation: looked for at every attempt.
             if turn.newer():
                 continue
             left = deadline - loop.time()
@@ -385,27 +365,15 @@ async def _begin_immediate(
 async def _ensure_wal(file: _File) -> None:
     """Put the file in WAL mode before the engines' first connection opens it.
 
-    The `connect` listener runs `PRAGMA journal_mode=WAL` on every connection.
-    On a file already in WAL that only reads the header. On a file NOT yet in
-    WAL — a new file — it rewrites the header, so it needs the write lock, and
-    it asks for it while already holding a read lock: the one case where
-    SQLite answers "database is locked" at once, without waiting, busy_timeout
-    or not (see `_listen_on_writer`). So when several processes created the same
-    file together, all but the first could fail on open — measured: 15-26 of
-    360 opens, with 6 processes starting at once.
+    On a file not yet in WAL, `PRAGMA journal_mode=WAL` asks for the write lock
+    while holding a read lock, and SQLite then answers "database is locked"
+    without waiting: of several processes creating a file together, all but one
+    could fail. Here the switch is tried again, on the loop. Any other error is
+    left for the engine's own connection to raise.
 
-    Here the switch is retried on the loop, like any wait for the write lock,
-    within `_WRITE_LOCK_TIMEOUT`. Best effort: any other error, or a lock
-    still busy at the deadline, is left for the engine's own connection to
-    raise, as it always did.
-
-    The file is only ever opened THROUGH SQLite, even to look at its header.
-    POSIX drops every lock a process holds on a file when the process closes
-    ANY descriptor of it, and only SQLite knows to postpone that close. A plain
-    `open()` here (0.19.0 and 0.20.0) took away the locks of connections this
-    process already had on the file; the next process to close the database
-    then believed it was the last one and deleted the -wal still in use, with
-    every later commit in it.
+    The file is opened only THROUGH SQLite, even to look at its header. Closing
+    any descriptor of it drops all the POSIX locks the process has on it: another
+    process then believes it is the last one, and deletes the -wal still in use.
     """
     opened = file.opened
     if opened.in_wal:               # once from the first use to `close()`
@@ -421,10 +389,7 @@ async def _ensure_wal(file: _File) -> None:
         # Closing the last connection to a file checkpoints its WAL: after a
         # crash that can be a large one, and this runs on the loop.
         probe.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
-        # In a thread: switching a new file to WAL is a small transaction of
-        # the rollback journal, three fsyncs and the directory's, which held
-        # the loop 0.3 s with a 100 ms fsync; a CI runner's disk froze it
-        # 0.5 s.
+        # In a thread: a new file's switch to WAL takes four fsyncs.
         await _retry_while_busy(
             lambda: _timed_fsync(file, lambda: probe.execute("PRAGMA journal_mode=WAL").fetchone()),
             deadline, in_thread=True,
@@ -439,9 +404,8 @@ async def _ensure_wal(file: _File) -> None:
 async def _open_write(file: _File, deadline: float) -> tuple[_Writer, _WriterConnection]:
     """Take the file's write lock: the current writer, with its transaction open.
 
-    Resolves the writer through `_get_engines` on every call, not through an
-    instance's cached pair, so a writer disposed by another AsyncDB's
-    `close()` is replaced instead of reused. Errors are SQLAlchemy's.
+    The writer is asked of `_get_engines` at every call: another AsyncDB's
+    `close()` may have disposed the one known. Errors are SQLAlchemy's.
     """
     for attempt in range(3):
         writer, _ = _get_engines(file)

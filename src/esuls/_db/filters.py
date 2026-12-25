@@ -33,15 +33,11 @@ from .values import _FromJSONText, _is_clause
 def _many_values(lhs: ColumnElement[Any], values: list) -> ScalarSelect[Any] | None:
     """A long IN list as `SELECT CAST(value AS TEXT) FROM json_each(?)`, or None.
 
-    Each value is first converted as the column converts it (a Decimal, a UUID,
-    a date, an enum, a JSON-stored string become what is stored), and compared
-    as text: `json_each` gives a number no affinity, so a TEXT column never
-    equalled it, and a JSON column holds '"abc"' where json_each gave abc.
-    Unconverted, `__in` found nothing and `__not_in` everything. A column whose
-    stored values are no JSON scalars (bytes) keeps the ordinary IN. A column
-    of numbers takes them as they are: as text 0.1 + 0.2 lost its last digits
-    (up to 3.51) and inf was 'Inf', so `delete_many(score__not_in=keep)`
-    deleted what it had to keep; and a count compared with '3' came back as it.
+    Each value is first converted as the column stores it, and compared as text:
+    `json_each` gives its values no affinity, so a TEXT column would never equal a
+    number. A column of numbers takes them as they are, or a float could lose its
+    last digits. A column whose stored values are no JSON scalars (bytes) keeps the
+    ordinary IN.
     """
     try:
         process = lhs.type.dialect_impl(_SQLITE).bind_processor(_SQLITE)
@@ -83,7 +79,7 @@ class _Filters(_Core[SchemaType]):
     # ──────────────── validation helpers ────────────────
 
     def col(self, name: str) -> ColumnElement:
-        """The SQL column, for the write the database must compute ITSELF.
+        """The SQL column, for a write that the database must compute itself:
 
             taken = DB_COURSE.col("taken")
             claimed = await DB_COURSE.update_many(
@@ -91,18 +87,10 @@ class _Filters(_Core[SchemaType]):
                 id=course_id, taken__lt=DB_COURSE.col("capacity"),
             )
 
-        Read-modify-write in Python — read the row, add one, write it back — is
-        the single most common way to lose data on this layer, and concurrency
-        does not have to mean processes: 200 coroutines each reading the same
-        counter before any of them writes lands 200 increments as one. Measured
-        on a real endpoint: 200 concurrent claims on a 30-seat course produced 91
-        rows through the read-then-write path, and exactly 30 through this one.
+        Reading the row, adding one and writing it back loses updates as soon as two
+        tasks do it at once. Here the check and the write are one statement.
 
-        Naming a column also lets a filter compare two columns
-        (`taken__lt=self.col("capacity")`), which is what turns "check the
-        capacity, then insert" into a single statement with no window in it.
-
-        Raises `ValueError` for a name the schema doesn't declare.
+        Raises `ValueError` for a name the schema does not declare.
         """
         column = self._table.c[self._validate_column(name)]
         if type(column.type) in (Integer, Float):
@@ -160,13 +148,7 @@ class _Filters(_Core[SchemaType]):
     def _apply_op(
         lhs: ColumnElement, op: str, value: Any, *, _key_for_error: str = "",
     ) -> ColumnElement:
-        """Compile a single `lhs <op> value` SQLA expression.
-
-        Shared between WHERE (`_build_filter_clause`) and HAVING
-        (`aggregate(having=...)`) so both surfaces support exactly the
-        same operator set. The `_key_for_error` argument is used purely
-        for error messages on `__between` mis-shapes.
-        """
+        """`lhs <op> value`, for WHERE and for HAVING. `_key_for_error`: for the message."""
         if type(value) is bool and op in ("gt", "lt", "gte", "lte"):
             value = literal(value, type_=lhs.type)      # SQLAlchemy refuses `< True`
         if op == "gt":
@@ -184,9 +166,8 @@ class _Filters(_Core[SchemaType]):
         if op in ("in", "not_in"):
             if not _is_clause(value) and not isinstance(value, (str, bytes)):
                 value = list(value)
-                # SQLite takes at most 32,766 parameters: 40,000 ids failed
-                # with "too many SQL variables". Past _MANY_IN they go as one
-                # JSON array, read by json_each.
+                # SQLite takes at most 32,766 parameters. Past _MANY_IN the values go as
+                # one JSON array, read by json_each.
                 if len(value) > _MANY_IN:
                     many = _many_values(lhs, value)
                     if many is not None:
@@ -220,16 +201,8 @@ class _Filters(_Core[SchemaType]):
         return lhs == value
 
     def _build_filter_clause(self, filters: dict[str, Any]) -> list:
-        """Translate `key__op=value` kwargs into SQLA boolean expressions.
-
-        Supported suffixes:
-          eq (default), neq, gt, gte, lt, lte, like, in, not_in,
-          is_null=bool, not_null=bool, between=(lo, hi).
-
-        `__in` and `__not_in` accept any iterable; an empty iterable
-        compiles to a SQLA expression that always evaluates false
-        (`col IN ()` semantics).
-        """
+        """The conditions for `key__op=value` keywords: see `find()`. `__in` takes any
+        iterable; an empty one matches nothing."""
         clauses = []
         for key, value in filters.items():
             name, op = self._split_key(key)

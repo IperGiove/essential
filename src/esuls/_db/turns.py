@@ -24,52 +24,42 @@ if TYPE_CHECKING:
 
 # ─── processes take turns ────────────────────────────────────────────────
 #
-# SQLite has no queue: whoever finds the file locked can only try again later,
-# and a process with more writes to do frees it for ~50 µs at a time. Trying
-# seldom keeps missing that moment (0.21.0, 8 processes x 16 tasks: one process
-# committed 38 trades in 4 s, another 4,250); trying often burns CPU.
+# SQLite has no queue: who finds the file locked can only try again later, and a
+# process with more writes to do frees it for ~50 µs at a time. Trying seldom keeps
+# missing that moment; trying often burns CPU.
 #
-# So the processes queue in the kernel, on two locks of their own. They are
-# taken on the -wal, where SQLite locks nothing, at offsets no WAL reaches:
+# So the processes queue in the kernel, on two locks of their own. They are taken on
+# the -wal, where SQLite locks nothing, at offsets no WAL reaches:
 #
 #   * TURN is held by the process that is writing;
-#   * NEXT by the one that comes after it, asleep until TURN is free. The
-#     others sleep on NEXT, and Linux wakes them in order of arrival.
+#   * NEXT by the one that comes after it, asleep until TURN is free. The others
+#     sleep on NEXT, and Linux wakes them in order of arrival.
 #
-# A process keeps its turn for as long as it has writes ready, up to
-# `_TURN_SECONDS`, and in a series of writes for two more steps of its event loop
-# after each one, in case another follows. Then it looks whether somebody holds NEXT: if so it
-# goes to the back of the queue, if not it goes on. Waiting costs no CPU, and
-# taking a turn nobody wants costs ~1 µs.
+# A process keeps its turn while it has writes ready, up to `_TURN_SECONDS`, and in
+# a series of writes for two more steps of its event loop, in case another follows.
+# Then, if somebody holds NEXT, it goes to the back of the queue.
 #
-# A process that does not run (SIGSTOP or Ctrl-Z, a paused container, a
-# debugger) keeps the locks it holds. (Not its place among those asleep for
-# one: Linux takes that out while the process is stopped, and puts it back when
-# it runs again.) Holding NEXT, it kept the others waiting for a turn that was
-# free; holding TURN, it kept the turn. The others got by trying `BEGIN
-# IMMEDIATE` every 0.1 s, and each time two of them met there one waited 0.1 s
-# more: up to 0.4-0.6 s per transaction.
+# A process that does not run (SIGSTOP, a paused container, a debugger) keeps the
+# locks it holds. So one that waits looks at the queue, `_TURN_LOOK` after it lined
+# up and every `_TURN_PATIENCE` after that. Whoever holds the locks does not run if:
 #
-# So a process waiting for its turn looks at the queue, `_TURN_LOOK` after it
-# lined up and every `_TURN_PATIENCE` after that. NEXT held with TURN free, and
-# still so at two more looks (`_TURN_RELOOKS`); TURN held with the file free
-# after `_TURN_STUCK` as the next in line; both held with the file free, at two
-# looks in a row: whoever holds them does not run. It gives its place up
-# (`_Place`, a descriptor of its own, whose locks go with it) and moves to a new
-# pair of locks, the next GENERATION of the queue, two bytes further on. A
-# process that finds a newer generation in use follows it there, at its next
-# turn or when the file turns out locked during one; so does, once it runs
-# again, the one that did not.
+#   * NEXT is held with TURN free, and still so at two more looks (`_TURN_RELOOKS`);
+#   * TURN is held with the file free, after `_TURN_STUCK` as the next in line;
+#   * both are held with the file free, at two looks in a row.
 #
-# This is only good manners, not what keeps the data safe: that is still
-# `BEGIN IMMEDIATE`. A process that does not queue (an older esuls, the sqlite3
-# shell) is met there, by `_retry_while_busy`. The kernel frees all these locks
-# when their process dies.
+# It then gives its place up (`_Place`, a descriptor whose locks go with it) and
+# moves to a new pair of locks, the next GENERATION of the queue, two bytes further
+# on. A process that finds a newer generation in use follows it there: at its next
+# turn, when the file turns out locked during one, or once it runs again.
 #
-# They are OFD locks, owned by the open file and not by the process: the plain
-# POSIX ones would be dropped whenever this process closes any descriptor of
-# the -wal, as `_wal_salts_at` does. Only Linux has them, with this layout of
-# `struct flock`; elsewhere every turn is free and processes meet at `BEGIN`.
+# This is good manners, not what keeps the data safe: that is still `BEGIN
+# IMMEDIATE`. A process that does not queue (the sqlite3 shell) is met there, by
+# `_retry_while_busy`. The kernel frees all these locks when their process dies.
+#
+# They are OFD locks, owned by the open file and not by the process: the POSIX ones
+# would be dropped whenever this process closes any descriptor of the -wal. Only
+# Linux has them, with this layout of `struct flock`; elsewhere every turn is free
+# and processes meet at `BEGIN`.
 try:
     import fcntl
     _TURNS = sys.platform == "linux" and struct.calcsize("P") == 8
@@ -83,10 +73,9 @@ _OFD_GETLK, _OFD_SETLK, _OFD_SETLKW = 36, 37, 38
 # How long a process goes on writing while others wait. Each change of process
 # costs ~0.5 ms or more: the new one starts from an empty page cache.
 _TURN_SECONDS = 0.010
-# The first look at the queue after lining up; and, when it finds NEXT held and
-# TURN free, how long after it the looks that confirm it come. Between two turns
-# that is so for a moment, and turns last 10 ms: looks 10 ms apart kept falling
-# on that moment (16 busy processes: a move for nothing in 2 runs of 3).
+# The first look at the queue after lining up; and how long after a look that finds
+# NEXT held and TURN free come those that confirm it. Between two turns that is so
+# for a moment: at 10 ms, the length of a turn, the looks kept falling on it.
 _TURN_LOOK = 0.010
 _TURN_RELOOKS = (0.003, 0.007)
 # Without a turn for this long, try `BEGIN IMMEDIATE` all the same, and again
@@ -94,9 +83,8 @@ _TURN_RELOOKS = (0.003, 0.007)
 # writes, with the file free.
 _TURN_PATIENCE = 0.1
 # The next in line knows more: a turn is over after `_TURN_SECONDS`, or with the
-# transaction under way. So it tries after this, then twice as long each time,
-# up to `_TURN_PATIENCE` (at 0.1 s from the start, a writer that left the turn
-# with its loop stopped cost the others 100 ms each).
+# transaction under way. It tries after this, then twice as long each time, up to
+# `_TURN_PATIENCE`.
 _TURN_STUCK = 0.02
 # A turn that arrives while the event loop is stuck is passed on after this.
 _TURN_ANSWER = 0.1
@@ -144,10 +132,9 @@ if _TURNS:
     _TAKE_TURN, _FREE_TURN = _generation(0).take_turn, _generation(0).free_turn
     _TAKE_NEXT, _FREE_NEXT = _generation(0).take_next, _generation(0).free_next
 
-# Every descriptor of a -wal the queue has open. A forked child closes its
-# copies: one left open would keep the turn of a parent that died taken.
-# Reentrant: the garbage collector may close one (`_Turn._close`) in a thread
-# that is opening another.
+# Every descriptor of a -wal the queue has open, for a forked child to close: a copy
+# would keep the turn of a parent that died taken. The lock is reentrant: the garbage
+# collector may close one (`_Turn._close`) in a thread that is opening another.
 _turn_fds: set[int] = set()
 _turn_fds_guard = threading.RLock()
 
@@ -178,10 +165,9 @@ def _detach(finalizer: weakref.finalize[Any, Any] | None) -> None:
 class _Place:
     """One wait for the turn: a descriptor of its own, and a thread asleep on it.
 
-    Of its own so that it can be given up: the request asleep in the kernel
-    cannot be taken back, but whatever it gets goes with the descriptor, which
-    the thread closes as soon as it wakes. Until then the next one of this
-    process to queue takes it over (`_place_given_up`).
+    The request asleep in the kernel cannot be taken back, but whatever it gets
+    goes with the descriptor, closed by the thread when it wakes. Until then the
+    next one of this process to queue takes it over (`_place_given_up`).
     """
     __slots__ = ("file", "fd", "gen", "loop", "future", "arrived", "mutex", "answered",
                  "has_next", "next_since", "got", "dropped", "over", "born", "looked",
@@ -428,10 +414,7 @@ class _Turn:
     async def queue(self, lock: _WriteLock, deadline: float) -> bool:
         """Wait for the turn until the next look at the queue, at most until
         `deadline` (loop time); `held` tells if it came. False: this process
-        cannot queue.
-
-        A caller that gives up leaves the place in the queue to the next one.
-        """
+        cannot queue."""
         loop = asyncio.get_running_loop()
         place = self.place
         if place is None:
@@ -486,9 +469,8 @@ class _Turn:
         place = self.place
         if place is None:
             if self.missed or final:
-                # A loop whose steps last longer than `_TURN_ANSWER` misses each
-                # turn: back at the end of the queue it never wrote, nor failed
-                # after its 30 s.
+                # A loop whose steps last longer than `_TURN_ANSWER` misses each turn, and
+                # would always be back at the end of the queue.
                 self.missed = False
                 return _TRY
             return _AGAIN               # it came, or it could not: take() tells

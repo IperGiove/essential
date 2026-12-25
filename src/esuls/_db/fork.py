@@ -20,15 +20,11 @@ _inherited_at_fork: list = []
 def _forget_the_parents_connections() -> None:
     """In a forked child: never touch a file the parent had open.
 
-    A worker forked after the parent had used the file (gunicorn --preload,
-    multiprocessing) wrote through the parent's connection: the parent closing
-    it took the worker's confirmed writes with it, and the worker's reads
-    failed with "disk I/O error". New connections do not help: SQLite keeps the
-    state of its file locks in memory, per process, and the child inherited the
-    parent's, describing locks the child does not hold; writes then corrupt
-    pages ("database disk image is malformed"). SQLite's own rule is not to
-    carry an open database across a fork. So the child fails on such a file,
-    saying so, and works on any other.
+    SQLite keeps the state of its file locks in memory, per process, and the child
+    inherits a copy that describes locks it does not hold: with the parent's
+    connections, or with new ones, its writes would corrupt the file. SQLite's own
+    rule is not to carry an open database across a fork. So the child fails on such
+    a file, saying so, and works on any other.
     """
     # Made anew, not waited for: another thread of the parent may have held
     # it at the fork, and nobody in the child would ever release it.

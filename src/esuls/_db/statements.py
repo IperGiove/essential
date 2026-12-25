@@ -17,12 +17,10 @@ _PK_BIND = "0pk"
 
 
 class _FastStmt:
-    """A write statement compiled ONCE, executed with positional parameters.
+    """A write statement compiled once, executed with positional parameters.
 
-    The SQL is SQLAlchemy's own compilation of the statement the slow path
-    built, and each value goes through the same bind processor SQLAlchemy would
-    apply (`TypeDecorator.process_bind_param` and the dialect's own), so the
-    bytes stored are identical; only the per-call rebuilding is gone.
+    SQLAlchemy's own compilation, and each value through the bind processor it would
+    apply: what is stored is identical.
     """
     __slots__ = ("sql", "keys", "processors", "dialect", "_plain")
 
@@ -41,11 +39,8 @@ class _FastStmt:
         self._plain = all(p is None for p in self.processors)
 
     def bind(self, values: dict[str, Any]) -> tuple:
-        """The positional parameters for `values`, converted for sqlite3.
-
-        A value its type rejects raises `StatementError`, as it did when
-        SQLAlchemy converted it during execute.
-        """
+        """The positional parameters for `values`, converted for sqlite3. A value its
+        type rejects raises `StatementError`, as in SQLAlchemy."""
         try:
             if self._plain:
                 return tuple([values[k] for k in self.keys])
@@ -58,16 +53,11 @@ class _FastStmt:
 
 
 class _FastRead:
-    """A SELECT compiled ONCE, run on the raw sqlite3 connection.
+    """A SELECT compiled once, run on the sqlite3 connection itself.
 
-    The parameters go through `_FastStmt`, so they are bound exactly as
-    SQLAlchemy binds them; each column of each row goes through the result
-    processor SQLAlchemy would apply (`TypeDecorator.process_result_value` and
-    the dialect's own), so the values are the ones it returned. What is gone is
-    the per-call work around the query: building the statement, deriving its
-    cache key, the execution context, the BEGIN and ROLLBACK the shared read
-    connection paid for every read — measured, 37 of the 44 µs of a
-    `get_by_id`, for 7 µs of SQLite.
+    The parameters are bound, and the columns of each row converted, by the processors
+    SQLAlchemy would apply. Without its work around the query, 37 of the 44 µs of a
+    `get_by_id`.
     """
     __slots__ = ("query", "fixed", "processors")
 
@@ -91,9 +81,8 @@ class _FastRead:
     ) -> list[T]:
         """The rows for `values`, each as `make(*row)`.
 
-        With the connection in autocommit, the SELECT runs in a read
-        transaction of its own that ends when `fetchall` has consumed it: no
-        snapshot outlives the call, and none is left to roll back.
+        In autocommit the SELECT is a transaction of its own, over once `fetchall`
+        has read it: no snapshot outlives the call.
         """
         params = self.query.bind({**self.fixed, **values} if self.fixed else values)
         try:

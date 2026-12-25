@@ -61,17 +61,9 @@ class _Writing(_Reading[SchemaType]):
         self,
         on_conflict: str | tuple[str, ...] | list[str] | None,
     ) -> tuple[str, ...]:
-        """Validate and normalise `on_conflict` to a tuple of column names.
-
-        Three accepted shapes:
-          1. `None` → defaults to the primary key (`"id"`).
-          2. A single column name (str) → must be declared
-             `primary_key=True` or `unique=True`.
-          3. A tuple/list of column names → either every column is
-             individually unique/PK (rare but legal), OR the set of
-             column names matches a declared `__unique_together__` entry
-             (order-insensitive).
-        """
+        """`on_conflict` as a tuple of columns: the primary key if None; a column
+        that is unique or the primary key; several columns, each of them unique, or
+        together one of `__unique_together__`, in any order."""
         if on_conflict is None:
             if self._pk_target is None:
                 self._pk_target = (self._pk_column().name,)
@@ -112,18 +104,11 @@ class _Writing(_Reading[SchemaType]):
         return targets
 
     def _item_to_row(self, item: SchemaType, *, null_id: bool = False) -> dict:
-        """Build the SQLA values dict for an upsert.
+        """The values of an upsert.
 
-        - `id` semantics depend on the PK column type:
-            * Integer PK + id=None → pop the key so SQLite assigns rowid
-              (autoincrement). Falsy non-None values (e.g. 0) are preserved.
-            * String PK + id=None → auto-generate a UUID. Falsy non-None
-              values (e.g. "") are preserved.
-        - `created_at` / `updated_at` are only injected if the schema
-          declares them (composition: IdModel has no timestamps,
-          TimestampedModel does).
-        - All other fields pass through unchanged — TypeDecorators handle
-          the actual roundtripping.
+        Without an id: SQLite assigns an integer one, a text one is a new UUID.
+        Only None counts as "without", not 0 or "". The timestamps are set if the
+        schema has them.
         """
         data = asdict(item)
         if data.get("id") is None and "id" in data:
@@ -131,10 +116,8 @@ class _Writing(_Reading[SchemaType]):
             if id_col is not None and not id_col.primary_key:
                 pass                    # a field like another: None
             elif id_col is not None and _is_integer_type(id_col.type):
-                # Let SQLite assign rowid: a NULL does it as well as no value.
-                # A batch keeps the NULL: executemany binds every row with the
-                # columns of the first, and a new row first made the ids of the
-                # next ones vanish — existing rows saved again as new copies.
+                # SQLite assigns it, for a NULL too. A batch keeps the NULL: executemany
+                # binds every row with the columns of the first one.
                 if not null_id:
                     data.pop("id")
             else:
@@ -151,14 +134,11 @@ class _Writing(_Reading[SchemaType]):
         return data
 
     def _build_upsert(self, conflict_target: tuple[str, ...]) -> Insert:
-        """Build the `INSERT ... ON CONFLICT(...) DO UPDATE SET ...` statement.
+        """`INSERT ... ON CONFLICT(...) DO UPDATE SET ...`.
 
-        `created_at` is excluded from the UPDATE branch so the original row's
-        creation timestamp survives upserts, and so is the primary key: on
-        another conflict target (`on_conflict="email"`) the new item's id
-        replaced the row's, leaving behind whatever referred to it, and an
-        integer id moved on at every upsert. On the primary key itself the two
-        are equal anyway.
+        Not updated: `created_at`, and the primary key. On another conflict target
+        (`on_conflict="email"`) the new item's id would replace the row's, which
+        other rows refer to.
         """
         stmt = sqlite_insert(self._table)
         update_cols = {
@@ -167,9 +147,8 @@ class _Writing(_Reading[SchemaType]):
             if c.name != "created_at" and not c.primary_key
         }
         if not update_cols:
-            # Nothing but the key (and created_at): the row stays as it is. DO
-            # UPDATE wants something to set, and every save failed; DO NOTHING
-            # would say no row was written.
+            # Nothing but the key (and created_at): the row stays as it is. DO UPDATE
+            # wants something to set; DO NOTHING would say no row was written.
             key = next(iter(self._table.primary_key.columns))
             update_cols = {key.name: key}
         return stmt.on_conflict_do_update(
@@ -208,12 +187,9 @@ class _Writing(_Reading[SchemaType]):
     async def _point_write(self, stmt: _FastStmt, params: tuple, long: bool = False) -> int:
         """Execute one point write and return its rowcount.
 
-        With the writer free it runs at once, inline (`_try_inline_write`).
-        Otherwise — another process holds the file, a transaction or batch
-        holds the lock, a group is being committed, or the COMMIT is durable —
-        it joins the file's queue, and the queue commits it together with
-        whatever else arrived meanwhile (`_drain_writes`). So does a `long`
-        one, whose group runs in the writer thread.
+        At once if the writer is free (`_try_inline_write`). Otherwise, or if it is
+        `long`, it joins the file's queue, committed together with whatever else is
+        waiting (`_drain_writes`).
         """
         here = self._file.here()
         lock, queue = here.lock, here.queue
@@ -277,53 +253,26 @@ class _Writing(_Reading[SchemaType]):
         max_retries: int = 3,
         conn: ConnLike | None = None,
     ) -> bool:
-        """Atomically insert or upsert one item.
+        """Insert or update one item, atomically.
 
-        With `on_conflict=None` (default), the upsert is by primary key
-        (`id`), so retrying a save is idempotent. Pass a natural-key column
-        (e.g. `on_conflict="external_id"`) — or a composite tuple declared
-        in `__unique_together__` — to make the upsert race-free against
-        concurrent writers identifying rows by that key.
+        `on_conflict`: the column, or the columns of a `__unique_together__`, that
+        identify the row; the primary key by default. The upsert is one statement,
+        so concurrent writers of the same key do not race.
 
-        Concurrency. With the writer free the write runs at once. When it is
-        busy — another process holds the file, a `transaction()` or batch holds
-        the lock — the write queues, and everything queued for the file in the
-        meantime is committed as ONE transaction, each write inside its own
-        SAVEPOINT: a constraint violation fails that write alone, a failed
-        COMMIT fails the group. The call returns only after the COMMIT. The
-        wait for another process's lock happens on the event loop and gives
-        up after 30 s ("database is locked").
+        Returns once committed. While the writer is busy the write waits, without
+        blocking the event loop, and is committed in one transaction with the others
+        waiting; one that breaks a constraint fails alone. After 30 s:
+        "database is locked".
 
-        `max_retries` is kept for compatibility: the lock wait above is
-        bounded by time, not by attempts, and a stale connection is
-        reopened by the queue itself.
+        `skip_errors=True`, the default without `conn=`, logs the errors of the
+        database and returns False. Mistakes of the caller (`TypeError`,
+        `ValueError`) are always raised.
 
-        `skip_errors=True` (the default without `conn=`) only swallows
-        **DB-level** errors (SQLAlchemy / sqlite3). Programming errors —
-        `TypeError` (wrong item type), `ValueError` (bad `on_conflict`, a
-        value its Enum does not have), `AttributeError`, etc. — always
-        propagate so bugs in the caller don't hide as "save failed". Set
-        `skip_errors=False` to surface DB errors too.
+        `conn=`: write inside the caller's `transaction()`, also that of another
+        AsyncDB on the same file. Errors are then raised by default, so that the
+        block rolls back instead of committing without this write.
 
-        With `conn=` the default is `skip_errors=False`: the error leaves the
-        block and the transaction rolls back. Swallowing it, as before, let the
-        rest of the block commit without this write, which is exactly what a
-        transaction is there to prevent. Pass `skip_errors=True` to keep going
-        without it.
-
-        `conn` lets the caller inject their own open connection
-        (typically from `async with another_db.transaction(): ...`) so
-        multiple AsyncDBs sharing a single SQLite file can write inside
-        one atomic transaction. When `conn` is passed:
-          - the write lock is NOT acquired (caller's `transaction()` already
-            holds the only writer connection via StaticPool);
-          - `writer.begin()` is NOT entered (caller owns the transaction);
-          - `max_retries` is IGNORED (a transient failure mid-transaction
-            requires the caller to retry the whole transaction, not just
-            this statement).
-        Both AsyncDBs must point at the same .db file for the cross-table
-        atomicity to actually hold — esuls does not promise atomicity
-        across separate SQLite files (impossible).
+        `max_retries` is accepted for compatibility: the wait is bounded by time.
         """
         if skip_errors is None:
             skip_errors = conn is None
@@ -341,11 +290,7 @@ class _Writing(_Reading[SchemaType]):
                 f"got {type(item).__name__}"
             )
 
-        # The next three calls can raise (`_resolve_conflict_target` →
-        # ValueError on bad on_conflict; `_item_to_row` / `_build_upsert`
-        # could fail on a malformed schema). These are setup-time
-        # programming errors — let them propagate rather than be silently
-        # swallowed by skip_errors.
+        # These can raise too: mistakes of the caller, which `skip_errors` does not hide.
         conflict_target = self._resolve_conflict_target(on_conflict)
         row = self._item_to_row(item)
 
@@ -365,8 +310,8 @@ class _Writing(_Reading[SchemaType]):
                     return False
                 raise
 
-        # Outside the try, as before: a failing schema init or migration is not
-        # a write error for `skip_errors` to swallow.
+        # Outside the try: a failed schema init or migration is not a write error for
+        # `skip_errors` to swallow.
         await self._ensure_engines()
         try:
             stmt = self._fast_upsert(conflict_target, row, self._writer_dialect())
@@ -387,25 +332,11 @@ class _Writing(_Reading[SchemaType]):
         conn: ConnLike | None = None,
         **deprecated_kwargs: Any,
     ) -> int:
-        """Save many items atomically via `executemany` — fail-fast.
+        """Save many items in one transaction: all of them, or none if one fails.
+        `save_each` saves the good ones and skips the others.
 
-        All rows go in a single round-trip to SQLite. Any per-row error
-        (type mismatch, constraint violation, …) rolls back the whole
-        batch. This is the path you want for scrapers / pipelines that
-        do many inserts and need to notice failures immediately.
-
-        For best-effort per-item saves (log + skip on error), use
-        `save_each(...)` instead.
-
-        `conn` (optional) lets the caller run this inside their own open
-        transaction — see `save()` for the semantics and caveats.
-
-        ``skip_errors`` kwarg (deprecated): the old `save_batch` accepted
-        ``skip_errors`` to choose between two paths. The fast path is now
-        the default and the per-item loop has moved to `save_each`.
-        Passing ``skip_errors=True`` emits a `DeprecationWarning` and
-        forwards to `save_each`; ``skip_errors=False`` emits a warning
-        and runs the new default path.
+        `on_conflict`, `conn`: as in `save()`. `skip_errors` is deprecated: True
+        calls `save_each`.
         """
         if "skip_errors" in deprecated_kwargs:
             skip = bool(deprecated_kwargs.pop("skip_errors"))
@@ -465,19 +396,11 @@ class _Writing(_Reading[SchemaType]):
         max_retries: int = 3,
         conn: ConnLike | None = None,
     ) -> int:
-        """Save items one-by-one inside a single transaction, skipping rotten ones.
+        """Save the items one by one in a single transaction, skipping those that fail,
+        with a warning in the log. Returns how many were saved.
 
-        Each row gets its own `execute()` (N round-trips to the aiosqlite
-        worker). Items that fail are logged via `logger.warning` and the
-        loop continues. Returns the count of items successfully written.
-
-        Use this when the batch contains untrusted/mixed data and you'd
-        rather persist the good rows than reject the whole batch. For
-        clean batches prefer `save_batch()` — it's faster and surfaces
-        bugs immediately.
-
-        `conn` (optional) lets the caller run this inside their own open
-        transaction — see `save()` for the semantics and caveats.
+        For data that may hold bad rows; `save_batch` is faster, and raises.
+        `on_conflict`, `conn`: as in `save()`.
         """
         items = list(items)             # as in `save_batch`
         if not items:
@@ -500,10 +423,8 @@ class _Writing(_Reading[SchemaType]):
                     c.execute(stmt)
                     saved += 1
                 except Exception as e:
-                    # Not a bad item: SQLite ended the whole transaction (a
-                    # full disk), and with it the items "saved" so far. Going
-                    # on committed each next one by itself, and the count
-                    # included rows no longer there.
+                    # Not a bad item: SQLite ended the whole transaction (a full disk),
+                    # and the items saved so far went with it.
                     if not _in_transaction(_dbapi_of(c)):
                         raise
                     logger.warning(f"save_each skipped item: {e}")
@@ -573,12 +494,10 @@ class _Writing(_Reading[SchemaType]):
         conn: ConnLike | None = None,
         **values: Any,
     ) -> bool:
-        """Update specific fields by id, without round-tripping the full row.
+        """Update these fields of a row, by id. Concurrency and `conn=` as in `save()`.
 
-        `conn=` runs inline (see `save()` for semantics). Without it this is
-        a point write: it runs at once or joins the group commit, exactly
-        like `save()`. A column named `max_retries` or `conn` is updated like
-        any other: see `_READ_KEYWORDS`.
+        A column named `max_retries` or `conn` is updated like any other: see
+        `_READ_KEYWORDS`.
         """
         conn = self._columns_first(values, max_retries, conn)
         if not values:
@@ -587,9 +506,8 @@ class _Writing(_Reading[SchemaType]):
             self._validate_column(k)
         for v in values.values():
             if isinstance(v, ClauseElement):
-                # An SQL expression, `n=db.col("n") + 1`: no value to bind, so
-                # not the compiled statement, which failed binding it.
-                # `update_many` builds it; one row, by its key.
+                # An SQL expression, `n=db.col("n") + 1`, has no value to bind for the
+                # compiled statement: `update_many` builds one, for this row.
                 key: dict[str, Any] = {self._pk_column().name: record_id}
                 return (await self.update_many(values, conn=conn, **key)) > 0
         self._check_enums(values)
@@ -622,19 +540,11 @@ class _Writing(_Reading[SchemaType]):
         conn: ConnLike | None = None,
         **filters: Any,
     ) -> int:
-        """Update every row matching `**filters` with the `values` dict.
+        """Set `values` on every row that matches `**filters` (as in `find()`), and
+        return how many. `updated_at` is set too, unless given.
 
-        Returns the count of rows affected. `filters` uses the standard
-        `key__op=value` mini-DSL; `values` is a flat `column → new value`
-        dict. `updated_at` is auto-set if the schema declares it AND the
-        caller hasn't passed an explicit value for it.
-
-        For safety, an empty `filters` raises ValueError — pass at least
-        one filter, or use `transaction(read_only=False)` + raw SQL if
-        you really mean "update every row". This mirrors the
-        `delete_many()` guard.
-
-        `conn=` runs inline (see `save()` for semantics).
+        Without filters it raises `ValueError`: to update every row, use raw SQL in a
+        `transaction()`. `conn=` as in `save()`.
         """
         conn = self._columns_first(filters, max_retries, conn)
         max_retries = 3 if max_retries is _UNSET else max_retries

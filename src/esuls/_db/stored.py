@@ -54,14 +54,12 @@ class _StoredValues(_LockedWrites[SchemaType]):
         return out
 
     async def _fix_stored_values(self) -> int:
-        """Rewrite the values an older esuls, or a process of one, stored
-        otherwise: dates with an offset other than UTC, the JSON text of a
-        NewType or alias.
+        """Rewrite the values an older esuls, or a process of one, stored otherwise:
+        dates with an offset other than UTC, the JSON text of a NewType or alias.
 
-        In the background, once per process and table: looking costs ~150 ms
-        per million rows and column, too much to hold the write lock for at
-        every start. The look is a read, in a thread; only values to rewrite,
-        if any, take the lock. Returns how many were rewritten.
+        In the background, once per process and table: looking costs ~150 ms per
+        million rows and column. The look is a read, in a thread; only values to
+        rewrite, if any, take the write lock. Returns how many were rewritten.
         """
         opened, table = self._file.opened, self.table_name
         look = None

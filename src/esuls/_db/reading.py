@@ -94,8 +94,8 @@ def _paged(stmt: Select[Any], limit: Any, offset: Any) -> Select[Any]:
 
 
 def _written(number: int | None) -> ColumnElement[Any] | None:
-    """A LIMIT or OFFSET written in the SQL, not bound: SQLite runs `LIMIT 10` ~2 µs
-    faster than `LIMIT ?` (measured: 4.1 against 6.4 for a lookup by index)."""
+    """A LIMIT or OFFSET written in the SQL, not bound: SQLite runs `LIMIT 10` faster
+    than `LIMIT ?` (4.1 µs against 6.4 for a lookup by index)."""
     return None if number is None else literal_column(str(number))
 
 
@@ -104,31 +104,18 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
 
     def _bounded(self, filters: dict[str, Any], limit: int | None, order_by: _OrderBy = None,
                  offset: int | None = None, *, rows: bool = True) -> bool:
-        """Is this read guaranteed to touch a bounded slice of the table?
+        """Whether this read touches a bounded slice of the table, whatever is in it.
 
-        The whole point of executing inline is that a point read is 4
-        microseconds — a thread hop costs ten times that. But the same code path
-        also serves `find()` over a million rows, and THAT must not sit on the
-        event loop. So the split is by what the query can touch, not by which
-        method was called: a LIMIT, or a filter on the primary key / an indexed
-        / a unique column, means SQLite walks an index and stops. Anything else
-        may scan, and a scan goes to a thread.
-
-        Deliberately conservative: an unindexed filter is treated as a scan even
-        when it happens to match two rows, because the schema is what we can
-        check and the data is not.
+        A point read takes microseconds, a trip to a thread ten times that: it runs
+        on the loop. A read that may scan goes to a thread. Decided by the schema,
+        not by the data: a filter without an index is a scan even if it matches two
+        rows. `rows=False`: they are only counted, which costs little each.
         """
-        # A range on an index may read the whole table, as `find(n__gte=0)`
-        # did, on the loop: every task of the process stood still meanwhile. An
-        # equality reads the rows that have that value: one on a unique column,
-        # any number on another index, where `find(name="a")` made 100,000
-        # objects in 212 ms on the loop, and an `in` of 40,000 ids as many.
-        # Rows that are only counted (`rows=False`) cost little each. A LIMIT
-        # bounds the work only when SQLite can stop early: no filter it has to
-        # test row by row (`exists(kind="zzz")` read the table to find
-        # nothing), no ORDER BY on a column without an index (it sorts
-        # everything first), and not a limit of 100,000, or an OFFSET that
-        # reads 390,000 rows to skip them.
+        # On an index, only `eq` and `in`: a range may read the whole table. On a
+        # unique column that is one row a value; on another index any number, so a
+        # LIMIT is needed too. And a LIMIT bounds the work only if SQLite can stop
+        # early: no filter to test row by row, no ORDER BY it has to sort, no OFFSET
+        # with many rows to skip.
         small = (type(limit) is int and type(offset) in (int, type(None))
                  and 0 <= limit and limit + (offset or 0) <= _INLINE_LIMIT)
         on_index = bool(filters)
@@ -175,48 +162,25 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
         if not bounded:
             return await asyncio.to_thread(_run)
 
-        # Bounded reads share ONE connection per (db file, event loop) instead of
-        # checking one out per query: the pool checkout, the Connection object and
-        # the checkout/checkin events cost more than the query itself. Measured on
-        # a point read, 0.076 ms per checkout against 0.044 shared — 1.7x.
-        #
-        # Safe for exactly the reason the sync layer exists: a bounded read has no
-        # `await` inside, so the loop cannot interleave a second query onto this
-        # connection, and the connection never leaves the loop's thread (the
-        # thread path above keeps taking its own from the pool).
+        # One connection per file and loop: a checkout from the pool costs more than
+        # the query (76 µs against 44). Safe because a bounded read has no `await`
+        # inside: nothing else of the loop can use the connection meanwhile.
         conn = self._loop_read_conn(reader)
         try:
             result = fn(conn)
         except BaseException:
-            # Any failure retires the shared connection rather than leaving a
-            # broken one cached for every later read — or one still in the read
-            # transaction the failed query began: every later read, on either
-            # path, saw that snapshot and nothing written since. An int past 64
-            # bits or a lone surrogate in a filter was enough, and neither is a
-            # database error.
+            # Whatever failed: the read transaction the query began may still be open,
+            # and later reads would see its snapshot for good.
             self._file.here().drop_read_conn()
             raise
-        # END THE READ TRANSACTION — not optional, and not obvious. SQLAlchemy
-        # opens one on first execute and holds it until told otherwise, so a
-        # connection living for the life of the process would keep serving the
-        # snapshot it first saw (a row written a second ago invisible forever) and
-        # SQLite could never checkpoint the WAL past that open read.
-        # `isolation_level="AUTOCOMMIT"` does NOT prevent it here: the `begin`
-        # listener this module installs — so migrations get transactional DDL —
-        # fires anyway and emits a real BEGIN. Measured: with the rollback the
-        # shared connection is still 1.7x a checkout, so the snapshot was the
-        # expensive part, not the rollback.
+        # Ends the read transaction the `begin` listener opened, AUTOCOMMIT or not.
+        # Left open, every later read would see this snapshot, and no checkpoint could
+        # go past it.
         conn.rollback()
         return result
 
     def _loop_read_conn(self, reader: Engine) -> Connection:
-        """The per-loop shared read connection, opened on first use.
-
-        Opened with AUTOCOMMIT as a belt-and-braces measure; what actually keeps
-        it honest is the `rollback()` after every read in `_read` — see the note
-        there, because the option alone does NOT stop this module's own `begin`
-        listener from opening a transaction.
-        """
+        """This loop's shared read connection, opened on first use."""
         here = self._file.here()
         conn = here.read_conn
         if conn is not None and conn.engine is not reader:
@@ -239,7 +203,7 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
             return hot[2]
         conn = self._loop_read_conn(reader)
         dbapi = _dbapi_of(conn)
-        # The loop by a weak reference: an ended loop must go (B10).
+        # The loop by a weak reference: an ended loop must go.
         self._hot_read = (weakref.ref(loop), conn, dbapi)
         return dbapi
 
@@ -247,13 +211,8 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
         self, reader: Engine, query: _FastRead, values: dict[str, Any], make: Callable[..., T],
         conn: Connection | None = None,
     ) -> list[T]:
-        """Run a compiled read: on `conn`, from a thread, or on this loop's
-        shared read connection.
-
-        Inline, like every bounded read (`_read`): no await inside, so nothing
-        can interleave on the connection. A failure retires the connection,
-        as `_read` does.
-        """
+        """Run a compiled read: on `conn`, from a thread, or on this loop's shared
+        connection, inline as in `_read`."""
         if conn is None and not self._schema_ready:
             conn = self._pending_tx()
         if conn is not None:
@@ -282,10 +241,8 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
         "count" or "exists".
 
         What a call compiles to depends on its shape only: which filters, the
-        types of their values, the ordering, the LIMIT. Worked out once per
-        shape, it costs a dict lookup afterwards instead of SQLAlchemy's type
-        questions: `find(email=x, limit=10)` 10.7 µs -> 4.9, against 2.8 for
-        the same SELECT in sqlite3.
+        types of their values, the ordering, the LIMIT. It is worked out once per
+        shape, then looked up.
         """
         shape = (
             kind, tuple(filters), tuple([_value_shape(v) for v in filters.values()]),
@@ -396,22 +353,15 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
         offset: int | None = None,
         **filters: Any,
     ) -> list[SchemaType]:
-        """SELECT rows matching `**filters`, with optional ordering / paging.
+        """The rows that match `**filters`, with optional ordering and paging.
 
-        ``order_by`` accepts either ``"column"`` (ASC) or ``"-column"``
-        (DESC), or a list mixing both for multi-column sorts. No other
-        syntax (e.g. ``NULLS LAST``, expressions) is supported here —
-        drop to ``transaction(read_only=True)`` + ``text(...)`` for
-        anything more elaborate. Unknown column names raise ``ValueError``.
+        `order_by`: `"column"`, `"-column"` for the greatest first, or a list of
+        them. For more (`NULLS LAST`, expressions) use
+        `transaction(read_only=True)` and `text(...)`.
 
-        ``**filters`` uses the same ``key__op=value`` mini-DSL as
-        ``_build_filter_clause``: ``eq`` (default), ``neq``, ``gt``,
-        ``gte``, ``lt``, ``lte``, ``like``, ``in``, ``not_in``,
-        ``is_null=bool``, ``not_null=bool``, ``between=(lo, hi)``.
-
-        A find of the common shapes (comparisons, `like`, `between`, null tests,
-        plain values) runs a statement compiled once per shape (`_FastRead`);
-        anything else goes through SQLAlchemy, with the same results.
+        `**filters`: `column=value` or `column__op=value`, with `eq` (default),
+        `neq`, `gt`, `gte`, `lt`, `lte`, `like`, `in`, `not_in`, `is_null=bool`,
+        `not_null=bool`, `between=(lo, hi)`. Unknown columns raise `ValueError`.
         """
         order_by = _ordering(order_by)
         done, rows = await self._compiled_read(
@@ -438,15 +388,10 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
         offset: int | None = None,
         **filters: Any,
     ) -> list[dict[str, Any]]:
-        """Project only `columns`; return raw dicts instead of SchemaType.
+        """Only `columns`, as dicts: a partial row cannot be the dataclass. For
+        tables with large columns that you do not need.
 
-        Useful for tables with large BLOB/JSON columns when you only need
-        a subset — avoids deserialising fields you'll throw away. Returns
-        `list[dict]` (not `list[SchemaType]`) because partial rows can't
-        be constructed as the dataclass without fake defaults for the
-        missing fields, which would mislead the caller.
-
-        Same filter / order_by / limit / offset semantics as `find()`.
+        Same filters, ordering and paging as `find()`.
         """
         names = [self._validate_column(c) for c in _as_list(columns)]
         if not names:
@@ -478,13 +423,8 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
         order_by: str | Sequence[str] | None = None,
         **filters: Any,
     ) -> SchemaType | None:
-        """Return the first row matching `**filters`, or `None`.
-
-        Thin shortcut over `find(limit=1, ...)` — replaces the very common
-        `rows = await db.find(...); row = rows[0] if rows else None`
-        idiom. `order_by` is supported so "most recent matching row" is
-        a one-call operation (`find_one(order_by="-created_at", user=u)`).
-        """
+        """The first row that matches, or `None`: `find(limit=1)`. The latest one:
+        `find_one(order_by="-created_at", user=u)`."""
         order_by = _ordering(order_by)
         done, rows = await self._compiled_read("find", filters, order_by, 1, None, self._make_row)
         if not done:
@@ -492,14 +432,8 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
         return rows[0] if rows else None
 
     async def exists(self, **filters: Any) -> bool:
-        """True if at least one row matches `**filters`.
-
-        Compiles to `SELECT 1 FROM <table> WHERE ... LIMIT 1` — SQLite
-        stops at the first matching row, so this is O(1) when the
-        filtered columns are indexed and O(N) scan only when forced to.
-        Faster than `count(**filters) > 0`, which has to count every
-        match across the full table.
-        """
+        """Whether a row matches. It stops at the first, where `count() > 0` counts
+        them all."""
         done, rows = await self._compiled_read("exists", filters, None, 1, None, _first)
         if done:
             return bool(rows)
@@ -524,18 +458,13 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
         limit: int | None = None,
         **filters: Any,
     ) -> list[dict[str, Any]]:
-        """Compute aggregations grouped by zero or more columns.
+        """Aggregates, grouped by zero or more columns, as a list of dicts.
 
-        Returns a list of dicts (column → value). Keys come from
-        `group_by` columns plus aliases for each requested aggregate:
-        `count` / `count_distinct_<col>` / `sum_<col>` / `avg_<col>` /
-        `min_<col>` / `max_<col>`.
+        The keys are the `group_by` columns and one alias per aggregate: `count`,
+        `count_distinct_<col>`, `sum_<col>`, `avg_<col>`, `min_<col>`, `max_<col>`.
+        `filters` choose the rows (WHERE); `having` the groups, with the same
+        operators on the aliases:
 
-        `filters` apply via WHERE (pre-aggregation). `having` applies via
-        HAVING (post-aggregation), using the same `__op` suffix syntax —
-        but on alias names (`count`, `sum_<col>`, ...), not raw columns.
-
-        Example:
             await db.aggregate(group_by="city",
                                count=True, count_distinct="user_id",
                                sum="amount",
@@ -579,7 +508,7 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
         if limit is not None:
             stmt = stmt.limit(limit)
 
-        # The dicts in the thread too: 155 ms on the loop for a group by id.
+        # The dicts are made in the thread too: a group may be a row.
         return await self._read(
             lambda c: [dict(row) for row in c.execute(stmt).mappings()], bounded=False,
         )
@@ -612,13 +541,8 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
 
     def _aggregate_of(self, kind: str, name: str) -> ColumnElement:
         """COUNT(DISTINCT) / SUM / AVG / MIN / MAX of a column, typed by what they
-        return.
-
-        A sum is a number whatever the column holds: typed as the column, the
-        sum of three True came back as True and the sum of an IntEnum column
-        failed to read. A Decimal is summed and averaged in Decimal, and its
-        MIN and MAX compare numbers (see `_DEC_COLLATION`).
-        """
+        return: a sum is a number whatever the column holds (True + True, members of
+        an IntEnum). Decimals are added and compared as such (see `_DEC_COLLATION`)."""
         if kind == "count_distinct":        # SQLite has none of two columns
             return func.count(func.distinct(self._grouped(name)))
         col = self._table.c[name]
@@ -644,16 +568,8 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
         batch_size: int = 1000,
         **filters: Any,
     ) -> AsyncIterator[SchemaType]:
-        """Yield rows one at a time without loading everything into memory.
-
-        Fetches `batch_size` rows at a time from a server-side cursor, so a
-        table too large to materialise via `find()` never lands in memory at
-        once. Each FETCH runs in a worker thread: this is the unbounded read by
-        definition, so it is exactly the case that must not sit on the loop.
-
-        Generator cleanup (early `break`, `aclose`, exception) closes the
-        underlying connection via the `with reader.connect()` context manager.
-        """
+        """Yield the rows one at a time, read `batch_size` at a time, each batch in a
+        thread: for a table too large for `find()`."""
         if not isinstance(batch_size, int) or batch_size < 1:
             # 0 or less read nothing and ended the stream as if the table were
             # empty.

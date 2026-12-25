@@ -41,19 +41,9 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
     ) -> None:
         """Run schema init + pending migrations once per (instance, process).
 
-        When called without `conn` (the normal path), it opens its own
-        `writer.begin()` and does the work inside that transaction, then
-        caches the result in `_Opened.ready` so subsequent calls
-        are no-ops.
-
-        When called WITH `conn` (the `save(conn=...)` path), it runs on
-        the caller's connection so the schema-init DDL is atomic with
-        the caller's transaction — and crucially is rolled back together
-        if the caller's transaction fails. For this reason we do NOT
-        cache the init result: a future call after a rollback must redo
-        the schema init. The op is idempotent (CREATE TABLE IF NOT EXISTS,
-        ALTER ADD COLUMN only on missing columns, migrations gated by
-        PRAGMA user_version), so re-running is safe and cheap.
+        With `conn` (`save(conn=...)`) in the caller's transaction, to be rolled back
+        with it: so it counts as done only once that commits. Running it again is
+        safe: it makes only what is missing.
         """
         if conn is not None:
             self._check_same_file(conn)
@@ -64,23 +54,14 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
                 await conn.free()
             return
         if conn is None:
-            # First use from inside a write `transaction()` on this file, or a
-            # task it started, typically a read of another table. A transaction
-            # of its own would wait for the write lock the block holds: it
-            # always failed in the block's own task, and deadlocked the process
-            # for good if another task had the init lock meanwhile. The block's
-            # transaction is the one to use.
+            # First use from inside a write `transaction()` on this file, or a task
+            # it started, typically a read of another table. A transaction of its
+            # own would wait for the write lock the block holds.
             conn = _transaction_here(self._path_str)
         if conn is not None:
-            # Inline path: schema-init runs on the caller's conn so it's
-            # atomic with the rest of their transaction. Marked as done only
-            # once that commits — if the caller rolls back, the CREATE TABLE
-            # rolls back too and the next call must redo it.
-            #
-            # No init lock here: the caller's transaction already
-            # holds the write lock, and taking the init lock under it would
-            # invert the order the normal path takes them in (init, then
-            # write) — two tasks, each holding the lock the other waits for.
+            # In the caller's transaction. Without the init lock: the caller holds
+            # the write lock, and the normal path takes the two in the other order,
+            # init then write.
             if not isinstance(conn, _TransactionConn):
                 await self._init_or_migrate_schema(_raw_conn(conn))
                 return
@@ -146,21 +127,17 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
             self._check_dates_once()
 
     async def _run_migrations(self) -> None:
-        """Apply the pending migrations, before anything else and on their own.
+        """Apply the pending migrations, before the automatic changes and on their own.
 
-        Before: the automatic changes ran first, so a migration adding or
-        renaming a column the dataclass already had failed on it (B17), and
-        an index dropped by a migration that rebuilt its table stayed missing
-        until the next start (C8). On their own: never inside a caller's
-        transaction, where a failed migration could be committed in half and
-        run again (B19).
+        Before: one that adds a column the dataclass already has would find it there.
+        On their own: in a caller's transaction, a failed one could be committed in
+        half.
 
-        With foreign keys OFF, set before BEGIN, since SQLite ignores the
-        PRAGMA inside a transaction: rebuilding a table the way SQLite's own
-        documentation does it (create, copy, DROP, rename) deleted the rows of
-        every table referring to it with ON DELETE CASCADE. `PRAGMA
-        foreign_key_check` runs before the COMMIT, so a migration that leaves a
-        broken reference fails and is rolled back.
+        With foreign keys OFF, set before BEGIN since SQLite ignores the PRAGMA in a
+        transaction: rebuilding a table as SQLite's documentation does (create, copy,
+        DROP, rename) would delete the rows of every table that refers to it with ON
+        DELETE CASCADE. `PRAGMA foreign_key_check` runs before the COMMIT: a migration
+        that leaves a broken reference is rolled back.
         """
         if not self.migrations_dir.is_dir():
             return
@@ -184,12 +161,9 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
                 with _guarded(dbapi), writer.engine.begin() as conn:
                     if conn.execute(text("PRAGMA foreign_keys")).scalar():
                         raise RuntimeError("foreign keys still on: migrations not run")
-                    # Broken references already in the file (written with
-                    # foreign keys off, by the sqlite3 shell say) are not the
-                    # migrations' doing: only new ones fail them. Nor is a key
-                    # that refers to what cannot be referred to ("foreign key
-                    # mismatch"): the check itself fails on it, and refused the
-                    # very migration that repairs it.
+                    # Only new broken references fail the migrations, not those already
+                    # in the file. Nor does a key that refers to what cannot be referred
+                    # to ("foreign key mismatch"): a migration may be there to repair it.
 
                     def _broken_keys() -> set | None:
                         try:
@@ -207,10 +181,9 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
                             f"reference(s) already in the file, e.g. table "
                             f"{next(iter(before))[0]!r}"
                         )
-                    # SQLite itself refuses BEGIN/COMMIT/ROLLBACK meanwhile:
-                    # `executescript()` and the sqlite3 connection's `commit()`
-                    # ended the transaction where `_MigrationConn` could not
-                    # see, and the migration then ran again at every start.
+                    # SQLite itself refuses BEGIN/COMMIT/ROLLBACK meanwhile: through
+                    # `executescript()`, or the sqlite3 connection, a migration could
+                    # end the transaction, and run again at every start.
                     dbapi.set_authorizer(_no_transaction_end)
                     token = _migrating.set(self._path_str)
                     try:
@@ -257,9 +230,8 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
                 try:
                     await self._init_or_migrate_schema(own_conn)
                     _still_open(dbapi, writer.dialect)
-                    # In a thread: the first commit of a new file creates its
-                    # WAL and fsyncs it and the directory, on the loop 0.17 s
-                    # with a 100 ms fsync.
+                    # In a thread: the first commit of a new file creates its WAL, and
+                    # fsyncs it and the directory.
                     await _own_thread_to_the_end(_timed_fsync, self._file, trans.commit)
                 except BaseException:
                     if trans.is_active:
@@ -267,16 +239,10 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
                     raise
 
     async def _init_or_migrate_schema(self, conn: Connection) -> None:
-        """Create-on-first-run or add missing columns on schema drift.
+        """Create the table, or add to it what the dataclass has gained; then report
+        what still differs (`_check_schema_drift`).
 
-        Order is load-bearing: ALTER TABLE ADD COLUMN must run BEFORE the
-        idempotent `metadata.create_all`, because indexes referencing new
-        columns would otherwise fail to create.
-
-        After the retrofit, we diff the live schema against the dataclass
-        and surface mismatches (type drift, NOT NULL violated by retrofit,
-        orphan columns) as warnings — or as `RuntimeError` when
-        `strict_schema=True`.
+        The columns before the indexes, which may refer to them.
         """
         table_exists = conn.execute(
             text("SELECT name FROM sqlite_master WHERE type='table' "
@@ -293,9 +259,7 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
             if db_is_empty:
                 self._leap_frog_migrations(conn)
             # Not for a new TABLE in an existing database: `user_version` is the
-            # DATABASE's, and the pending migrations of every other table in the
-            # file would never run, with nothing to say so. (They have run by now,
-            # in a transaction of their own: `_run_migrations`.)
+            # file's, and the other tables' migrations would never run.
             return
 
         # Existing table — retrofit missing columns. SQLite's ADD COLUMN
@@ -314,10 +278,7 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
         await _own_thread_to_the_end(_settle_old_json, conn, self._table, declared)
         self._settle_json_defaults(conn, {row[1].lower(): row[4] for row in columns})
         retrofit_names = self._add_missing_columns(conn, existing)
-        # Pick up any index declared since the table was created. NOT
-        # `metadata.create_all`: with checkfirst it skips an existing table
-        # WHOLESALE, indexes included, so a `metadata={"unique": True}` added to
-        # a live table was silently never enforced.
+        # `create_all` skips a table that exists, its new indexes included.
         left_out = await self._ensure_indexes(conn)
         if left_out and self.strict_schema:
             raise RuntimeError(
@@ -344,10 +305,8 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
             conn.exec_driver_sql(
                 f'DELETE FROM "{_OLD_JSON}" WHERE tbl = ?', [(t.name,) for t in new])
         try:
-            # Not every table of the file: a sibling was made from whatever
-            # declaration of it was constructed last, a read model without
-            # the model's CHECK and UNIQUE. Each table is made at its own
-            # first use.
+            # Not every table of the file: another may be declared twice, and what
+            # is here is the last declaration, perhaps without its constraints.
             self._metadata.create_all(conn, tables=self._tables_needed())
         except sa_exc.NoReferencedTableError as e:
             raise sa_exc.NoReferencedTableError(
@@ -441,12 +400,9 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
     def _own_the_declaration(self) -> None:
         """Make this instance's Table the one the file's MetaData holds.
 
-        Two AsyncDBs declaring one table differently (a model and a slimmer
-        read model) replace each other in the shared MetaData, and the table
-        was created from whichever came last: the UNIQUE index and the foreign
-        key of the other never existed. The instance creating the table creates
-        its own; `_ensure_indexes` adds the indexes of every other declaration
-        at its first use.
+        Two AsyncDBs that declare one table differently (a model and a slimmer read
+        model) replace each other in it. The instance that creates the table creates
+        its own; `_ensure_indexes` adds the indexes of the others at their first use.
         """
         with _db_state_guard:
             current = self._metadata.tables.get(self.table_name)

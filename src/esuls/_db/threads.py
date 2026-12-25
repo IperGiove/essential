@@ -70,12 +70,9 @@ async def _in_thread_to_the_end[T](fn: Callable[..., T], *args: Any) -> T:
 
 
 async def _wait_out(fut: asyncio.Future) -> bool:
-    """Wait for `fut` even if the caller is cancelled meanwhile.
-
-    For work running in a thread on the writer connection: the thread cannot
-    be stopped, and releasing the write lock while it still runs would hand
-    the connection to a second writer mid-transaction. Returns True if a
-    cancellation arrived; the caller re-raises it once `fut` is done.
+    """Wait for `fut` even if the caller is cancelled meanwhile: a thread working on the
+    writer connection cannot be stopped, and must not lose the write lock. Returns
+    True if a cancellation came, for the caller to raise again.
     """
     cancelled = False
     while not fut.done():
@@ -100,19 +97,15 @@ async def _when_the_loop_ends(call: Callable[[], None]) -> AsyncGenerator[None]:
 
 
 class _WriterThread:
-    """Runs what takes the writer connection off the loop: durable COMMITs,
-    batches, scans. One per file and event loop, like the `_WriteLock` its
-    callers hold, so it never has more than one job.
+    """Runs what takes the writer connection off the loop: durable COMMITs, batches,
+    scans. One per file and event loop, like the `_WriteLock` its callers hold, so it
+    never has more than one job.
 
-    Not `asyncio.to_thread`: a COMMIT without its fsync takes less than handing
-    it to a pool and back, and it is all time under the write lock. A thread
-    that already waits for the next job costs half of that: measured, one more
-    durable trade in five. Nor does it queue behind the pool's long reads with
-    the file locked.
+    Not `asyncio.to_thread`: a thread that already waits for the next job costs half
+    as much, all time under the write lock, and does not queue behind long reads.
 
-    The thread starts with the first job and ends with the loop, with `close()`
-    or when it has been idle for a while. Leaving an idle one behind would make
-    a later `os.fork()` in this process unsafe.
+    It starts with the first job and ends with the loop, with `close()` or when it has
+    been idle for a while: an idle thread makes a later `os.fork()` unsafe.
     """
     __slots__ = ("_jobs", "_guard", "_thread", "_loop_end", "_name")
 
@@ -202,11 +195,9 @@ class _WriterThread:
 
 
 def _in_own_thread[T](fn: Callable[..., T], *args: Any) -> asyncio.Future:
-    """Run `fn` in a thread that ends with it.
-
-    Not in the loop's shared pool: a checkpoint could wait there, holding the
-    write lock, for a full-table read to free a thread. Nor in a pool of its
-    own, whose idle threads outlive the loop and make a later `os.fork()` unsafe.
+    """Run `fn` in a thread that ends with it. In the loop's shared pool a checkpoint
+    could wait, holding the write lock, for a long read to free a thread; a pool of
+    its own would leave idle threads, which make a later `os.fork()` unsafe.
     """
     done: concurrent.futures.Future = concurrent.futures.Future()
 

@@ -51,14 +51,9 @@ class _Drift(_Core[SchemaType]):
                    for ix in self._table.indexes)
 
     def _default_sql(self, col: Column, dialect: Dialect) -> str:
-        """` DEFAULT <value>` for a column added to an existing table, or "".
-
-        The rows already there get the dataclass's default, as SQLite does for
-        a column added with one: without it they read None where the dataclass
-        promised a value, and a filter on that value missed them. Only a
-        constant default: a plain value, or an empty container from a factory;
-        a `default_factory` like `utcnow` gives no single value for every row.
-        """
+        """` DEFAULT <value>` for a column added to an existing table, or "": without
+        it the rows already there would read None where the dataclass has a value.
+        Only a constant: a plain value, or an empty container from a factory."""
         f = next((f for f in fields(self.schema_class) if f.name == col.name), None)
         if f is None or self._unique_alone(col.name):
             # A unique column keeps NULL in the rows already there: one default
@@ -77,10 +72,9 @@ class _Drift(_Core[SchemaType]):
         return f" DEFAULT {literal}" if literal else ""
 
     def _settle_json_defaults(self, conn: Connection, defaults: dict[str, str]) -> None:
-        """A column esuls up to 0.28 added with its default has the JSON of it in
-        the table, `DEFAULT '"EUR"'`: a process of an older version of the
-        application, which does not know the column, still wrote it, and it was
-        read with its quotes."""
+        """A column esuls up to 0.28 added has its default as JSON in the table,
+        `DEFAULT '"EUR"'`, which a process that does not know the column still
+        writes."""
         dbapi = _dbapi_of(conn)
         for col in self._table.columns:
             kind, old = col.info.get("esuls_was_json"), defaults.get(col.name.lower())
@@ -96,8 +90,7 @@ class _Drift(_Core[SchemaType]):
             _change_default(dbapi, self.table_name, col.name, old, literal)
 
     async def _ensure_checks(self, conn: Connection) -> list[str]:
-        """Add the CHECKs declared since the table was made: they were never
-        enforced, and nothing said so. Returns what cannot be, for the drift."""
+        """Add the CHECKs declared since the table was made. Returns those it cannot."""
         declared = [c for c in self._table.constraints if isinstance(c, CheckConstraint)]
         if not declared:
             return []
@@ -146,23 +139,12 @@ class _Drift(_Core[SchemaType]):
         return issues
 
     async def _ensure_indexes(self, conn: Connection) -> list[str]:
-        """Create every declared index the live table is missing.
+        """Create every declared index the live table is missing: `create_all` emits
+        nothing for a table that exists.
 
-        Needed because SQLAlchemy's `create_all(checkfirst=True)` emits NOTHING
-        for a table it did not create — indexes included. So adding
-        `metadata={"index": True}` (or `"unique": True`) to a dataclass whose
-        table already exists used to add the column and silently never enforce
-        the constraint. `CREATE [UNIQUE] INDEX IF NOT EXISTS` is the SQLite-
-        native way to add one after the fact, and is idempotent.
-
-        A UNIQUE index is pre-checked for existing duplicates: SQLite refuses to
-        build it if any exist, and that error would abort schema init — i.e.
-        boot — for every caller of a database that has been accumulating
-        duplicates precisely BECAUSE the constraint was missing. Deduplicating
-        is a decision for a human with the domain in mind, not for a startup
-        path, so such an index is skipped and its column reported instead.
-
-        Returns the columns left unenforced (empty when everything is in place).
+        A UNIQUE index is not built over duplicates: SQLite's error would stop every
+        program that opens the file, and which row to keep is not for esuls to
+        decide. Returns the columns left without theirs, for the warning.
         """
         # What the table has, by columns and uniqueness: the same index under
         # another name (one made before C9's names, by a migration, by hand)
@@ -206,15 +188,8 @@ class _Drift(_Core[SchemaType]):
             quoted = ", ".join(f'"{c}"' for c in cols)
 
             if unique:
-                # NULLs are NOT duplicates: SQL treats them as distinct, so a
-                # UNIQUE index permits any number of rows with a NULL in the
-                # indexed column(s) — which is the whole reason a nullable
-                # column can be unique at all. Excluding them matters in the
-                # common case: an optional-but-unique column (a handle, a slug,
-                # an external id) is mostly NULL early on, and counting those
-                # NULLs as a conflict would refuse an index SQLite builds
-                # happily. For a composite index the row is exempt if ANY of its
-                # columns is NULL, matching SQLite's own rule.
+                # NULLs are not duplicates: a UNIQUE index allows any number of rows
+                # with a NULL in one of its columns.
                 not_null = " AND ".join(f'"{c}" IS NOT NULL' for c in cols)
                 dupes = await _own_thread_to_the_end(conn.execute, text(
                     f'SELECT COUNT(*) FROM (SELECT 1 FROM "{self.table_name}" '
@@ -230,8 +205,7 @@ class _Drift(_Core[SchemaType]):
                     continue
 
             unique_sql = "UNIQUE " if unique else ""
-            # In a thread: it reads the whole table, 221 ms on the loop for
-            # 300,000 rows.
+            # In a thread: it reads the whole table.
             await _own_thread_to_the_end(conn.execute, text(
                 f'CREATE {unique_sql}INDEX IF NOT EXISTS "{name}" '
                 f'ON "{self.table_name}" ({quoted})'
@@ -248,21 +222,13 @@ class _Drift(_Core[SchemaType]):
         retrofit_names: set[str],
         issues: list[str] | None = None,
     ) -> None:
-        """Diff live schema against dataclass and surface issues.
+        """Report where the live table differs from the dataclass, as a warning or,
+        with `strict_schema=True`, a `RuntimeError`:
 
-        Three flavours of drift, all reported via the same channel:
-          1. Type mismatch — column exists in both, but the declared SQL
-             type is not equivalent under SQLite affinity rules to what
-             the dataclass would produce (`_types_equivalent` handles the
-             common BOOLEAN↔INTEGER, DATETIME↔TEXT, VARCHAR↔TEXT pairs).
-          2. Retrofit NOT NULL violation — a `required=True` column had
-             to be added via ALTER, which cannot enforce NOT NULL on
-             pre-existing rows.
-          3. Orphan column — exists in the DB but no longer declared on
-             the dataclass.
-
-        Each is `logger.warning` by default; with `strict_schema=True`,
-        the first issue is raised as `RuntimeError` to stop the world.
+          1. a column of another type (`_types_equivalent`);
+          2. a `required=True` column added later: ALTER cannot enforce NOT NULL on
+             the rows already there;
+          3. a column no longer declared.
         """
         live = {row[1].lower(): row for row in conn.execute(
             text(f'PRAGMA table_info("{self.table_name}")')).fetchall()}
@@ -305,9 +271,8 @@ class _Drift(_Core[SchemaType]):
                     f"pre-existing rows will have NULL in this column."
                 )
             if isinstance(col.type, (_FromJSONText, _EnumDecorator)) and live_text:
-                # Made by esuls when it stored this annotation as JSON (up to
-                # 0.23 for numbers, 0.28 for the rest), or as text. Compared by
-                # number with a CAST, which no index serves; as text 10 < 9.
+                # Made when esuls stored this annotation as JSON or as text. Compared by
+                # number with a CAST, which no index serves.
                 col.type.live_text = True
                 if isinstance(col.type, _EnumDecorator) and not col.type.numbers:
                     continue

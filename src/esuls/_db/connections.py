@@ -122,7 +122,7 @@ def _on_connect(
 ) -> None:
     """Have each new SQLite connection of the engine set its PRAGMAs, and leave
     the transactions to the `begin` listener: `sqlite3` would COMMIT by itself
-    before a DDL, and a failing migration left its tables behind.
+    before a DDL, and a failed migration would leave its tables behind.
 
     `synchronous` gives the mode, knowing whether the file is in WAL.
     """
@@ -170,44 +170,15 @@ def _listen_on_reader(engine: Engine, synchronous: str, marker: _EngineDisposalM
 def _listen_on_writer(writer: _Writer) -> None:
     """`BEGIN IMMEDIATE`, and with `busy_timeout=0`.
 
-    ── Why IMMEDIATE ────────────────────────────────────────────────────
-    A plain `BEGIN` is DEFERRED: the transaction takes no lock until its
-    first statement, and a read-only one. A transaction that reads and
-    then writes — which is nearly every interesting one, `save()` and
-    `update_fields()` included — therefore has to UPGRADE a shared lock
-    to an exclusive one partway through.
+    IMMEDIATE takes the write lock at the start. A plain BEGIN takes it at the
+    first write, and if another process is writing SQLite then refuses at once,
+    without `busy_timeout`: two readers waiting for each other would never end.
+    With 6 workers on one file, 56% of the writes failed so.
 
-    SQLite refuses that upgrade with SQLITE_BUSY **immediately**, without
-    consulting `busy_timeout`, whenever another connection is already
-    writing. That is not a bug in SQLite: honouring the timeout there
-    would deadlock, since both connections would sit holding a read lock
-    waiting for the other to release one. So the caller gets "database is
-    locked" with no waiting and no retry.
-
-    Inside ONE process it never shows: the writer is one connection, so writers
-    already queue in Python. It appears the moment
-    a second PROCESS opens the same file — N uvicorn workers, a cron job,
-    a maintenance script running beside the app. Measured on a real site
-    with 6 workers: 56% of writes failed and the log took 246.910 lock
-    errors in 70 seconds. With `BEGIN IMMEDIATE` the lock is taken at the
-    start, so there is nothing to upgrade: the same run finished with 0 lock
-    errors and 40% more throughput.
-
-    ── Why `busy_timeout=0` ─────────────────────────────────────────────
-    `busy_timeout` makes SQLite wait for the lock INSIDE the call, and on
-    this layer that call runs on the event loop: while another process held
-    the file, the whole worker — every request it was serving, reads
-    included — stood still for up to 30 seconds (measured: a 3 s lock held
-    elsewhere froze the loop for 3.04 s). So the writer fails fast instead,
-    and `_begin_immediate` does the waiting with `asyncio.sleep`, on the
-    same schedule SQLite would have used. The writer paths take the lock
-    there first and mark the connection as `begun`; the `begin` listener
-    then has nothing left to do.
-
-    A writer path that did NOT take the lock first (a caller who commits inside
-    `transaction()` and keeps going) still works: it falls back to the old
-    blocking wait for that one BEGIN, rather than failing on the first
-    contention.
+    `busy_timeout` waits inside SQLite, that is on the event loop. The writer
+    paths wait in `_begin_immediate` instead, and mark the connection as `begun`:
+    nothing is left to do here. For a caller who commits inside `transaction()`
+    and goes on, this BEGIN waits in SQLite.
     """
     def _synchronous(in_wal: bool) -> str:
         # A durable writer on a WAL file commits without the fsync: the caller
@@ -263,13 +234,8 @@ def _listen_on_writer(writer: _Writer) -> None:
 
 
 class _EngineDisposalMarker:
-    """Mutable token shared between `close()` and the GC finalizer.
-
-    `close()` flips `disposed=True` BEFORE actually
-    disposing; the GC finalizer, when it later fires, checks the flag:
-    still False ⇒ the user dropped the engine without calling `close()`,
-    and we emit a `ResourceWarning` so the leak doesn't go silent.
-    """
+    """Shared by `close()`, which sets `disposed`, and the finalizer, which warns if
+    it is not set."""
     __slots__ = ("disposed",)
 
     def __init__(self) -> None:
@@ -277,13 +243,8 @@ class _EngineDisposalMarker:
 
 
 def _maybe_warn_undisposed_engine(db_path: str, marker: _EngineDisposalMarker) -> None:
-    """Emit ResourceWarning iff the engine reached GC without being disposed.
-
-    Runs in `weakref.finalize` context, so it must be import-time-safe and
-    not require a running event loop. We only warn — the actual fd-level
-    cleanup is the OS's responsibility. The engines are registered per file
-    until `close()`, so in practice this runs at interpreter exit.
-    """
+    """A `ResourceWarning` if the engine was never disposed. Run by
+    `weakref.finalize`, in practice at interpreter exit: no event loop here."""
     if marker.disposed:
         return
     warnings.warn(
@@ -297,13 +258,9 @@ def _maybe_warn_undisposed_engine(db_path: str, marker: _EngineDisposalMarker) -
 
 
 def _get_engines(file: _File) -> tuple[_Writer, Engine]:
-    """The process-wide writer and readers' engine of the file.
-
-    No active disposal happens from a finalizer — a finalizer triggered at GC
-    may run at an arbitrary point. Instead we register a `ResourceWarning`
-    finalizer that fires only when the engine was dropped without `close()`,
-    surfacing the leak instead of letting it go silent.
-    """
+    """The process-wide writer and readers' engine of the file. Dropped without
+    `close()`, they give a `ResourceWarning`: a finalizer may run anywhere, so it
+    does not dispose them."""
     pair = file.opened.engines
     if pair is not None:
         return pair
@@ -322,9 +279,8 @@ def _get_engines(file: _File) -> tuple[_Writer, Engine]:
                       "factory": _WriterConnection},
     ), synchronous, marker)
     # No limit on the reader connections: a checkout happens on the event loop,
-    # and an empty pool made it wait there. A ninth `stream()` or read-only
-    # transaction at once froze every task of the process for 30 s, then
-    # failed. Past `pool_size` a connection is closed when it is given back.
+    # and would wait there for a free one. Past `pool_size` a connection is closed
+    # when it is given back.
     reader = create_engine(
         url,
         pool_size=4,
@@ -358,13 +314,8 @@ _synchronous_by_path: dict[str, str] = {}
 
 
 def _declare_synchronous(file: _File, mode: str) -> None:
-    """Record `PRAGMA synchronous` for a database file, refusing a conflict.
-
-    It is a property of the file's connections, which every AsyncDB on the file
-    shares, so two declarations must agree — and must come before the file is
-    first opened, because an open connection is not reconfigured behind the
-    back of the code already using it.
-    """
+    """Record `PRAGMA synchronous` for a file. Every AsyncDB on the file shares its
+    connections: two declarations must agree, and come before it is opened."""
     key = file.path
     with _db_state_guard:
         declared = _synchronous_by_path.get(key)
@@ -400,9 +351,8 @@ def _rollback_quietly(dbapi: sqlite3.Connection) -> None:
 def _begin(dbapi: sqlite3.Connection) -> None:
     """`BEGIN IMMEDIATE` on the writer, by whoever holds the file's locks.
 
-    A transaction already open there is nobody's: Ctrl-C arrived in the middle
-    of a write, and the loop went on (`python -m asyncio`, a notebook). Every
-    later write failed, and the other processes found the file locked."""
+    A transaction already open there is nobody's: a Ctrl-C in the middle of a
+    write, in a loop that went on (`python -m asyncio`, a notebook)."""
     try:
         dbapi.execute("BEGIN IMMEDIATE")
     except sqlite3.OperationalError as e:
@@ -419,13 +369,9 @@ _CHECKPOINT_FRAMES = 4000
 
 
 # The writer still checkpoints by itself, inside the COMMIT, past this many
-# pages (~40 MB). It takes a background checkpoint that never gets to run, as
-# under `for x in xs: await db.save(x)`: point writes complete without giving
-# the loop back, so no other task runs until the last one.
-#
-# Not with a SQLite that has the WAL-reset bug: that checkpoint runs after the
-# COMMIT, the write lock already let go. Nothing is lost by it: such a loop
-# gives way every `_YIELD_EVERY`, and the WAL stays at ~4100 pages without.
+# pages (~40 MB): for a loop of point writes that never gives a background
+# checkpoint a turn. Not with a SQLite that has the WAL-reset bug, since that
+# checkpoint runs once the write lock is let go.
 def _has_wal_reset_bug(version: tuple[int, int, int]) -> bool:
     return not (version >= (3, 51, 3) or (3, 50, 7) <= version < (3, 51)
                 or (3, 44, 6) <= version < (3, 45))

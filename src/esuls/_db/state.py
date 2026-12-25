@@ -15,31 +15,18 @@ if TYPE_CHECKING:
     from .files import _File, _InLoop
 
 
-# ─── engines (process-global, SYNCHRONOUS) + per-loop locks ──────────────
+# ─── the engines are synchronous ─────────────────────────────────────────
 #
-# The engines are SQLAlchemy's SYNCHRONOUS engines, and the public API stays
-# `async def`. That combination is deliberate, and it is where most of this
-# layer's speed comes from.
+# A point SELECT on a warm page cache takes 4 µs. Through an async driver it took 247: a
+# trip to a thread and back, and SQLAlchemy's greenlets, to keep the loop free during a
+# wait that does not exist.
 #
-# A local SQLite query is not I/O in any sense asyncio cares about: measured on
-# a warm page cache, a point SELECT is **4 microseconds**. Reaching it through
-# the async stack cost 247 — aiosqlite hands the statement to a worker thread
-# and back (one full event-loop yield per statement), and SQLA's async layer
-# bridges every call through greenlets on top. Both exist to keep the loop free
-# during a wait that, here, does not exist: the loop was being suspended for
-# 4 microseconds of work and 240 of ceremony.
+# So the engines are SQLAlchemy's synchronous ones, and bounded work (by a primary key, an
+# index, a LIMIT) runs inline, on the loop. What can touch a whole table goes to a
+# thread: see `_Reading._bounded`.
 #
-# So the driver work happens inline, on the loop, and the awaitable surface is
-# kept for the callers (and because the operations that CAN be slow still need
-# it). The contract that keeps this honest is bounded work — see
-# `AsyncDB._in_thread`: anything that can touch a whole table (fetch_all,
-# stream, aggregate, unfiltered scans, batch writes) is off-loaded to a thread;
-# anything bounded by a primary key, an index or a LIMIT runs inline.
-#
-# Engines are process-global because a synchronous engine has no event loop to
-# be bound to — which also removes the "bound to a different event loop" class
-# of failure the per-loop registry existed to work around. What still binds to
-# a loop is `asyncio.Lock`, so the write locks stay per-loop.
+# The engines are the process's. An `asyncio.Lock` belongs to a loop, so the write locks
+# are one per loop.
 
 _db_state_guard = threading.Lock()
 
@@ -80,13 +67,9 @@ def _this_loop() -> _Loop:
 
 
 def _forget_loop(ref: weakref.ref) -> None:
-    """When a loop ends: give back what it keeps of each file.
-
-    Its shared read connection above all. What is kept refers to the loop through
-    its locks and futures, so the weak key never let go of it: every
-    `asyncio.run()` that read through an instance never closed kept a reader
-    connection for good, and the ninth froze 30 s on an empty pool, then failed.
-    """
+    """When a loop ends: give back what it keeps of each file, its shared read
+    connection above all. What is kept refers to the loop, through its locks and
+    futures: the weak key alone never lets go of it."""
     loop = ref()
     if loop is None:
         return

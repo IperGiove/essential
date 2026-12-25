@@ -30,13 +30,10 @@ _DATES_GRACE = 0.02
 
 
 class _Look:
-    """Which of some queries find a row: read in a thread of its own, on a
-    connection of its own.
+    """Which of some queries find a row: read in a thread, on a connection of its own.
 
-    Of its own so that it outlives the loop that asked: in a program with one
-    `asyncio.run()` per operation each one cancelled the look the last had
-    begun, and dates with an offset were never rewritten. And so that `close()`
-    can end it: SQLite interrupts a query.
+    So it outlives the loop that asked, in a program with one `asyncio.run()` per
+    operation, and `close()` can end it: SQLite interrupts a query.
     """
 
     def __init__(self, path: str, queries: list[tuple[Any, str]]) -> None:
@@ -148,12 +145,10 @@ def _from_old_json(kind: str, sa_type: Any, dialect: Dialect) -> Callable[[Any],
     return _native
 
 
-# Which columns may still hold what esuls up to 0.28 wrote as JSON, in a table
-# of the file itself: every column there was when the table was made, less those
-# looked at since. A str column cannot tell by its values, '"abc"' is JSON and
-# text too. 0.29.0 and 0.30.0 judged by the oldest and newest value, at every
-# start: a column of quoted text (an ETag) lost its quotes, one pair per start.
-# A column that is not in it is never rewritten.
+# Which columns may still hold what esuls up to 0.28 wrote as JSON, in a table of the
+# file itself: every column there was when the table was made, less those looked at
+# since. The values of a str column cannot tell: '"abc"' is JSON, and text too. A column
+# that is not in it is never rewritten.
 #
 # Made only in files where some class has such an alias.
 _OLD_JSON = "_esuls_old_json"
@@ -225,13 +220,12 @@ def _linked_columns(conn: Connection) -> dict[tuple[str, str], set[tuple[str, st
 
 def _convert_old_json(conn: Connection, wanted: dict[tuple[str, str], tuple[str, Any]],
                       pending: set | None = None) -> int:
-    """Rewrite as native what an older esuls wrote as JSON in the columns
-    `wanted`, (table, column) -> (kind, type), and in those tied to them by
-    foreign keys, declared here or not: together, or the references break.
-    `pending`: the columns that may hold JSON at all (`_OLD_JSON`), if not
-    any; those settled here are taken out of it. Each value by itself: one the
-    type cannot read, or a UNIQUE index already holds, stays. Returns how many
-    were rewritten."""
+    """Rewrite as native what an older esuls wrote as JSON in the columns `wanted`,
+    (table, column) -> (kind, type), and in those tied to them by foreign keys:
+    together, or the references break. `pending`: the columns that may hold JSON at
+    all (`_OLD_JSON`); those settled here are taken out of it. A value the type
+    cannot read, or a UNIQUE index already holds, stays. Returns how many were
+    rewritten."""
     dbapi = _dbapi_of(conn)
     live = {(t.lower(), c.lower()): (t, c, ddl or "") for t, c, ddl in conn.exec_driver_sql(
         "SELECT m.name, c.name, c.type FROM sqlite_master m, pragma_table_info(m.name) c "
@@ -314,11 +308,9 @@ def _convert_old_json(conn: Connection, wanted: dict[tuple[str, str], tuple[str,
 
 
 def _settle_old_json(conn: Connection, table: Table, others: list[Table]) -> None:
-    """At the first use of an existing `table`: what esuls up to 0.28 wrote as
-    JSON in it becomes native, once for good (`_OLD_JSON`).
-
-    In every table declared on the file at the same time: a query that joins
-    two on such a column found nothing until both had been used."""
+    """At the first use of an existing `table`: what esuls up to 0.28 wrote as JSON in
+    it becomes native, once for good (`_OLD_JSON`). In every table declared on the file
+    at the same time, for the queries that join two on such a column."""
     aliases = _aliases_of(table)
     if not _has_old_json_list(conn):
         if not aliases:

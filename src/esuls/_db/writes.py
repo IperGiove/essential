@@ -21,27 +21,19 @@ if TYPE_CHECKING:
     from .files import _File
 
 
-# ─── the write path: lock wait, precompiled statements, group commit ─────
+# ─── the write path ──────────────────────────────────────────────────────
 #
-# Three things happen here, each one measured before it was written:
+# 1. The wait for another process's write lock happens on the event loop
+#    (`_begin_immediate`), never inside SQLite.
 #
-# 1. The wait for ANOTHER PROCESS's write lock happens on the event loop
-#    (`_begin_immediate`), never inside SQLite. A worker waiting for the file
-#    keeps serving everything else.
+# 2. Point writes (`save`, `update_fields`, `delete` by id) run a statement compiled
+#    once per shape (`_FastStmt`) on the sqlite3 connection. SQLAlchemy compiles an
+#    upsert at every call (`ON CONFLICT DO UPDATE` has no cache key): 334 µs a save,
+#    against 15. Errors are wrapped into the SQLAlchemy exceptions callers catch.
 #
-# 2. Point writes (`save`, `update_fields`, `delete` by id) run a statement
-#    compiled ONCE per shape (`_FastStmt`) on the raw sqlite3 connection.
-#    SQLAlchemy could not cache the upsert (`ON CONFLICT DO UPDATE` has no cache
-#    key), so it rebuilt and recompiled it on every save: 334 µs per save
-#    against 15 µs for the same upsert + COMMIT in sqlite3. Errors are wrapped
-#    back into the SQLAlchemy exceptions callers already catch.
-#
-# 3. Point writes that find the writer busy queue up per database file, and
-#    the queue commits them as ONE transaction (`_drain_writes`), each inside a
-#    SAVEPOINT so one bad write fails alone. Under `synchronous=FULL` a commit
-#    waits for the disk (~1.1 ms here); one per write capped the file at ~900
-#    writes/s, one per group does not. With nothing in the way a write never
-#    queues: it runs at once, as before (`_try_inline_write`).
+# 3. Point writes that find the writer busy queue up, and the queue commits them as
+#    ONE transaction (`_drain_writes`), each inside a SAVEPOINT so that one bad write
+#    fails alone. With nothing in the way a write runs at once (`_try_inline_write`).
 
 
 _NOT_NOW = object()
@@ -49,13 +41,11 @@ _NOT_NOW = object()
 def _try_inline_write(lock: _WriteLock, stmt: _FastStmt, params: tuple) -> Any:
     """The uncontended point write: BEGIN, the statement, COMMIT, right here.
 
-    The caller has checked that nothing in this process holds or awaits the
-    write lock, and nothing below awaits, so nothing can interleave. Returns
-    the rowcount, or `_NOT_NOW` when the write has to queue instead: another
-    process holds the lock or waits for its turn, or the write is durable. A durable write waits for
-    the disk anyway, and in the queue it shares its COMMIT with the others:
-    measured, committing each one here instead wrote the same pages to the WAL
-    once per write, and 64 concurrent writers fell from 7,890 to 4,926/s.
+    The caller has checked that nothing in this process holds or awaits the write
+    lock, and nothing below awaits, so nothing can interleave. Returns the rowcount,
+    or `_NOT_NOW` when the write has to queue: another process holds the lock or
+    waits for its turn, or the write is durable, and in the queue it shares its
+    COMMIT with others.
     """
     file = lock.file
     writer, _ = _get_engines(file)
@@ -174,13 +164,11 @@ def _expire_at_deadline(queue: _WriteQueue, loop: asyncio.AbstractEventLoop) -> 
 
 
 def _run_group(dbapi: sqlite3.Connection, batch: list[_Queued]) -> list[_Outcome]:
-    """Run a group of point writes in the open transaction, then COMMIT.
+    """Run a group of point writes in the open transaction, then COMMIT. Returns one
+    `(rowcount, error)` per member.
 
-    Returns one `(rowcount, error)` per member. Each member of a multi-write
-    group runs inside its own SAVEPOINT, so a constraint violation undoes that
-    write alone and the rest still commit — the same outcome each caller got
-    when every write had its own transaction. What the members DO share is the
-    COMMIT: if it fails, every write in the group fails with it.
+    In a group of several each runs in its own SAVEPOINT: one that breaks a
+    constraint is undone alone. If the COMMIT fails, they all fail with it.
     """
     outcomes: list[_Outcome] = []
     if len(batch) == 1:
@@ -198,10 +186,8 @@ def _run_group(dbapi: sqlite3.Connection, batch: list[_Queued]) -> list[_Outcome
             except Exception as e:
                 own = _wrap_db_error(e, stmt.sql, params, stmt.dialect)
                 if not _in_transaction(dbapi):
-                    # SQLite rolled it all back (a full disk): the writes before
-                    # this one went with it, the rest have not run. They go
-                    # again; every one was told "no such savepoint", the disk's
-                    # error hidden.
+                    # SQLite rolled it all back (a full disk): the writes before this one
+                    # went with it, the rest have not run. They go again.
                     done = len(outcomes)
                     return [*[(None, _REQUEUED)] * done, (None, own),
                             *[(None, _REQUEUED)] * (len(batch) - done - 1)]
@@ -290,11 +276,9 @@ async def _commit_group(
 async def _drain_writes(queue: _WriteQueue, lock: _WriteLock) -> None:
     """Commit everything queued for one database file, a group at a time.
 
-    A task of its own, not one of the callers': a caller cancelled while its
-    write waits must not strand the writes queued behind it. A write whose
-    caller was cancelled before its group started is skipped; one cancelled
-    after that may still commit (the caller has stopped listening, the
-    database has not).
+    A task of its own: a caller cancelled while its write waits must not strand
+    those behind it. A write cancelled before its group starts is skipped; after
+    that it may still commit.
     """
     file, loop = lock.file, asyncio.get_running_loop()
     batch: list[_Queued] = []
@@ -318,11 +302,8 @@ async def _drain_writes(queue: _WriteQueue, lock: _WriteLock) -> None:
                     _fail_group(queue, batch, e, loop.time())
                     batch = []
                     continue
-                # Again, now that the lock is ours: the wait for it can be long,
-                # and a caller that gave up meanwhile must not be written. What
-                # was queued meanwhile joins the group: a write that came a
-                # step of the loop later (`_YIELD_EVERY`) made a COMMIT of its
-                # own.
+                # Again, now that the lock is ours: a caller that gave up during the wait
+                # must not be written, and what was queued meanwhile joins the group.
                 batch = [item for item in batch if not item.fut.done()]
                 queue.fill(batch)
                 if not batch:

@@ -21,13 +21,10 @@ from sqlalchemy.types import TypeDecorator, TypeEngine
 
 from .common import _B64_PREFIX
 
-# ─── TypeDecorators ──────────────────────────────────────────────────────
+# ─── column types ────────────────────────────────────────────────────────
 #
-# Each Python-level type that needs a roundtrip gets a SQLA TypeDecorator.
-# These attach to specific columns; bare `str` columns get plain `Text`
-# (no JSON guessing). This is the structural fix for the previous
-# `_deserialize_value` `json.loads(value)` fallback that silently
-# converted str-holding-"123" into int 123.
+# One for each Python type that SQLite does not have. A `str` column is plain `Text`:
+# what it holds is never guessed.
 
 
 def _unquoted(value: Any) -> Any:
@@ -46,10 +43,9 @@ def _unquoted(value: Any) -> Any:
 
 
 def _read_old_json(value: Any, parse: Callable[[str], Any]) -> Any:
-    """`parse` of the text in a value an older esuls stored as JSON; that text
-    itself if the type cannot read it. Up to 0.28 a "" or an "N/A" under
-    `NewType("Money", Decimal)` came back as it was; from 0.29 it made every
-    find() of the table raise."""
+    """`parse` of the text in a value an older esuls stored as JSON; that text itself
+    if the type cannot read it, as a "" or an "N/A" under `NewType("Money", Decimal)`:
+    one such row must not fail every find() of the table."""
     plain = _unquoted(value)
     if plain is value:
         return parse(value)
@@ -60,13 +56,11 @@ def _read_old_json(value: Any, parse: Callable[[str], Any]) -> Any:
 
 
 def _enum_member(enum_cls: type[enum.Enum], value: Any) -> enum.Enum:
-    """The member for a stored value, also when it was stored as text: an
-    Enum whose values are ints, in a TEXT column or as a JSON key, comes back
-    as '2', and `Level('2')` is no member.
+    """The member for a stored value, also when it was stored as text: an Enum whose
+    values are ints, in a TEXT column or as a JSON key, comes back as '2'.
 
-    The class itself is asked last: a `_missing_` that returns a default took
-    '2' for unknown, every member read back as that default, and the next save
-    wrote it."""
+    The class itself is asked last: its `_missing_` may answer anything with a
+    default."""
     try:
         member = enum_cls._value2member_map_.get(value)
     except TypeError:                   # not hashable
@@ -92,22 +86,12 @@ def _enum_member(enum_cls: type[enum.Enum], value: Any) -> enum.Enum:
 
 
 class _UTCDateTimeDecorator(TypeDecorator):
-    """TZ-aware datetime stored as ISO 8601 in UTC (Text column).
+    """A datetime as ISO 8601 text, always in UTC, read back timezone-aware: SQLAlchemy's
+    `DateTime(timezone=True)` loses the offset on SQLite.
 
-    SQLA's stock `DateTime(timezone=True)` on SQLite parses datetimes
-    through a regex that drops the offset on read — naive datetime
-    returned for what was stored as tz-aware. We bypass it by handling
-    `isoformat()` / `fromisoformat()` ourselves.
-
-    Always written in UTC, filters included: SQLite compares the text, and
-    "10:30+01:00" sorts after "10:00+00:00" though it is half an hour before
-    it. A datetime in another zone was stored with its own offset and compared
-    as text, so "the last 30 minutes, Rome time" counted nothing and
-    `delete_many(created_at__lt=...)` deleted what it should have kept. Rows
-    stored that way before are rewritten in UTC (`AsyncDB._fix_stored_values`).
-
-    Naive datetimes on the bind path are assumed UTC (legacy data from
-    before the UTC switch). The result path always returns tz-aware UTC.
+    In UTC, filters included, because SQLite compares the text: "10:30+01:00" sorts
+    after "10:00+00:00", half an hour later. Rows stored otherwise by older versions
+    are rewritten (`_fix_stored_values`). A naive datetime is taken as UTC.
     """
     impl = Text
     cache_ok = True
@@ -155,20 +139,11 @@ def _in_utc_text(value: Any) -> str | None:
 
 
 class _TimeDecorator(TypeDecorator):
-    """Time-of-day stored as ISO 8601 (Text column).
+    """A time of day as ISO 8601 text.
 
-    `datetime.time` has no native SQLite storage class, so — like
-    `_UTCDateTimeDecorator` does for `datetime` — we store `isoformat()`
-    ("13:45:00", "09:30:00.500000", optionally "13:45:00+02:00") and parse
-    it back with `time.fromisoformat()`. Without this, a `time` field would
-    fall through to `_JSONDecorator`, whose `json.loads` raises on the
-    colons in an ISO time string.
-
-    An offset is kept as written, and compared as text: right between times
-    with the same one, not between different ones. 0.29.0 and 0.30.0 stored the
-    time in UTC, where 01:00+02:00 is 23:00 of the day before: it came back as
-    another time, after 08:00+02:00 instead of before it, and the offsets of
-    the rows already there were lost.
+    An offset is kept as written, and compared as text: right between times with the
+    same one, not between different ones. In UTC it would be another time:
+    01:00+02:00 is 23:00 of the day before.
     """
     impl = Text
     cache_ok = True
@@ -198,8 +173,8 @@ class _UUIDDecorator(TypeDecorator):
     cache_ok = True
 
     def coerce(self, value: Any) -> Any:
-        """The value to be written, if it is a UUID or the text of one: any
-        other text was saved, and every find() of the table then failed on it."""
+        """The value to be written, if it is a UUID or the text of one: any other text
+        would fail every find() of the table."""
         if not isinstance(value, uuid.UUID):
             try:
                 uuid.UUID(value)
@@ -220,13 +195,8 @@ class _UUIDDecorator(TypeDecorator):
 
 
 class _EnumDecorator(TypeDecorator):
-    """Stores `enum.value`; reconstructs via `enum_cls(value)`.
-
-    Pass `impl_cls=Integer` for IntEnum/IntFlag, `impl_cls=Text` for
-    StrEnum and regular Enum. The class-level `impl = Text` satisfies
-    SQLA's "TypeDecorator needs an impl" check; `load_dialect_impl`
-    overrides to the per-instance impl at dialect-compile time.
-    """
+    """An Enum by its `value`: `impl_cls=Integer` for IntEnum and IntFlag, `Text` for
+    the others."""
     impl = Text
     cache_ok = True
 
@@ -286,12 +256,10 @@ class _EnumDecorator(TypeDecorator):
 
 
 class _FromJSONText(TypeDecorator):
-    """A plain INTEGER / REAL / NUMERIC / BOOLEAN column for an annotation that
-    esuls stored as JSON text: a `NewType`, a `type X = ...` alias, `int |
-    float`, an int `Literal` (up to 0.23), a bool under an alias (up to 0.28).
-    A table made then still has a TEXT column holding '5': it is read back as
-    the number, and compared as one, by CAST (`text_column`, set by the
-    schema check): as text 10 < 9."""
+    """A plain INTEGER / REAL / NUMERIC / BOOLEAN column for an annotation that older
+    versions stored as JSON text: a `NewType`, a `type X = ...` alias, `int | float`.
+    A table made then still has a TEXT column holding '5': it is read back as the
+    number, and compared as one, by CAST (`text_column`, set by the schema check)."""
     impl = Integer
     cache_ok = True
 

@@ -45,17 +45,8 @@ def _json_encode_default(v: Any) -> Any:
     raise TypeError(f"Object of type {type(v).__name__} is not JSON serialisable")
 
 
-# Annotation-driven key coercion for JSON dict columns. When a dataclass
-# field is declared `Dict[K, V]`, the column-level `_JSONDecorator` reads
-# `K` and uses the matching callable to restore the original key type on
-# load. JSON serialises non-string keys as strings (lossy by design), so
-# without this the read path returns `Dict[str, V]` regardless of `K`.
-#
-# Limitation: only applies at the column boundary. Nested dicts inside a
-# list/dict column (e.g. `List[Dict[int, X]]`) are NOT coerced — JSON
-# loses that nesting information and we can't recover it from the
-# annotation. If you need full-fidelity nested keys, coerce at the
-# application boundary.
+# JSON has only text keys: how those of a `Dict[K, V]` column become `K` again. Only for
+# the column's own dict, not for one nested in it (`List[Dict[int, X]]`).
 _KEY_COERCIONS: dict[type, Callable[[Any], Any]] = {
     int: int,
     float: float,
@@ -69,12 +60,7 @@ _KEY_COERCIONS: dict[type, Callable[[Any], Any]] = {
 
 
 def _coercion_for_key_type(key_type: Any) -> Callable[[Any], Any] | None:
-    """Return a callable that converts a JSON-loaded `str` key back to `key_type`.
-
-    Returns None for `str` (the no-op default) and for types we don't
-    know how to coerce (the value falls through as str — preserving the
-    pre-coercion behaviour for unrecognised types).
-    """
+    """What turns a JSON key back into `key_type`, or None if it stays text."""
     if key_type is None or key_type is str:
         return None
     if isinstance(key_type, type) and issubclass(key_type, enum.Enum):
@@ -85,10 +71,8 @@ def _coercion_for_key_type(key_type: Any) -> Callable[[Any], Any] | None:
         return None
 
     def _key(k: Any) -> Any:
-        # Only text is read: `from_dict(to_dict())` without JSON between has
-        # the keys as they were, and True became False. And a key the type does
-        # not have stays text: one None in a Dict[int, X] made every find() of
-        # the table raise.
+        # Not text: from `from_dict(to_dict())`, without JSON between. And a key the
+        # type does not have stays text: one bad key must not fail every read.
         if not isinstance(k, str):
             return k
         try:
@@ -99,15 +83,8 @@ def _coercion_for_key_type(key_type: Any) -> Callable[[Any], Any] | None:
 
 
 def _stringify_dict_key(k: Any) -> Any:
-    """Convert a dict key to something `json.dumps` will accept.
-
-    JSON only allows str / int / float / bool / None as keys, and
-    `json.dumps` stringifies the non-string variants automatically.
-    Other types (Decimal, UUID, etc.) need explicit conversion or
-    `json.dumps` raises TypeError. We mirror the value-side
-    `_json_encode_default` for symmetry, so a key written via the JSON
-    column comes back through the right coercion on read.
-    """
+    """A dict key as `json.dumps` accepts it: Decimal, UUID and the others as
+    `_json_encode_default` writes them as values."""
     if isinstance(k, (str, int, float, bool)) or k is None:
         return k
     if isinstance(k, (date, datetime, time)):
@@ -123,24 +100,12 @@ def _stringify_dict_key(k: Any) -> Any:
 
 
 class _JSONDecorator(TypeDecorator):
-    """JSON-encoded TEXT column for list / dict / set / nested dataclass fields.
+    """A list, dict, set or nested dataclass, as JSON text. Never for a `str`
+    column: '123' would come back as an int.
 
-    NEVER attach this to a bare `str` column — that is the bug being fixed.
-
-    For `Dict[K, V]` columns, pass `key_coercion=<callable>` to restore
-    the original key type on read (`{1: 0.5}` round-trips as `{1: 0.5}`
-    instead of `{"1": 0.5}`). Without `key_coercion`, JSON behavior is
-    preserved (all keys are str on read).
-
-    Other annotation-vs-runtime footguns to remember (dataclass annotations
-    are NOT enforced at runtime — these are JSON limitations):
-
-      - `Tuple[X, ...]`: JSON has no tuple, so `(1, 2)` round-trips as
-        `[1, 2]` (a list). Declare `List[X]` if you care about the runtime
-        type matching the annotation.
-      - `Set[X]` / `FrozenSet[X]`: same — round-trips as list (order loss).
-      - Nested dict keys (`List[Dict[int, X]]`) are NOT coerced —
-        `key_coercion` only fires at the column boundary.
+    `key_coercion` gives the keys of a `Dict[K, V]` their type back on read. What
+    JSON does not have stays lost: a tuple or a set is read back as a list, and the
+    keys of a nested dict (`List[Dict[int, X]]`) as text.
     """
     impl = Text
     cache_ok = True
@@ -152,10 +117,9 @@ class _JSONDecorator(TypeDecorator):
             # JSON string loses its quotes, so 'se%' matches "sell".
             if op in (sa_operators.like_op, sa_operators.not_like_op,
                       sa_operators.ilike_op, sa_operators.not_ilike_op):
-                # Text that is not JSON (written by another program) as it is:
-                # json_extract failed the whole query on it. A JSON string by
-                # its value. A list or an object as written, its escapes
-                # (\\u00e9) written out: '%café%' found nothing.
+                # Text that is not JSON (written by another program) as it is: on it
+                # json_extract fails the whole query. A JSON string by its value. A list
+                # or an object as written, with its escapes (\\u00e9) written out.
                 x = self.expr
                 plain = type_coerce(case(
                     # A NaN, which Python writes and SQLite does not take for
@@ -215,16 +179,11 @@ class _JSONDecorator(TypeDecorator):
 
 def _json_reader(tp: Any, _open: dict | None = None) -> Callable[[Any], Any] | None:
     """How to turn the decoded JSON of a field annotated `tp` back into what the
-    annotation says, or None when the JSON is it already.
-
-    JSON has strings for Decimal, dates and UUIDs, objects for dataclasses:
-    `List[Decimal]` came back as strings, an `Optional[Point]` as a dict.
-    Containers stay lists, as documented for sets and tuples.
+    annotation says (JSON has text for Decimal, dates and UUIDs, objects for
+    dataclasses), or None when it is that already. Sets and tuples stay lists.
 
     `_open`: the dataclasses and aliases this call is inside of, each with its
-    reader once made. One that refers to itself, `children: List["Node"]` or
-    `type Tree = dict[str, Tree]`, was followed for ever, and the AsyncDB could
-    not be constructed.
+    reader once made, for one that refers to itself (`children: List["Node"]`).
     """
     _open = {} if _open is None else _open
     alias, tp = tp, _resolve_alias(_unwrap_optional(_resolve_alias(tp)))
@@ -291,8 +250,7 @@ def _reader_of(tp: Any, _open: dict) -> Callable[[Any], Any] | None:
             return None
         return lambda v: [x if x is None else elem(x) for x in v] if isinstance(v, list) else v
     if origin is tuple and args and args != ((),):
-        # A tuple of fixed length, `Tuple[Decimal, Decimal]`: came back as
-        # strings. A list, as other tuples.
+        # A tuple of fixed length, `Tuple[Decimal, Decimal]`: a list, as other tuples.
         each = [_json_reader(a, _open) for a in args]
         if all(r is None for r in each):
             return None
@@ -317,6 +275,6 @@ def _json_text(stored: Any) -> str | None:
         out = json.dumps(json.loads(stored), ensure_ascii=False)
     except (ValueError, TypeError):
         return stored
-    # Half a surrogate pair is no text to SQLite: one such row failed every
-    # LIKE on the column.
+    # Half a surrogate pair is no text to SQLite: one such row fails every LIKE on
+    # the column.
     return out.encode("utf-8", "replace").decode()

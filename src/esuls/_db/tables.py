@@ -70,24 +70,9 @@ def _literal_type(tp: Any) -> type | None:
 def _shared_table(file: _File, table_name: str, schema_class: type) -> tuple[MetaData, Table]:
     """The MetaData of the file and this schema's Table inside it.
 
-    Re-declaring a table is normal and has two shapes, both supported:
-
-      * the SAME schema class again — a module imported twice, a fixture
-        rebuilt. The Table already there is returned, so the two AsyncDB
-        instances share one object instead of fighting over the name. The test
-        is identity, not shape: see the note at the rebuild below.
-      * a DIFFERENT schema on the same table — which is what schema DRIFT
-        looks like from inside one process: a dataclass that gained a column
-        since the table was created. The new declaration REPLACES the old one
-        in the MetaData, because it is the one describing what the caller now
-        wants; the retrofit path (`ALTER TABLE ADD COLUMN` + the drift check)
-        is what reconciles it with the live database.
-
-    Replacing rather than refusing keeps the second case working, and it is
-    also the honest default: before the MetaData was shared, each AsyncDB
-    silently had its own view of the table anyway, so "the newest declaration
-    describes the table" is what the library already did — only now the other
-    tables on this file can see it, which is the whole point.
+    The same class again gives the Table already there. A different one on the same
+    table, as when a dataclass has gained a column, replaces it: the newest
+    declaration says what the caller wants, and the live table is brought to it.
     """
     with _db_state_guard:
         metadata = file.metadata
@@ -95,13 +80,8 @@ def _shared_table(file: _File, table_name: str, schema_class: type) -> tuple[Met
         if existing is not None:
             if file.owners.get(table_name) is schema_class:
                 return metadata, existing
-            # A DIFFERENT class: rebuild, always. Comparing the two by column
-            # names would look like a safe shortcut and is not — v1 and v2 of a
-            # schema routinely have identical columns and differ only in the
-            # field metadata (`index`, `unique`), which lives in the Table's
-            # indexes rather than its columns. Reusing v1's Table there means
-            # the declared index is never created and the constraint reads as
-            # enforced while duplicates keep being accepted.
+            # Even with the same columns: `index` and `unique` are in the Table's
+            # indexes, and with the old Table a new one would never be created.
             logger.debug(
                 f"table {table_name!r} on {file.path} re-declared by "
                 f"{schema_class.__name__}; the previous declaration is replaced"
@@ -137,11 +117,9 @@ def _python_to_sa_type(ftype: Any) -> TypeEngine[Any]:
     if ftype is not None and _resolve_alias(ftype) is not ftype:
         inner = _resolve_alias(ftype)
         mapped = _python_to_sa_type(_unwrap_optional(inner))
-        # Stored as what it stands for. Up to 0.28 everything but numbers was
-        # JSON: `Money = NewType("Money", Decimal)` held '"9.50"', compared and
-        # summed as text, a datetime kept its offset. Old rows are rewritten
-        # (`_settle_old_json`), and read back meanwhile: each type also takes
-        # the JSON text (`_unquoted`).
+        # Stored as what it stands for. Up to 0.28 it was JSON text: old rows are
+        # rewritten (`_settle_old_json`), and each type reads that text meanwhile
+        # (`_unquoted`).
         if type(mapped) in (Integer, Float, Boolean):
             return _FromJSONText(type(mapped)())
         if type(mapped) is Date:
@@ -162,18 +140,12 @@ def _python_to_sa_type(ftype: Any) -> TypeEngine[Any]:
     if ftype is bytes:
         return LargeBinary()
     if ftype is datetime:
-        # Custom decorator (not SQLA's DateTime(timezone=True)) because
-        # SQLA's SQLite path strips the offset on read. The decorator
-        # stores ISO-with-offset and reads back tz-aware UTC datetimes,
-        # closing the naive-local timestamp footgun.
+        # SQLAlchemy's DateTime(timezone=True) loses the offset on SQLite.
         return _UTCDateTimeDecorator()
     if ftype is date:
         return Date()
     if ftype is time:
-        # No native SQLite time type and SQLA's Time() doesn't round-trip
-        # on SQLite; store ISO 8601 text (see _TimeDecorator). Without this
-        # branch `time` falls through to the JSON fallback, which can't read
-        # an ISO time string back ("12:03:00" is not valid JSON).
+        # Neither SQLite nor SQLAlchemy's Time() on it have one.
         return _TimeDecorator()
     if ftype is float:
         return Float()
@@ -258,8 +230,8 @@ def _or_null(tokens: Sequence[str]) -> tuple[str, ...]:
 def _checks_in(ddl: str) -> list[tuple[str, ...]]:
     """The CHECKs of a CREATE TABLE."""
     tokens = _sql_tokens(ddl)
-    # The tokens as they are: joined and read again, `"in progress"` was two, and
-    # the CHECK was added once more at every start (0.32.0).
+    # The tokens as they are, to be compared: joined and read again, one like
+    # `"in progress"` would be two.
     return [_bare(tokens[i + 1:_closes(tokens, i + 1) + 1])
             for i in range(len(tokens) - 1) if tokens[i] == "check" and tokens[i + 1] == "("]
 
@@ -317,17 +289,12 @@ def _change_default(dbapi: sqlite3.Connection, table: str, column: str, old: str
 
 
 def _constraint(c: Any, schema_class: type) -> CheckConstraint | UniqueConstraint:
-    """A `__table_constraints__` entry as SQLAlchemy takes it.
-
-    The README and the docstrings wrote them as SQL ("CHECK (age >= 0)"), which
-    SQLAlchemy refuses: the documented form could not be constructed. CHECK and
-    UNIQUE are taken as text.
-    """
+    """A `__table_constraints__` entry as SQLAlchemy takes it: CHECK and UNIQUE may be
+    written as SQL."""
     if not isinstance(c, str):
         return c
     if (m := _CHECK_TEXT.match(c)):
-        # As written: ':none' in it was taken for a parameter, and the table
-        # made with NULL in its place.
+        # As written: SQLAlchemy would take a ':none' in it for a parameter.
         return CheckConstraint(m.group(1).replace(":", "\\:"))
     if (m := _UNIQUE_TEXT.match(c)):
         return UniqueConstraint(*(x.strip().strip('"') for x in m.group(1).split(",")))
@@ -338,36 +305,24 @@ def _constraint(c: Any, schema_class: type) -> CheckConstraint | UniqueConstrain
 
 
 def _table_from_schema(metadata: MetaData, table_name: str, schema_class: type) -> Table:
-    """Build a SQLA `Table` from a dataclass schema.
+    """The SQLAlchemy `Table` of a dataclass.
 
-    Honours field metadata: `primary_key`, `unique`, `index`, `required`,
-    `foreign_key` (+ optional `on_delete`). `unique` and `index` become
-    separate `Index` objects (not inline) so schema-drift `ALTER TABLE ADD
-    COLUMN` + a fresh `CREATE INDEX IF NOT EXISTS` keep working uniformly.
+    From the metadata of each field: `primary_key`, `unique`, `index`, `required`,
+    `foreign_key`, `on_delete`. `unique` and `index` become `Index` objects, which can
+    be added to a table that exists.
 
-    `foreign_key` takes `"<table>.<column>"` and resolves against the OTHER
-    tables declared on the same database file, which the shared MetaData
-    (`_shared_table`) is what makes possible:
+    `foreign_key` names a column of another table of the same file:
 
         parent_id: str = field(default=None, metadata={
             "index": True, "foreign_key": "parent.id", "on_delete": "CASCADE"})
 
-    Declaration order does not matter (SQLAlchemy resolves the reference when
-    the DDL is emitted, not here), but the referenced model's AsyncDB must
-    have been CONSTRUCTED — normally: its module imported — before the first
-    use of this one, and must point at the same file. `PRAGMA foreign_keys=ON`
-    is already set on every connection, so the constraint is enforced by
-    SQLite: an orphan INSERT raises IntegrityError and `ON DELETE CASCADE`
-    happens in the database, not in the application.
+    The order of declaration does not matter, but the AsyncDB of the other table must
+    have been constructed before the first use of this one.
 
-    Two optional class-level attributes are honoured:
-      - `__unique_together__`: list of column-name tuples, e.g.
-        `[("user_id", "external_id")]`. Each tuple becomes a
-        `UniqueConstraint` and is registered as a valid
-        composite conflict target on the AsyncDB instance.
-      - `__table_constraints__`: list of raw SQL constraint strings
-        (CHECK, etc.). Use `__unique_together__` for composite uniques
-        — it's structurally introspectable, the raw-SQL form is not.
+    From the class:
+      - `__unique_together__`: tuples of columns, e.g. `[("user_id", "external_id")]`,
+        each a UNIQUE and a target for `on_conflict`.
+      - `__table_constraints__`: other constraints, as SQL.
     """
     type_hints = get_type_hints(schema_class, include_extras=False)
     columns: list[Column] = []

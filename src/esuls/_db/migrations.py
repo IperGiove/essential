@@ -18,11 +18,10 @@ if TYPE_CHECKING:
     from .block import ConnLike
 
 
-# ─── schema versioning (tier 2): file-based migrations ────────────────────
+# ─── file-based migrations ───────────────────────────────────────────────
 #
-# Convention: AsyncDB probes `<db_path>.parent / "migrations"` and applies
-# any script whose `version` exceeds the live `PRAGMA user_version`.
-# Migrations are plain Python modules:
+# In `<db_path>.parent / "migrations"`, each applied if its `version` is over the live
+# `PRAGMA user_version`:
 #
 #     # migrations/001_add_email.py
 #     version = 1
@@ -31,23 +30,13 @@ if TYPE_CHECKING:
 #     async def upgrade(conn):
 #         await conn.execute(text("ALTER TABLE users ADD COLUMN email TEXT"))
 #
-# Validation rules:
-#   - filenames match `NNN_*.py` where NNN is the version (zero-padded ok)
-#   - versions start at 1 and form a contiguous sequence (no gaps, no dupes)
-#   - each module defines `version: int`, `description: str`,
-#     `async def upgrade(conn)`.
-#
-# Forward-only by design. We deliberately do NOT support `downgrade()`:
-# automated schema rollbacks are dangerous in practice and tempt users
-# to write reversible migrations that aren't actually reversible (e.g.
-# SQLite can't DROP COLUMN before 3.35; backfilled data is often lost
-# on rollback). For ad-hoc rollback, restore from backup or write a
-# forward migration that undoes the change.
+# The versions start at 1, without gaps or duplicates, and match the file names. There
+# is no `downgrade()`: data dropped by a migration does not come back with it. Restore a
+# backup, or write a migration that undoes the change.
 
 _MIGRATION_FILENAME = re.compile(r"^(\d+)_.+\.py$")
-# A file that looks like a migration and is not one: refused, not skipped. A
-# hyphen or a space in the name used to make it invisible, and a migration that
-# does not run while the ones after it do is worse than none.
+# A file that looks like a migration and is not one (a hyphen or a space in the
+# name): refused, not skipped, or the ones after it would run without it.
 _LOOKS_LIKE_MIGRATION = re.compile(r"^\d")
 
 
@@ -59,24 +48,14 @@ class _Migration:
     source: Path
 
 
-# Process-wide cache for migration modules: key is (abs path, mtime_ns).
-# A file edit invalidates the cache automatically; same-file re-imports
-# are reused. Stops `_ensure_engines()` from re-executing every migration
-# module on every (instance, loop) — important for test suites that
-# create many short-lived AsyncDBs against a shared migrations dir.
+# The modules already loaded, by absolute path and mtime: loaded once, however many
+# AsyncDBs look at the folder, and again if the file changes.
 _migration_module_cache: dict[tuple[str, int], Any] = {}
 
 
 def _load_migration_module(fp: Path) -> Any:
-    """Import (or return cached) the migration module at `fp`.
-
-    Cache key is (resolved path, mtime_ns). Editing the file produces a
-    new key; identical re-imports are free. Any error from the module's
-    top-level execution (`SyntaxError`, `ImportError`, anything raised
-    at import time) is wrapped in a `RuntimeError` that points to the
-    migration file by name — otherwise the traceback shows the synthetic
-    `_esuls_migration_*` module name and the user has to dig.
-    """
+    """The migration module at `fp`, loaded once (`_migration_module_cache`). Whatever
+    it raises becomes a `RuntimeError` that names the file."""
     stat = fp.stat()
     key = (str(fp.resolve()), stat.st_mtime_ns)
     module = _migration_module_cache.get(key)
@@ -100,12 +79,8 @@ def _load_migration_module(fp: Path) -> Any:
 
 
 def _discover_migrations(migrations_dir: Path) -> list[_Migration]:
-    """Load + sort + validate migration scripts in `migrations_dir`.
-
-    Raises `ValueError` on gaps, duplicate versions, or invalid module
-    structure. Returns an empty list if the directory has no matching
-    files (an empty `migrations/` is not an error).
-    """
+    """The migrations in the folder, in order. `ValueError` for gaps, duplicate
+    versions, or a module without what it needs. No files is no error."""
     candidates = sorted(
         p for p in migrations_dir.glob("*.py")
         if _MIGRATION_FILENAME.match(p.name)
@@ -163,12 +138,8 @@ def _discover_migrations(migrations_dir: Path) -> list[_Migration]:
 
 
 def discover_migrations(migrations_dir: Path) -> list[dict[str, Any]]:
-    """Public introspection of migration files without opening a db.
-
-    Returns one dict per migration with `version`, `description`, and
-    `source` (filename). For "applied vs pending" status against a real
-    db, instantiate AsyncDB and call `await db.list_migrations()`.
-    """
+    """The migrations in a folder, without opening a db: `version`, `description` and
+    `source` of each. Which are applied: `await db.list_migrations()`."""
     return [
         {
             "version": m.version,
@@ -180,12 +151,8 @@ def discover_migrations(migrations_dir: Path) -> list[dict[str, Any]]:
 
 
 class _Ran:
-    """A statement already executed, which may still be awaited.
-
-    `conn.execute(...)` in a migration runs at once, awaited or not: without
-    the `await` the coroutine never ran, the migration was stamped as applied
-    and never did anything.
-    """
+    """A statement already executed, which may still be awaited: in a migration
+    `conn.execute(...)` runs at once, so a forgotten `await` does not skip it."""
     __slots__ = ("result",)
 
     def __init__(self, result: CursorResult[Any]) -> None:
@@ -259,13 +226,8 @@ class _MigrationConn(_AwaitableConn):
 async def _apply_pending_migrations(
     conn: Connection, migrations_dir: Path
 ) -> list[int]:
-    """Apply all migrations whose `version` > current `PRAGMA user_version`.
-
-    Runs inside the caller's transaction (`writer.begin()`), so a
-    migration failure rolls back everything: the user_version stays at
-    its pre-migration value and the data is untouched. Returns the list
-    of applied versions for callers that want to log / verify.
-    """
+    """Apply the pending migrations, inside the caller's transaction: if one fails,
+    nothing of them stays. Returns the versions applied."""
     if not migrations_dir.is_dir():
         return []
     migrations = _discover_migrations(migrations_dir)
@@ -279,10 +241,7 @@ async def _apply_pending_migrations(
         logger.info(
             f"applying migration {m.version}: {m.description} ({m.source.name})"
         )
-        # Migration files live in the SITE's repo and are written
-        # `async def upgrade(conn): await conn.execute(...)`. They must keep
-        # working untouched, so they get the awaitable adapter, never the
-        # bare connection.
+        # Written `await conn.execute(...)`, in files of other repositories.
         await m.upgrade(_MigrationConn(conn))
         # PRAGMA user_version doesn't accept bound parameters; embed an
         # already-validated int directly.

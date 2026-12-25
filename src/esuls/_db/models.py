@@ -18,14 +18,9 @@ SchemaType = TypeVar("SchemaType", bound="_ModelBase")
 
 @dataclass
 class _ModelBase:
-    """Shared `to_dict` / `from_dict` (transport-level JSON encoding).
-
-    No fields of its own. Concrete bases — `IdModel`, `IntIdModel`,
-    `TimestampedModel` — add primary-key and (optionally) timestamp
-    fields. Compose by inheritance: `class MyRow(TimestampedModel)`
-    for the legacy default, `class MyRow(IdModel)` for "id only, no
-    timestamps", `class MyRow(IntIdModel)` for autoincrement int PK.
-    """
+    """`to_dict` / `from_dict`. The primary key, and the timestamps if any, are in the
+    bases to inherit from: `IdModel`, `IntIdModel`, `TimestampedModel`,
+    `TimestampedIntModel`."""
 
     def to_dict(self) -> dict:
         result = {}
@@ -38,12 +33,8 @@ class _ModelBase:
     def from_dict(cls: type[SchemaType], data: dict) -> SchemaType:
         """The object `to_dict()` was made from, also after a trip through JSON.
 
-        Each field is read back by its annotation, as a JSON column is: dates,
-        times, Decimals, UUIDs, enums, nested dataclasses, dict keys. Only
-        bytes were, and `from_dict(json.loads(json.dumps(x.to_dict())))` gave
-        strings where `x` had dates. A `str` field that happens to hold the
-        literal text `"b64:..."` is preserved as-is; a value of another shape
-        is kept as it came.
+        Each field is read back by its annotation. A `str` that happens to hold
+        `"b64:..."` stays as it is; a value of another shape too.
         """
         type_hints, readers = _transport_readers(cls)
         converted: dict[str, Any] = {}
@@ -127,25 +118,16 @@ class IntIdModel(_ModelBase):
 
 @dataclass
 class TimestampedModel(IdModel):
-    """String id + `created_at` / `updated_at` (the legacy default).
-
-    `created_at` is preserved across upserts (excluded from the SET
-    clause of ON CONFLICT DO UPDATE). `updated_at` is overwritten on
-    every save / update_fields.
-    """
+    """Text id, `created_at` and `updated_at`: the first is kept by an upsert, the
+    second set at every write."""
     created_at: datetime = field(default_factory=utcnow)
     updated_at: datetime = field(default_factory=utcnow)
 
 
 @dataclass
 class TimestampedIntModel(IntIdModel):
-    """Integer autoincrement PK + `created_at` / `updated_at`.
-
-    The high-throughput counterpart to `TimestampedModel`. Use when you
-    want the perf characteristics of an INTEGER PRIMARY KEY (no UUID
-    string fragmentation, smaller indexes, faster joins) but also need
-    the auto-managed timestamp columns.
-    """
+    """Integer autoincrement id, `created_at` and `updated_at`. The integer key makes
+    smaller indexes and faster joins than a UUID."""
     created_at: datetime = field(default_factory=utcnow)
     updated_at: datetime = field(default_factory=utcnow)
 

@@ -27,17 +27,10 @@ if TYPE_CHECKING:
 class _AwaitableConn:
     """A synchronous `Connection` that still answers `await conn.execute(...)`.
 
-    The connection handed to `transaction()` and to a migration's `upgrade()`
-    is now synchronous, but every caller in the wild writes
-    `await conn.execute(text(...))` — including migration files sitting in
-    other repositories, which this package cannot edit and must not break. So
-    `execute` stays a coroutine function that does its work inline and hands
-    back the very same `CursorResult` the async API returned (SQLAlchemy's
-    async `execute` buffers into a sync result anyway, so `.fetchall()`,
-    `.scalar()`, `.mappings()` and `.rowcount` behave identically).
-
-    Everything else is proxied straight through, so `conn.begin()`,
-    `conn.in_transaction()`, `conn.exec_driver_sql()` keep working.
+    It is what `transaction()` and a migration's `upgrade()` receive, and their
+    callers write `await conn.execute(text(...))`, in migration files of other
+    repositories too. So `execute` is a coroutine function that works inline and
+    returns the `CursorResult`. Everything else is SQLAlchemy's.
     """
 
     __slots__ = ("_conn",)
@@ -102,22 +95,18 @@ class _TransactionConn(_AwaitableConn):
     """The connection of a write `transaction()`: SQLAlchemy's only if asked for.
 
     `BEGIN IMMEDIATE` has already run on the sqlite3 connection. Point writes
-    (`save`, `update_fields`, `delete` with `conn=`) run on it directly, with
-    the statements and the type conversion they have outside a transaction
-    (`_FastStmt`, `_run_on`). SQLAlchemy's Connection and Transaction objects
-    cost as much as the writes themselves, all of it under the write lock:
-    measured, one trade took 159 µs with them and 90 without.
+    (`save`, `update_fields`, `delete` with `conn=`) run on it directly (`_run_on`):
+    SQLAlchemy's Connection and Transaction would nearly double the time under the
+    write lock.
 
     Anything else (`execute(text(...))`, a batch, any other attribute) goes
     through `_conn`: a SQLAlchemy Connection made on first use, over the same
-    sqlite3 connection and the same open transaction. From then on the point
-    writes use it as well, so it knows of everything that happens on it.
+    connection and transaction. From then on the point writes use it as well, so it
+    knows of everything that happens on it.
 
-    One statement at a time. A long batch runs in the thread (`off_loop`), and
-    beside it a `save(conn=)` of another task landed in the SAVEPOINT of a batch
-    that then failed: undone, after it had been told True; and the batch, though
-    right, failed with "bad parameter or other API misuse" (0.28.0 to 0.31.0). So
-    the block's tasks wait for it, in order of arrival.
+    One statement at a time: while a long batch runs in the thread (`off_loop`), the
+    block's other tasks wait, in order of arrival. A `save(conn=)` beside it would
+    land in the batch's SAVEPOINT, and be undone with it.
     """
 
     __slots__ = (
@@ -136,10 +125,9 @@ class _TransactionConn(_AwaitableConn):
         self._dbapi: _WriterConnection | None = dbapi
         self._sa: Connection | None = None
         self._trans: RootTransaction | None = None
-        # SQLite rolled the transaction back by itself, as it does on some
-        # errors (a full disk). What the block still writes would commit on its
-        # own, and `save()` may have swallowed the error: nothing runs any more,
-        # and the block ends in an error.
+        # SQLite rolled the transaction back by itself, as it does on some errors (a
+        # full disk). What the block still writes would commit on its own: nothing
+        # runs any more, and the block ends in an error.
         self._lost = False
         self.path = path
         self.loop = asyncio.get_running_loop()
@@ -198,7 +186,7 @@ class _TransactionConn(_AwaitableConn):
             self._trans.rollback()
         # Without SQLAlchemy; and after a COMMIT that SQLite refused (a deferred
         # foreign key), which leaves the transaction open while SQLAlchemy considers
-        # it over: every later write on the file failed.
+        # it over.
         _rollback_quietly(self.sqlite)
         return cancelled
 
@@ -247,10 +235,8 @@ class _TransactionConn(_AwaitableConn):
             return await self._thread.run(_run)
 
     async def execute(self, *args: Any, **kwargs: Any) -> CursorResult[Any]:
-        # On the loop, whatever it reads. In a thread (0.32.0) it had to be
-        # looked at first, which reset `changes()`, and its rows read ahead,
-        # which lost some; and at the `await` other tasks wrote in a savepoint
-        # opened by this one.
+        # On the loop, whatever it reads: at an `await`, other tasks would write in
+        # a savepoint opened by this statement.
         if self.busy:
             await self.free()
         return self._kept(self._conn.execute(*args, **kwargs))
@@ -275,12 +261,10 @@ class _TransactionConn(_AwaitableConn):
         return result
 
     def buffer_results(self) -> None:
-        """Read to its end what the block did not, before the transaction ends.
-
-        A result still open keeps the connection on the old snapshot: once
-        another process had written, every write here failed "database is
-        locked" for as long as somebody kept it. Read, it still gives its rows
-        after the block, as with SQLAlchemy's async."""
+        """Read to its end what the block did not, before the transaction ends: a
+        result still open keeps the connection on the old snapshot, and once another
+        process has written every write here fails. It still gives its rows after the
+        block."""
         for ref in self._results:
             how = ref()
             if how is not None:
@@ -351,11 +335,10 @@ def _raw_conn(conn: ConnLike) -> Connection:
     return conn._conn if isinstance(conn, _AwaitableConn) else conn
 
 
-# Keywords of the methods that take column names as keywords too. A column with
-# one of these names was not filtered on: `delete_many(status="failed",
-# max_retries=3)` took max_retries as the method's own and deleted every failed
-# row. Writes route `max_retries`, and a `conn` that is no connection, to the
-# column; reads keep their parameter, and `name__eq=` filters on the column.
+# Keywords of the methods that take column names as keywords too. A column can have
+# one of these names, and ignoring that filter would delete too much. Writes route
+# `max_retries`, and a `conn` that is no connection, to the column; reads keep their
+# parameter, and `name__eq=` filters on the column.
 _READ_KEYWORDS = frozenset({
     "order_by", "limit", "offset", "batch_size", "group_by", "count",
     "count_distinct", "sum", "avg", "min", "max", "having",

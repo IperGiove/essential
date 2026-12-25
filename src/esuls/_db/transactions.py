@@ -23,56 +23,25 @@ class _Transactions(_Lifecycle[SchemaType]):
     def transaction(
         self, read_only: bool = False,
     ) -> contextlib.AbstractAsyncContextManager[_AwaitableConn]:
-        """Yield a connection whose `execute()` you still `await`.
+        """Yield a connection whose `execute()` you still `await`, with raw SQL in
+        `text()`.
 
-        - Writer (`read_only=False`): commits on a clean exit, rolls back on
-          an exception. A block made of `save`, `update_fields` and `delete`
+        - Writer (`read_only=False`): commits on a clean exit, rolls back on an
+          exception. The other writers of the file wait for the whole block, without
+          blocking the event loop. A block made of `save`, `update_fields` and `delete`
           with `conn=` is the fastest: see `_TransactionConn`.
-        - Reader (`read_only=True`): a connection of the read pool, beside the
-          writers. The block reads one snapshot: what was committed when it
-          first read, however long it lasts. A write in it fails ("attempt to
-          write a readonly database").
+        - Reader (`read_only=True`): beside the writers. The block reads one snapshot:
+          what was committed when it first read, however long it lasts. A write in it
+          fails ("attempt to write a readonly database").
 
-        Use `await conn.execute(text("...raw SQL..."))` for raw queries; SQLA
-        2.0 requires textual SQL to be wrapped in `text()`.
-
-        Concurrency contract for writes: the write transaction HOLDS the
-        per-loop write lock for the whole block. It has to, and the version
-        that did not was actively dangerous. The reasoning that excused it —
-        "the writer engine is a StaticPool of size 1, so writers queue at the
-        pool" — is wrong about StaticPool: it does not queue, it hands the SAME
-        connection to every caller. Two requests whose transactions overlapped
-        therefore shared one connection and one transaction, so the second one's
-        `BEGIN` raised "cannot start a transaction within a transaction", and
-        when the timing let both in, a rollback in one erased writes the other
-        had already been told were committed. Measured on a signup endpoint:
-        36 callers got a success response, 30 rows existed. Holding the lock
-        makes concurrent transactions queue instead — which is what the callers
-        that had noticed were already doing by hand with their own mutex.
-
-        The lock is per PROCESS (per loop, per db path). Across processes the
-        arbiter is SQLite's own file lock, queued for (`_Turn`) and waited for
-        on the event loop (`_begin_immediate`) so a worker blocked by another process keeps
-        serving everything else. Under `synchronous="FULL"` the block returns
-        once its COMMIT is on disk; that fsync is shared with the transactions
-        that committed meanwhile, and runs after the lock is released.
-
-        Multi-table atomic writes: to mix several AsyncDB instances inside
-        one transaction (e.g. saving a Company row and an AccrediaCache
-        row in a single commit), use the `conn=` kwarg on the write
-        methods:
+        Tables of the same file can be written together:
 
             async with DB_COMPANY.transaction() as conn:
                 await DB_COMPANY.save(company,        conn=conn)
                 await DB_CACHE.save(cache_row,        conn=conn)
-            # both writes commit together; either both apply or neither.
 
-        All AsyncDBs in the call chain must point at the SAME .db file —
-        SQLite cannot make writes across separate files atomic. When
-        `conn=` is passed, the inner method skips its own write-lock
-        acquisition and `writer.begin()` (the caller already holds those),
-        and `max_retries` is ignored (a transient failure mid-transaction
-        is the caller's to retry, not ours).
+        Tables of different files cannot: SQLite has no atomic commit across them
+        in WAL.
         """
         return self._read_block() if read_only else self._write_block()
 

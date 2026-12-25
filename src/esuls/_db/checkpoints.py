@@ -27,35 +27,25 @@ if TYPE_CHECKING:
 
 # ─── checkpoints leave the event loop ────────────────────────────────────
 #
-# A checkpoint copies the WAL back into the database file and fsyncs both.
-# SQLite runs it by itself inside the COMMIT that takes the WAL past 1000
-# pages, and under synchronous=NORMAL that COMMIT runs on the event loop:
-# measured, ~20 stalls a second of 10 to 26 ms each under steady writes.
+# A checkpoint copies the WAL back into the database file and fsyncs both, 10-26 ms.
+# SQLite runs it inside the COMMIT that takes the WAL past 1000 pages, which under
+# synchronous=NORMAL is on the event loop. So the writer's own is moved out of the way
+# (`_CHECKPOINT_BACKSTOP`) and esuls starts one in a thread, HOLDING THE FILE'S WRITE
+# LOCK. Beside the writers it would be faster, but:
 #
-# So the writer's automatic checkpoint is moved out of the way (a backstop, see
-# `_CHECKPOINT_BACKSTOP`) and esuls starts its own, in a thread, HOLDING THE
-# FILE'S WRITE LOCK: writers queue as they do behind
-# any other write, reads and everything else go on. Running it beside the
-# writers instead would be faster, and is rejected for two reasons:
+#   * SQLite up to 3.51.2 (3.50.7 and 3.44.6 have the fix) can corrupt the file when a
+#     commit resets the WAL as a checkpoint starts on another connection:
+#     https://sqlite.org/wal.html#walresetbug. Under the write lock nobody commits.
+#   * under steady writes there would always be pages it had not copied yet, and the
+#     WAL would grow without limit.
 #
-#   * SQLite up to 3.51.2 (3.50.7 and 3.44.6 have the fix) can corrupt the
-#     file when a commit resets the WAL at the instant a checkpoint starts on
-#     another connection: https://sqlite.org/wal.html#walresetbug. Under the
-#     write lock no process can commit, so it cannot happen. The same goes for
-#     `AsyncDB.checkpoint()`, which ran beside the writers up to 0.30.0: with
-#     a commit made in the ~130 instructions it takes, 3.51.2 lost 124 of 200
-#     rows, `integrity_check` still "ok".
-#   * under steady writes there would always be pages it had not copied yet, so
-#     the WAL could never start over and would grow without limit.
-#
-# Under synchronous=NORMAL a checkpoint does one more thing: it is the only
-# moment SQLite fsyncs the WAL, so a power cut undoes the transactions
-# confirmed since the last one. That is why the two lengths below are apart:
-# checkpoints are rare, because they stop the writers, and the WAL goes to the
-# disk as often as ever, in a thread and WITHOUT the write lock (`_sync_wal`).
-# Measured, 64 tasks writing trades: at most 372 of them at risk with both at
-# 1000 pages, 1,285 with both at 4000, 394 like this. synchronous=FULL needs
-# none of it: there every commit waits for its own fsync.
+# Under synchronous=NORMAL a checkpoint is also the only moment SQLite fsyncs the WAL:
+# a power cut undoes the transactions confirmed since the last one. That is why the
+# two lengths below are apart: checkpoints are rare, because they stop the writers, and
+# the WAL goes to the disk as often as ever, in a thread and WITHOUT the write lock
+# (`_sync_wal`). With 64 tasks writing, at most 394 transactions are at risk; 372 with
+# both at 1000 pages, 1,285 with both at 4000. synchronous=FULL needs none of it: there
+# every commit waits for its own fsync.
 
 
 # Pages added to the WAL that start an fsync of it, under synchronous=NORMAL.
@@ -109,14 +99,13 @@ def _wal_salts_at(path: str, frame: int) -> bytes | None:
 def _wal_reaches(path: str, *frames: int) -> tuple[bytes | None, list[bool]]:
     """The salts of the current WAL, and whether it has reached each of `frames` pages.
 
-    The size of the -wal file does not tell: SQLite starts over from its
-    beginning after a checkpoint and never shrinks it. Every restart changes
-    the salts in the file's header, and each page written since carries the
-    same ones, so the page number `frame` belongs to the current WAL only if
-    its salts match (https://sqlite.org/fileformat2.html#walformat).
+    The size of the -wal does not tell: SQLite writes it again from the beginning
+    after a checkpoint, and never shrinks it. But every restart changes the salts in
+    its header, which each page repeats: a page with others is of an older WAL
+    (https://sqlite.org/fileformat2.html#walformat).
 
-    A plain `open()` is safe here, unlike on the database file (see
-    `_ensure_wal`): SQLite holds no locks on the -wal.
+    A plain `open()` is safe here, unlike on the database file (see `_ensure_wal`):
+    SQLite holds no locks on the -wal.
     """
     try:
         with open(path + "-wal", "rb", buffering=0) as f:
@@ -173,11 +162,10 @@ def _start_sync(opened: _Opened, salts: bytes, pages: int) -> None:
 
 
 def _after_commit(file: _File, dbapi: sqlite3.Connection) -> None:
-    """Start a background checkpoint, or an fsync of the WAL, if the commits so
-    far made it long enough.
+    """Start a background checkpoint, or an fsync of the WAL, if it is long enough.
 
-    Called on the loop after every commit on the writer connection `dbapi`,
-    still under the write lock. It must not fail: the write is committed.
+    Called on the loop after every commit on the writer connection `dbapi`, still
+    under the write lock. It must not fail: the write is committed.
     """
     try:
         rows = dbapi.total_changes
@@ -204,10 +192,8 @@ def _after_commit(file: _File, dbapi: sqlite3.Connection) -> None:
     last_salts, pages = cp.last
     if salts == last_salts and _wal_salts_at(key, pages + _CHECKPOINT_FRAMES) is None:
         return
-    # Not through the loop's task factory: an eager one runs it here and now,
-    # inside the write that is ending, whose lock it took for its own; and its
-    # transaction on the shared writer met another loop's (transactions of the
-    # other loop committed in part).
+    # Not through the loop's task factory: an eager one would run it here and now,
+    # inside the write that is ending, and take that write's lock for its own.
     cp.task = asyncio.Task(_run_checkpoint(cp, file), loop=asyncio.get_running_loop())
 
 
@@ -250,17 +236,14 @@ def _checkpoint_and_end(
 def _restart_wal(dbapi: sqlite3.Connection) -> bool:
     """Start the WAL over from its first page, in the checkpoint's thread.
 
-    After a checkpoint has copied the whole WAL into the file, the next commit
-    writes from the WAL's beginning again, and SQLite first fsyncs the WAL's
-    new header: that commit ran on the event loop, and the loop stood still
-    for the fsync, 0.3-1.5 s on a CI runner's disk (12,000 saves, 5 of them).
-    Here a commit that changes nothing (`user_version` written as it is) takes
-    that fsync instead, under the same write lock.
+    The first commit after a checkpoint does that, and fsyncs the WAL's new header:
+    on the loop, it would stand still meanwhile. Here a commit that changes nothing
+    (`user_version` written as it is) takes that fsync, under the same write lock.
 
-    The empty transaction is restarted first: its snapshot is from before the
-    checkpoint, and a writer on one never starts the WAL over. False when
-    another program took the lock in between (busy_timeout is 0) or the WAL
-    could not start over; the next commit does it then, as before.
+    The empty transaction is begun again first: its snapshot is from before the
+    checkpoint, and a writer on one never starts the WAL over. False when another
+    program took the lock in between, or the WAL could not start over: the next
+    commit does it then.
     """
     try:
         dbapi.execute("ROLLBACK")
@@ -280,12 +263,10 @@ def _restart_wal(dbapi: sqlite3.Connection) -> bool:
 
 
 async def _run_checkpoint(cp: _Checkpoints, file: _File) -> None:
-    """One checkpoint, in a thread, while this task holds the write lock.
-
-    Both write locks: the asyncio one for this loop's writers, and an empty
-    `BEGIN IMMEDIATE` on the writer for every other process. The checkpoint
-    itself needs a second connection, as SQLite refuses one inside a write
-    transaction. Best effort: whatever goes wrong, the next commits try again.
+    """One checkpoint, in a thread, while this task holds both write locks: the
+    asyncio one for this process, and an empty `BEGIN IMMEDIATE` on the writer for
+    the others. The checkpoint itself needs a second connection: SQLite refuses one
+    inside a write transaction. Whatever goes wrong, the next commits try again.
     """
     key, lock = file.path, file.here().lock
     loop = asyncio.get_running_loop()

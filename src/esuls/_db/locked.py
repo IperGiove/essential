@@ -30,11 +30,9 @@ class _LockedWrites(_Core[SchemaType]):
     def _pending_tx(self) -> Connection | None:
         """The open transaction this table's schema was just made in, if any.
 
-        A table first used inside another table's `transaction()` is created or
-        altered in that transaction (`_ensure_schema_initialized`), and until
-        it commits no other connection sees it: a read of it from a reader
-        connection failed with "no such table" or "no such column". Its reads
-        run on the transaction's connection meanwhile.
+        A table first used inside another table's `transaction()` is made in that
+        transaction, and until it commits no other connection sees it: its reads run
+        on the transaction's connection meanwhile.
         """
         if self._db_key in self._file.opened.ready:
             return None
@@ -79,16 +77,12 @@ class _LockedWrites(_Core[SchemaType]):
     async def _locked_write[T](
         self, fn: Callable[[Connection], T], *, max_retries: int = 3, in_thread: bool = False,
     ) -> T:
-        """Run `fn(conn)` in a write transaction of its own, holding the write lock.
+        """Run `fn(conn)` in a write transaction of its own, for writes that go through
+        SQLAlchemy (batches, `update_many`, `delete_many`).
 
-        The path for writes that go through SQLAlchemy (batches, `update_many`,
-        `delete_many`). The lock is waited for on the loop; `fn` then runs
-        inside `writer.begin()`, which takes over the open transaction, inline
-        or — when it can scan (`in_thread`) or its COMMIT waits for the disk —
-        in a thread that keeps the lock until it is done.
-
-        The 30 s wait for another process is a deadline for the whole call,
-        retries included, not a budget per attempt.
+        The lock is waited for on the loop. `fn` runs inline or, when it can scan
+        (`in_thread`) or its COMMIT waits for the disk, in a thread that keeps the
+        lock until it is done. The 30 s are for the whole call, retries included.
         """
         lock = self._file.here().lock
         if lock.locked():
@@ -140,12 +134,8 @@ class _LockedWrites(_Core[SchemaType]):
     def _run_on(
         self, conn: ConnLike, stmt_for: Callable[[Dialect], _FastStmt], values: dict[str, Any],
     ) -> int:
-        """A point write on the caller's connection; returns its rowcount.
-
-        `stmt_for(dialect)` gives the `_FastStmt`. In a `transaction()` that
-        SQLAlchemy has no part in, it runs on the sqlite3 connection itself,
-        and its errors are the ones SQLAlchemy would have raised.
-        """
+        """A point write on the caller's connection; returns its rowcount. On the
+        sqlite3 connection itself, if SQLAlchemy has no part in the transaction."""
         ours = conn if isinstance(conn, _TransactionConn) else None
         dbapi = None if ours is None else ours._dbapi
         if ours is None or dbapi is None:

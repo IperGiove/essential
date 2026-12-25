@@ -20,33 +20,23 @@ if TYPE_CHECKING:
 
 # ─── durable commits share one fsync ─────────────────────────────────────
 #
-# Under synchronous=FULL SQLite fsyncs the WAL INSIDE every COMMIT, holding the
-# file's write lock: one fsync per transaction and one transaction at a time,
-# so a file could not commit more durable transactions per second than its disk
-# does fsyncs — measured ~220 trades/s on a disk whose fsync took ~4.5 ms,
-# whether 1 task or 64 sent them.
+# Under synchronous=FULL SQLite fsyncs the WAL inside every COMMIT, holding the
+# write lock: no more durable transactions per second than fsyncs, ~220 on a disk
+# whose fsync takes 4.5 ms.
 #
-# Committing several transactions as ONE would lift that, and break what a
-# transaction sees: one that reads through the reader (`get_by_id` inside the
-# block) would miss the writes of those grouped before it, still uncommitted,
-# and a balance read that way loses updates. So every transaction still
-# commits alone, visible to everyone the moment it does, exactly as before; it
-# is only the fsync that is shared. A durable writer on a WAL file runs
-# synchronous=NORMAL — its COMMIT writes the WAL without the fsync — and the
-# caller then waits for an fsync of the WAL that STARTED after its commit, so
-# covers it, as it covers every other commit that finished before it began.
-# It runs in a thread, after the write lock is released: the next
-# transactions commit while the disk works. Measured with 64 tasks, one trade
-# per transaction: ~220/s before, ~2,100/s after.
+# Here every transaction still commits alone, visible to everyone at once, and only
+# the fsync is shared: a durable writer on a WAL file runs synchronous=NORMAL, whose
+# COMMIT does not fsync, and the caller then waits for an fsync that STARTED after its
+# commit. It runs in a thread, once the write lock is released: ~2,100 transactions a
+# second with 64 tasks. (Several transactions in one COMMIT would be as fast, but one
+# that reads through the reader would miss the writes of those before it.)
 #
-# The COMMIT itself still runs in a thread too (`_WriterThread`): it writes to
-# the WAL that another thread may be fsyncing at that moment, and the write can
-# wait for the disk with it. Run on the loop, it committed ~20% more trades and
-# froze it for up to 12 ms at a time, 22 on a slower disk.
+# The COMMIT runs in a thread too (`_WriterThread`): its write to the WAL can wait for
+# the fsync under way.
 #
-# The one difference from SQLite's FULL: during that fsync another connection
-# can already read a commit that a power cut would still undo. Its caller has
-# not been told yet that it is durable.
+# The one difference from SQLite's FULL: during that fsync another connection can
+# already read a commit that a power cut would still undo. Its caller has not been
+# told yet that it is durable.
 
 
 # What SQLite itself calls on the WAL: fdatasync where there is one.
@@ -56,11 +46,9 @@ _sync_fd = getattr(os, "fdatasync", os.fsync)
 class _WalFd:
     """A descriptor of a file's -wal, kept open from its first commit to close().
 
-    Linux reports a failed writeback once to each open descriptor of the file,
-    and to one opened afterwards only if nobody has seen it yet. A descriptor
-    opened for each fsync missed an error another process, or the background
-    checkpoint, had seen first: the fsync succeeded, and the commits it
-    confirmed as durable were lost in a power cut.
+    Linux reports a failed writeback once to each open descriptor, and to one
+    opened later only if nobody has seen it yet. Opened for each fsync, it could
+    miss the error, and confirm as durable commits that are lost.
     """
     __slots__ = ("fd", "ino", "guard")
 
@@ -132,10 +120,8 @@ def _fsync_wal(opened: _Opened, sync_dir: bool) -> None:
 
 
 class _FsyncFailed(OSError):
-    """The fsync itself failed, not opening the file for it: only this makes a
-    file distrusted (`_File.fsync_failed`). Running out of descriptors once (a
-    burst of readers) did, and every durable write failed afterwards, while
-    committing."""
+    """The fsync itself failed, not opening the file for it (out of descriptors, in a
+    burst of readers): only this makes a file distrusted (`_File.fsync_failed`)."""
 
 
 class _FsyncRounds:
@@ -155,10 +141,9 @@ class _FsyncRounds:
 def _durability_ticket(file: _File) -> asyncio.Future:
     """A future that completes once everything committed so far is on disk.
 
-    The round it belongs to has not started yet, so it covers every commit
-    that finished before this call. The future is shared by the whole round:
-    await it through `asyncio.shield`, or a cancelled caller would cancel it
-    for everyone.
+    Its round has not started yet, so it covers every commit that finished
+    before this call. The whole round shares it: await it through
+    `asyncio.shield`, or a cancelled caller cancels it for everyone.
     """
     rounds = file.here().fsyncs
     loop = asyncio.get_running_loop()
@@ -167,10 +152,8 @@ def _durability_ticket(file: _File) -> asyncio.Future:
     ticket = rounds.next
     _keep_wal_fd(file.opened)
     if rounds.task is None:
-        # Under `asyncio.eager_task_factory` the task runs at once, up to its
-        # first await, and takes `rounds.next` with it: returning that, None,
-        # made a durable commit return before its fsync, and a queued `save()`
-        # fail after writing.
+        # Kept before the task starts: under `asyncio.eager_task_factory` it runs
+        # at once up to its first await, and takes `rounds.next` with it.
         rounds.task = _started(loop, _run_fsyncs(rounds, file))
     return ticket
 
@@ -228,12 +211,8 @@ async def _run_fsyncs(rounds: _FsyncRounds, file: _File) -> None:
 def _ticket_after_commit(file: _File, writer: _Writer) -> asyncio.Future | None:
     """Right after a commit on `writer`, still holding the write lock: what to
     wait for before telling the caller, or None when the COMMIT itself was
-    durable.
-
-    Asked of the writer that committed, not of the file's current engines:
-    those may have been closed or replaced meanwhile, and the answer was then
-    "no fsync needed" for a commit that had skipped it.
-    """
+    durable. Asked of the writer that committed: the file's engines may have been
+    replaced meanwhile."""
     return _durability_ticket(file) if writer.shares_fsync else None
 
 
@@ -254,25 +233,18 @@ async def _until_durable(ticket: asyncio.Future | None) -> None:
 
 # ─── a slow disk: the COMMIT off the loop ────────────────────────────────
 #
-# Under NORMAL a COMMIT writes its pages to the WAL in the page cache and
-# returns, ~30 µs: on the loop, as `sqlite3` itself would run it, since a
-# trip to a thread costs half as much again. On a slow disk the kernel makes
-# that write() wait while the WAL is being fsynced: in 12,000 saves the loop
-# stood still 1.0-1.5 s at a time on GitHub's runners, 0.47 s with the
-# process's writes limited to 20 MB/s here. So on a file whose disk shows
-# itself slow — an fsync over `_SLOW_DISK`, the first use's included, or a
-# COMMIT over a step of the loop — COMMITs run in its writer thread, until
-# `_DISK_CALM` after the last such sign. On a fast disk nothing changes: its
-# fsyncs take 5-22 ms here, and sending the COMMITs made during them to the
-# thread cost `save()` 30%.
+# Under NORMAL a COMMIT writes to the page cache, ~30 µs, and runs on the loop: a trip
+# to a thread costs half as much again. On a slow disk that write() waits while the
+# WAL is being fsynced, over a second at worst. So on a file whose disk shows itself
+# slow — an fsync over `_SLOW_DISK`, or a COMMIT over a step of the loop — COMMITs run
+# in its writer thread, until `_DISK_CALM` after the last such sign.
 
 _SLOW_DISK = 0.050
 _DISK_CALM = 10.0
 
-# A write that takes this long, ten times the usual one, may have been of many
-# pages, and the next one looks at the WAL (`_after_commit`) however few rows it
-# adds. 32 rows of 1.2 MB made it 40 MB long between two looks, and the writer
-# checkpointed it inside a COMMIT, 91 ms on the loop.
+# A write that takes this long, ten times the usual one, may have been of many pages:
+# the next one looks at the WAL (`_after_commit`) however few rows it adds, before it
+# grows so long that the writer checkpoints it inside a COMMIT, on the loop.
 _BIG_WRITE = 0.0003
 
 
