@@ -177,7 +177,9 @@ class _Place:
                  arrived: Callable[[_Place], None]) -> None:
         self.file, self.gen = file, gen
         self.fd: int | None = fd
-        self.mutex = threading.Lock()
+        # Reentrant, as `_turn_fds_guard`: the task waiting here may be destroyed by the
+        # garbage collector in the place's own thread, and `drop()` it.
+        self.mutex = threading.RLock()
         self.answered = threading.Event()
         self.has_next = self.got = self.dropped = False
         self.over = False               # the thread has nothing left to do
@@ -280,11 +282,11 @@ def _line_up(place: _Place, fd: int) -> None:
         logger.debug(f"no turn on {fd}: {e}")
     with place.mutex:
         place.has_next = False
-        if place.dropped:
-            place.close()
-            return
         place.got, place.over = got, not got
         loop, arrived = place.loop, place.arrived
+        if place.dropped:               # looked at last: see `mutex`
+            place.close()
+            return
     assert loop is not None and arrived is not None         # not dropped
     try:
         loop.call_soon_threadsafe(arrived, place)

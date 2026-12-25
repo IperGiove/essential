@@ -773,3 +773,76 @@ asyncio.run(main())
     finally:
         os.close(fd)
         keep.close()
+
+
+# ─── a task destroyed by the garbage collector ────────────────────────────
+#
+# One left waiting in a loop that was closed. Its clean-up runs wherever the
+# collector does, also in a thread that is inside one of the queue's locks.
+
+
+def _ends(call) -> bool:
+    """Whether `call()` ends, in a thread of its own."""
+    thread = threading.Thread(target=call, daemon=True)
+    thread.start()
+    thread.join(5)
+    return not thread.is_alive()
+
+
+async def test_a_destroyed_wait_for_the_baton_does_not_stop_its_thread():
+    """The thread waited for ever for the lock it had, and with it all the
+    writes of the process."""
+    baton, holder, waiting = db_cli._Baton(), object(), object()
+    assert baton.try_take(holder)
+    wait = baton.take(waiting, 30)
+    wait.send(None)                     # in the queue, asleep
+
+    def collected():
+        with baton._mutex:
+            wait.close()
+
+    assert _ends(collected)
+    assert not baton._waiting
+    baton.give(holder)
+    assert baton.try_take(holder)
+
+
+async def test_a_destroyed_holder_of_the_baton_does_not_stop_its_thread():
+    baton, holder = db_cli._Baton(), object()
+    assert baton.try_take(holder)
+
+    def collected():
+        with baton._mutex:
+            baton.give(holder)
+
+    assert _ends(collected)
+    assert baton.try_take(object())
+
+
+async def test_a_destroyed_wait_for_the_turn_lets_its_descriptor_go(db, other):
+    """In the place's own thread, as the turn comes. A descriptor left open keeps
+    the turn from every other process."""
+    class Place(db_cli._Place):
+        """Given up as its thread, under `mutex`, writes that it has the turn."""
+        __slots__ = ("in_thread", "_over")
+
+        @property
+        def over(self):
+            return self._over
+
+        @over.setter
+        def over(self, value):
+            self._over = value
+            if getattr(self, "in_thread", False):
+                self.in_thread = False
+                self.drop()
+
+    file = db._file
+    fd = db_cli._open_turn_fd(file.path)
+    place = Place(file, fd, db_cli._generation(file.generation),
+                  asyncio.get_running_loop(), lambda place: None)
+    place.in_thread = True
+    assert _ends(lambda: db_cli._line_up(place, fd))
+    assert place.dropped and place.fd is None
+    assert other.take_turn(), "the turn is still taken"
+    other.free_turn()

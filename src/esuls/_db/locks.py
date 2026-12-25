@@ -77,7 +77,9 @@ class _Baton:
     __slots__ = ("_mutex", "_holder", "_waiting", "_handed", "__weakref__")
 
     def __init__(self) -> None:
-        self._mutex = threading.Lock()
+        # Reentrant: under it the garbage collector may destroy a task left waiting in a
+        # closed loop, whose clean-up comes here (`take`, `give`) in the same thread.
+        self._mutex = threading.RLock()
         self._holder: object | None = None
         self._waiting: collections.deque = collections.deque()
         # When the holder was handed the baton, until it takes it.
@@ -128,10 +130,11 @@ class _Baton:
 
     def _ignored(self) -> bool:
         """Handed over, and not taken since."""
-        return self._handed is not None and monotonic() - self._handed > _BATON_ANSWER
+        handed = self._handed
+        return handed is not None and monotonic() - handed > _BATON_ANSWER
 
     def _leave(self, place: tuple[Any, ...] | None) -> None:
-        with contextlib.suppress(ValueError):       # handed the baton: not there any more
+        if place in self._waiting:      # not once handed the baton
             self._waiting.remove(place)
 
     def lend(self, holder: _WriteLock) -> None:
