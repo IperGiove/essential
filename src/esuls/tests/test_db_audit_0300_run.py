@@ -328,8 +328,8 @@ def test_a_checkpoint_ends_although_its_loop_has_stopped(tmp_path, monkeypatch):
 
     task = loop.run_until_complete(_start())
     assert not task.done()
-    time.sleep(0.3)
-    with contextlib.closing(sqlite3.connect(db.db_path, timeout=0)) as other:
+    # The loop does not run meanwhile. As long as a slow disk may take.
+    with contextlib.closing(sqlite3.connect(db.db_path, timeout=20)) as other:
         other.execute("BEGIN IMMEDIATE")        # another process
         other.execute("ROLLBACK")
 

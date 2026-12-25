@@ -408,12 +408,14 @@ def test_the_error_of_a_checkpoint_the_loop_did_not_wait_for_is_kept(tmp_path, s
     spy.error.sqlite_errorcode = 10 | (4 << 8)          # SQLITE_IOERR_FSYNC
     spy.hold = 0.1
     for _ in range(400):
+        has_failed = bool(spy.threads)
         try:
             asyncio.run(db.save(_Row(name="x" * 2000), skip_errors=False))
         except sa_exc.OperationalError as e:
             assert "fsync" in str(e)
             break
-    assert db._file.fsync_failed is not None and len(spy.threads) == 1
+        assert not has_failed           # this one was confirmed after it
+    assert has_failed and db._file.fsync_failed is not None
     spy.error = None
     asyncio.run(db.close())
 
