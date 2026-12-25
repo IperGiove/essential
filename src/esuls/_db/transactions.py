@@ -4,13 +4,13 @@ import asyncio
 import contextlib
 import sqlite3
 
-from .errors import _db_closed
-from .connections import _WRITE_LOCK_TIMEOUT
-from .fsync import _ticket_after_commit, _until_durable
-from .locks import _open_transaction, _refuse_to_wait_for_itself
 from .block import _AwaitableConn
-from .models import SchemaType
+from .connections import _WRITE_LOCK_TIMEOUT
+from .errors import _db_closed
+from .fsync import _ticket_after_commit, _until_durable
 from .lifecycle import _Lifecycle
+from .locks import _open_transaction, _refuse_to_wait_for_itself
+from .models import SchemaType
 
 
 class _Transactions(_Lifecycle[SchemaType]):

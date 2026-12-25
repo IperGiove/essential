@@ -2,11 +2,10 @@
 """
 import re
 import types
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Annotated, Any, Union, get_origin
 
 from sqlalchemy.dialects.sqlite import dialect as _sqlite_dialect
-
 
 # ─── transport-level encoding for BaseModel.to_dict / from_dict ──────────
 #
@@ -99,7 +98,7 @@ def utcnow() -> datetime:
     Centralised so a future swap (e.g. injectable clock for testing) only
     touches this one symbol.
     """
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 # Backward-compat alias for any internal/vendored code still importing the

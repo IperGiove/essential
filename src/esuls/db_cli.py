@@ -42,7 +42,12 @@ from ._db.block import ConnLike
 from ._db.common import utcnow
 from ._db.migrations import discover_migrations
 from ._db.models import (
-    BaseModel, IdModel, IntIdModel, SchemaType, TimestampedIntModel, TimestampedModel,
+    BaseModel,
+    IdModel,
+    IntIdModel,
+    SchemaType,
+    TimestampedIntModel,
+    TimestampedModel,
 )
 
 __all__ = [

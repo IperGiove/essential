@@ -6,12 +6,10 @@ import weakref
 
 from loguru import logger
 
-from .values import _UTCDateTimeDecorator, _UTC_TEXT_GLOB, _in_utc_text
-from .old_json import (
-    _Look, _aliases_of, _convert_old_json, _keys_and_triggers_off, _old_json_where,
-)
-from .models import SchemaType
 from .locked import _LockedWrites
+from .models import SchemaType
+from .old_json import _aliases_of, _convert_old_json, _keys_and_triggers_off, _Look, _old_json_where
+from .values import _UTC_TEXT_GLOB, _in_utc_text, _UTCDateTimeDecorator
 
 
 class _StoredValues(_LockedWrites[SchemaType]):
@@ -40,7 +38,7 @@ class _StoredValues(_LockedWrites[SchemaType]):
         )
         opened.dates_tasks[table] = weakref.ref(self._datetimes_fixed)
 
-    def _fixable_columns(self) -> "list[tuple[str, str]]":
+    def _fixable_columns(self) -> list[tuple[str, str]]:
         """The columns `_fix_stored_values` looks at, and how: "datetime" for
         values with an offset other than UTC, or else the kind of JSON an
         older esuls wrote (`_was_json_until_0_28`; not "str", whose values

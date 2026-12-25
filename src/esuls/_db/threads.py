@@ -9,15 +9,15 @@ import contextvars
 import functools
 import queue
 import threading
+from collections.abc import Callable
 from time import monotonic
-from typing import Any, Callable, Optional, TYPE_CHECKING
-
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .block import _TransactionConn
 
 
-async def _a_step(conn: "Optional[_TransactionConn]" = None) -> None:
+async def _a_step(conn: _TransactionConn | None = None) -> None:
     _yielded.t = monotonic()
     await asyncio.sleep(0)
     if conn is not None:
@@ -39,7 +39,7 @@ class _YieldClock(threading.local):
 _yielded = _YieldClock()
 
 
-def _wake(fut: "Optional[asyncio.Future]") -> None:
+def _wake(fut: asyncio.Future | None) -> None:
     if fut is not None and not fut.done():
         fut.set_result(None)
 
@@ -69,7 +69,7 @@ async def _in_thread_to_the_end(fn, *args):
     return fut.result()
 
 
-async def _wait_out(fut: "asyncio.Future") -> bool:
+async def _wait_out(fut: asyncio.Future) -> bool:
     """Wait for `fut` even if the caller is cancelled meanwhile.
 
     For work running in a thread on the writer connection: the thread cannot
@@ -118,12 +118,12 @@ class _WriterThread:
 
     def __init__(self, name: str = "esuls-writer"):
         self._name = name
-        self._jobs: "queue.SimpleQueue" = queue.SimpleQueue()
+        self._jobs: queue.SimpleQueue = queue.SimpleQueue()
         self._guard = threading.Lock()
-        self._thread: "Optional[threading.Thread]" = None
+        self._thread: threading.Thread | None = None
         self._loop_end = None
 
-    def submit(self, fn: Callable[[], Any]) -> "asyncio.Future":
+    def submit(self, fn: Callable[[], Any]) -> asyncio.Future:
         """Hand over `fn`, which runs in the caller's context, as `to_thread`
         does; the future has its outcome."""
         loop = asyncio.get_running_loop()
@@ -201,14 +201,14 @@ class _WriterThread:
         return True
 
 
-def _in_own_thread(fn, *args) -> "asyncio.Future":
+def _in_own_thread(fn, *args) -> asyncio.Future:
     """Run `fn` in a thread that ends with it.
 
     Not in the loop's shared pool: a checkpoint could wait there, holding the
     write lock, for a full-table read to free a thread. Nor in a pool of its
     own, whose idle threads outlive the loop and make a later `os.fork()` unsafe.
     """
-    done: "concurrent.futures.Future" = concurrent.futures.Future()
+    done: concurrent.futures.Future = concurrent.futures.Future()
 
     def _run() -> None:
         try:

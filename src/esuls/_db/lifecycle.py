@@ -5,27 +5,35 @@ import os
 import sqlite3
 import urllib.parse
 from time import monotonic, sleep
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
-from .threads import _YIELD_EVERY, _own_thread_to_the_end, _wait_out, _yielded
-from .state import _db_state_guard, _refuse_if_open_in_the_parent, _this_loop
-from .connections import (
-    _WRITE_LOCK_TIMEOUT, _Writer, _get_engines, _has_wal_reset_bug, _rollback_quietly,
-)
-from .old_json import _end_date_checks
-from .fsync import _FsyncRounds, _drop_wal_fd
-from .locks import (
-    _WriteLock, _ensure_wal, _inside_its_own_transaction, _open_write, _transaction_here,
-)
 from .checkpoints import _Checkpoints
-from .moves import _forget_moves
+from .connections import (
+    _WRITE_LOCK_TIMEOUT,
+    _get_engines,
+    _has_wal_reset_bug,
+    _rollback_quietly,
+    _Writer,
+)
+from .fsync import _drop_wal_fd, _FsyncRounds
+from .locks import (
+    _ensure_wal,
+    _inside_its_own_transaction,
+    _open_write,
+    _transaction_here,
+    _WriteLock,
+)
 from .migrations import _discover_migrations
 from .models import SchemaType
+from .moves import _forget_moves
+from .old_json import _end_date_checks
 from .schema import _Schema
+from .state import _db_state_guard, _refuse_if_open_in_the_parent, _this_loop
+from .threads import _YIELD_EVERY, _own_thread_to_the_end, _wait_out, _yielded
 
 if TYPE_CHECKING:
     from .block import ConnLike
@@ -46,7 +54,7 @@ class _Lifecycle(_Schema[SchemaType]):
         """
         return self._file.here().lock
 
-    async def _ensure_engines(self) -> "tuple[_Writer, Engine]":
+    async def _ensure_engines(self) -> tuple[_Writer, Engine]:
         """Get/create the (writer, reader) pair; run schema init if needed.
 
         Every call starts here, and here the loop gets a step every
@@ -165,7 +173,7 @@ class _Lifecycle(_Schema[SchemaType]):
         if not here.in_use():
             _this_loop().files.pop(file, None)
 
-    async def _dispose(self, was: "_Opened") -> bool:
+    async def _dispose(self, was: _Opened) -> bool:
         """Whether the WAL was emptied into the file."""
         writer, reader = was.engines
         # Mark disposed BEFORE the actual dispose so a finalizer racing
@@ -284,7 +292,7 @@ class _Lifecycle(_Schema[SchemaType]):
             finally:
                 _rollback_quietly(dbapi)
 
-    async def _before_sql(self, conn: "Optional[ConnLike]" = None) -> None:
+    async def _before_sql(self, conn: ConnLike | None = None) -> None:
         """The table made ready, before a filter or an ordering is written: how a
         column compares depends on what the file has (`_drift_of_types`). As the
         first use of a table with its numbers in TEXT, `delete_many(c__lt=50)`
@@ -294,7 +302,7 @@ class _Lifecycle(_Schema[SchemaType]):
         else:
             await self._ready_on(conn)
 
-    async def list_migrations(self) -> List[Dict[str, Any]]:
+    async def list_migrations(self) -> list[dict[str, Any]]:
         """List all migrations next to this db with their applied status.
 
         Returns a list of dicts: ``{version, description, source, applied}``.

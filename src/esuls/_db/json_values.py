@@ -5,10 +5,11 @@ import enum
 import functools
 import json
 import uuid
+from collections.abc import Callable
 from dataclasses import asdict, fields, is_dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
-from typing import Any, Callable, Dict, Optional, get_args, get_origin, get_type_hints
+from typing import Any, get_args, get_origin, get_type_hints
 
 from sqlalchemy import Text, bindparam, case, func, literal, type_coerce
 from sqlalchemy.sql import operators as sa_operators
@@ -16,8 +17,8 @@ from sqlalchemy.sql.elements import BindParameter
 from sqlalchemy.types import TypeDecorator
 
 from .common import _B64_PREFIX, _resolve_alias, _unwrap_optional
-from .values import _enum_member, _is_clause
 from .decimals import _to_decimal
+from .values import _enum_member, _is_clause
 
 
 def _json_encode_default(v):
@@ -54,7 +55,7 @@ def _json_encode_default(v):
 # loses that nesting information and we can't recover it from the
 # annotation. If you need full-fidelity nested keys, coerce at the
 # application boundary.
-_KEY_COERCIONS: Dict[type, Callable[[Any], Any]] = {
+_KEY_COERCIONS: dict[type, Callable[[Any], Any]] = {
     int: int,
     float: float,
     Decimal: Decimal,
@@ -66,7 +67,7 @@ _KEY_COERCIONS: Dict[type, Callable[[Any], Any]] = {
 }
 
 
-def _coercion_for_key_type(key_type) -> Optional[Callable[[Any], Any]]:
+def _coercion_for_key_type(key_type) -> Callable[[Any], Any] | None:
     """Return a callable that converts a JSON-loaded `str` key back to `key_type`.
 
     Returns None for `str` (the no-op default) and for types we don't
@@ -173,8 +174,8 @@ class _JSONDecorator(TypeDecorator):
             return super().operate(op, *other, **kwargs)
 
     def __init__(
-        self, *, key_coercion: Optional[Callable[[Any], Any]] = None,
-        reader: Optional[Callable[[Any], Any]] = None,
+        self, *, key_coercion: Callable[[Any], Any] | None = None,
+        reader: Callable[[Any], Any] | None = None,
     ):
         self._key_coercion = key_coercion
         self._reader = reader
@@ -209,7 +210,7 @@ class _JSONDecorator(TypeDecorator):
         return decoded
 
 
-def _json_reader(tp, _open: Optional[dict] = None) -> Optional[Callable[[Any], Any]]:
+def _json_reader(tp, _open: dict | None = None) -> Callable[[Any], Any] | None:
     """How to turn the decoded JSON of a field annotated `tp` back into what the
     annotation says, or None when the JSON is it already.
 
@@ -241,7 +242,7 @@ def _json_reader(tp, _open: Optional[dict] = None) -> Optional[Callable[[Any], A
     return reader
 
 
-def _reader_of(tp, _open: dict) -> Optional[Callable[[Any], Any]]:
+def _reader_of(tp, _open: dict) -> Callable[[Any], Any] | None:
     """`_json_reader`, for a type that is no alias."""
     if tp is Decimal:
         return lambda v: _to_decimal(v) if isinstance(v, (str, int, float)) else v

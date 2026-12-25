@@ -2,24 +2,24 @@
 """
 import asyncio
 import weakref
+from collections.abc import AsyncIterator
 from time import monotonic
-from typing import Any, AsyncIterator, Dict, List, Optional, Union
+from typing import Any
 
-from sqlalchemy import (
-    Integer, and_, bindparam, func, literal, literal_column, cast as sa_cast, select,
-)
+import sqlalchemy.exc as sa_exc
+from sqlalchemy import Integer, and_, bindparam, func, literal, literal_column, select
+from sqlalchemy import cast as sa_cast
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.sql.elements import ClauseElement, ColumnElement
 from sqlalchemy.types import NullType
-import sqlalchemy.exc as sa_exc
 
-from .threads import _INLINE_LIMIT, _YIELD_EVERY, _in_thread_to_the_end, _yielded
-from .values import _EnumDecorator, _FromJSONText
-from .decimals import _DecimalDecorator, _decimal_ordered
-from .writes import _FAST_FILTER_OPS, _FAST_READS, _FastRead, _NOT_NOW
-from .models import SchemaType
+from .decimals import _decimal_ordered, _DecimalDecorator
 from .filters import _Filters
+from .models import SchemaType
+from .threads import _INLINE_LIMIT, _YIELD_EVERY, _in_thread_to_the_end, _yielded
 from .transactions import _Transactions
+from .values import _EnumDecorator, _FromJSONText
+from .writes import _FAST_FILTER_OPS, _FAST_READS, _NOT_NOW, _FastRead
 
 
 def _first(value, *_):
@@ -46,7 +46,7 @@ def _ordering(order_by):
     return list(order_by)
 
 
-def _as_list(names: Optional[Union[str, List[str]]]) -> List[str]:
+def _as_list(names: str | list[str] | None) -> list[str]:
     if names is None:
         return []
     return [names] if isinstance(names, str) else list(names)
@@ -55,7 +55,7 @@ def _as_list(names: Optional[Union[str, List[str]]]) -> List[str]:
 class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
     """The reads of an `AsyncDB`."""
 
-    def _bounded(self, filters: Dict[str, Any], limit: Optional[int], order_by=None,
+    def _bounded(self, filters: dict[str, Any], limit: int | None, order_by=None,
                  offset=None, *, rows: bool = True) -> bool:
         """Is this read guaranteed to touch a bounded slice of the table?
 
@@ -206,8 +206,8 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
         self._hot_read = (weakref.ref(loop), conn, dbapi)
         return dbapi
 
-    def _fast_read_rows(self, reader: Engine, query: _FastRead, values: Dict[str, Any],
-                        conn: Optional[Connection] = None, make=None):
+    def _fast_read_rows(self, reader: Engine, query: _FastRead, values: dict[str, Any],
+                        conn: Connection | None = None, make=None):
         """Run a compiled read: on `conn`, from a thread, or on this loop's
         shared read connection.
 
@@ -227,7 +227,7 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
             self._file.here().drop_read_conn()
             raise
 
-    def _find_spec(self, filters: Dict[str, Any], order_by, limit, offset):
+    def _find_spec(self, filters: dict[str, Any], order_by, limit, offset):
         """`find()`'s arguments in the shape the compiled path takes, or None.
 
         None sends the call down SQLAlchemy's path, which also owns every
@@ -351,7 +351,7 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
         """
         terms, orders, limit, offset = spec
         shape = []
-        values: Dict[str, Any] = {}
+        values: dict[str, Any] = {}
         for i, (name, op, flag, operands) in enumerate(terms):
             col_type = self._table.c[name].type
             for j, v in enumerate(operands):
@@ -401,8 +401,8 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
         return stmt
 
     async def get_by_id(
-        self, record_id: Union[str, int]
-    ) -> Optional[SchemaType]:
+        self, record_id: str | int
+    ) -> SchemaType | None:
         """Fetch by primary key. Accepts `str` (UUID/IdModel/TimestampedModel)
         or `int` (IntIdModel) since the PK type depends on the schema."""
         # The statement is built ONCE (see `_stmt_by_id`) and the id travels as a
@@ -413,7 +413,8 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
         stmt = self._stmt_by_id
         if _FAST_READS:
             engines = self._engines
-            if self._schema_ready and engines is not None and monotonic() - _yielded.t <= _YIELD_EVERY:
+            if (self._schema_ready and engines is not None
+                    and monotonic() - _yielded.t <= _YIELD_EVERY):
                 reader = engines[1]             # what `_ensure_engines` would do
             else:
                 _, reader = await self._ensure_engines()
@@ -434,11 +435,11 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
 
     async def find(
         self,
-        order_by: Optional[Union[str, List[str]]] = None,
-        limit: Optional[int] = None,
-        offset: Optional[int] = None,
+        order_by: str | list[str] | None = None,
+        limit: int | None = None,
+        offset: int | None = None,
         **filters,
-    ) -> List[SchemaType]:
+    ) -> list[SchemaType]:
         """SELECT rows matching `**filters`, with optional ordering / paging.
 
         ``order_by`` accepts either ``"column"`` (ASC) or ``"-column"``
@@ -495,13 +496,13 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
 
     async def find_columns(
         self,
-        columns: List[str],
+        columns: list[str],
         *,
-        order_by: Optional[Union[str, List[str]]] = None,
-        limit: Optional[int] = None,
-        offset: Optional[int] = None,
+        order_by: str | list[str] | None = None,
+        limit: int | None = None,
+        offset: int | None = None,
         **filters,
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         """Project only `columns`; return raw dicts instead of SchemaType.
 
         Useful for tables with large BLOB/JSON columns when you only need
@@ -558,14 +559,14 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
             bounded=self._bounded(filters, None, rows=False),
         )
 
-    async def fetch_all(self) -> List[SchemaType]:
+    async def fetch_all(self) -> list[SchemaType]:
         return await self.find()
 
     async def find_one(
         self,
-        order_by: Optional[Union[str, List[str]]] = None,
+        order_by: str | list[str] | None = None,
         **filters,
-    ) -> Optional[SchemaType]:
+    ) -> SchemaType | None:
         """Return the first row matching `**filters`, or `None`.
 
         Thin shortcut over `find(limit=1, ...)` — replaces the very common
@@ -608,18 +609,18 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
     async def aggregate(
         self,
         *,
-        group_by: Optional[Union[str, List[str]]] = None,
+        group_by: str | list[str] | None = None,
         count: bool = False,
-        count_distinct: Optional[Union[str, List[str]]] = None,
-        sum: Optional[Union[str, List[str]]] = None,
-        avg: Optional[Union[str, List[str]]] = None,
-        min: Optional[Union[str, List[str]]] = None,
-        max: Optional[Union[str, List[str]]] = None,
-        having: Optional[Dict[str, Any]] = None,
-        order_by: Optional[Union[str, List[str]]] = None,
-        limit: Optional[int] = None,
+        count_distinct: str | list[str] | None = None,
+        sum: str | list[str] | None = None,
+        avg: str | list[str] | None = None,
+        min: str | list[str] | None = None,
+        max: str | list[str] | None = None,
+        having: dict[str, Any] | None = None,
+        order_by: str | list[str] | None = None,
+        limit: int | None = None,
         **filters,
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         """Compute aggregations grouped by zero or more columns.
 
         Returns a list of dicts (column → value). Keys come from
@@ -651,7 +652,7 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
             self._validate_column(c)
 
         await self._before_sql()
-        aggregates: Dict[str, Any] = {"count": func.count()} if count else {}
+        aggregates: dict[str, Any] = {"count": func.count()} if count else {}
         for kind, cols in wanted.items():
             for c in cols:
                 aggregates[f"{kind}_{c}"] = self._aggregate_of(kind, c)
@@ -683,7 +684,7 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
             lambda c: [dict(row) for row in c.execute(stmt).mappings()], bounded=False,
         )
 
-    def _having(self, by_alias: Dict[str, Any], key: str, value) -> ColumnElement:
+    def _having(self, by_alias: dict[str, Any], key: str, value) -> ColumnElement:
         """A key of `having`, as a filter's, on an aggregate in place of a column."""
         # The alias itself may hold "__": `sum=["price__usd"]` is
         # "sum_price__usd", and splitting at the first "__" found "sum_price".
@@ -739,7 +740,7 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
 
     async def stream(
         self,
-        order_by: Optional[Union[str, List[str]]] = None,
+        order_by: str | list[str] | None = None,
         batch_size: int = 1000,
         **filters,
     ) -> AsyncIterator[SchemaType]:

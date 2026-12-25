@@ -8,8 +8,9 @@ import struct
 import sys
 import threading
 import weakref
+from collections.abc import Callable
 from time import monotonic
-from typing import Callable, Optional, TYPE_CHECKING
+from typing import TYPE_CHECKING
 
 from loguru import logger
 
@@ -109,7 +110,7 @@ def _flock(kind: str, offset: int, length: int = 1) -> bytes:
     return struct.pack("hhqqi4x", getattr(fcntl, kind), os.SEEK_SET, offset, length, 0)
 
 
-def _found_at(answer: bytes) -> Optional[int]:
+def _found_at(answer: bytes) -> int | None:
     """Where the lock `_OFD_GETLK` found starts; None if it found none."""
     kind, _, start, _, _ = struct.unpack("hhqqi4x", answer)
     return None if kind == fcntl.F_UNLCK else start
@@ -147,11 +148,11 @@ if _TURNS:
 # copies: one left open would keep the turn of a parent that died taken.
 # Reentrant: the garbage collector may close one (`_Turn._close`) in a thread
 # that is opening another.
-_turn_fds: "set[int]" = set()
+_turn_fds: set[int] = set()
 _turn_fds_guard = threading.RLock()
 
 
-def _open_turn_fd(path: str) -> Optional[int]:
+def _open_turn_fd(path: str) -> int | None:
     with _turn_fds_guard:
         try:
             fd = os.open(path + "-wal", os.O_RDWR | os.O_CLOEXEC)
@@ -186,8 +187,8 @@ class _Place:
                  "has_next", "next_since", "got", "dropped", "over", "born", "looked",
                  "suspect", "next_try", "tries")
 
-    def __init__(self, file: "_File", fd: int, gen: _Generation, loop,
-                 arrived: "Callable[[_Place], None]"):
+    def __init__(self, file: _File, fd: int, gen: _Generation, loop,
+                 arrived: Callable[[_Place], None]):
         self.file, self.fd, self.gen = file, fd, gen
         self.mutex = threading.Lock()
         self.answered = threading.Event()
@@ -253,7 +254,7 @@ class _Place:
                 self.file.given_up.append(self)
 
 
-def _place_given_up(file: "_File", gen: _Generation, loop, arrived) -> Optional[_Place]:
+def _place_given_up(file: _File, gen: _Generation, loop, arrived) -> _Place | None:
     if not file.given_up:
         return None
     with _turn_fds_guard:
@@ -330,30 +331,30 @@ class _Turn:
                  "passed", "_free",
                  "_writer", "_close", "_let_go", "__weakref__")
 
-    def __init__(self, file: "_File"):
+    def __init__(self, file: _File):
         self.file = file
-        self.fd: Optional[int] = None
+        self.fd: int | None = None
         self.gen = _generation(file.generation) if _TURNS else None
         self.held = False
         # The descriptor that holds the turn: `fd`, or the one of the `_Place`
         # it came to, and how to let it go.
-        self.holder: Optional[int] = None
-        self._free: Optional[bytes] = None
+        self.holder: int | None = None
+        self._free: bytes | None = None
         self._let_go = None
         self.since = 0.0                # when the current turn began
-        self.place: Optional[_Place] = None     # while waiting for the turn
+        self.place: _Place | None = None     # while waiting for the turn
         self.missed = False             # it came while the loop was busy, and went on
         self.passed = 0                 # `got_past()` in a row
-        self._writer: Callable[[], Optional[_Writer]] = lambda: None
+        self._writer: Callable[[], _Writer | None] = lambda: None
         self._close = None
 
     @property
-    def line(self) -> "Optional[asyncio.Future]":
+    def line(self) -> asyncio.Future | None:
         """Pending while queued."""
         place = self.place
         return None if place is None else place.future
 
-    def _open(self, writer: "_Writer") -> None:
+    def _open(self, writer: _Writer) -> None:
         """(Re)open the -wal. It lives as long as the writer's connection does."""
         self.close()
         fd = _open_turn_fd(self.file.path)
@@ -372,7 +373,7 @@ class _Turn:
             self._close()
         self.fd = self._close = None
 
-    def take(self, writer: "_Writer") -> bool:
+    def take(self, writer: _Writer) -> bool:
         """Take the turn if nobody is ahead; False means `queue()` for it."""
         if self.held or not _TURNS:
             return True
@@ -416,7 +417,7 @@ class _Turn:
                 let_go()                # the place's descriptor, and its lock with it
             self.holder = None
 
-    async def queue(self, lock: "_WriteLock", deadline: float) -> bool:
+    async def queue(self, lock: _WriteLock, deadline: float) -> bool:
         """Wait for the turn until the next look at the queue, at most until
         `deadline` (loop time); `held` tells if it came. False: this process
         cannot queue.
@@ -451,7 +452,7 @@ class _Turn:
         await asyncio.wait((place.future,), timeout=max(0.0, timeout))
         return True
 
-    def _arrived(self, lock: "_WriteLock", place: _Place) -> None:
+    def _arrived(self, lock: _WriteLock, place: _Place) -> None:
         with place.mutex:
             place.answered.set()
             fd = None
@@ -544,7 +545,7 @@ class _Turn:
         if place is not None:
             place.drop()
 
-    def move(self, number: Optional[int] = None) -> None:
+    def move(self, number: int | None = None) -> None:
         """Queue from now on in a newer generation: the next one, or `number`."""
         self.end()
         self.drop()
@@ -571,4 +572,4 @@ class _Turn:
         return True
 
 
-_open_turns: "weakref.WeakSet[_Turn]" = weakref.WeakSet()
+_open_turns: weakref.WeakSet[_Turn] = weakref.WeakSet()

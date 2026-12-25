@@ -10,23 +10,41 @@ import uuid
 from dataclasses import fields, is_dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
-from typing import Literal, Optional, get_args, get_origin, get_type_hints, TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, get_args, get_origin, get_type_hints
 
 from loguru import logger
 from sqlalchemy import (
-    Boolean, CheckConstraint, Column, Date, Float, ForeignKey, Index, Integer, LargeBinary,
-    MetaData, Numeric, Table, Text, UniqueConstraint, text,
+    Boolean,
+    CheckConstraint,
+    Column,
+    Date,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    LargeBinary,
+    MetaData,
+    Numeric,
+    Table,
+    Text,
+    UniqueConstraint,
+    text,
 )
 from sqlalchemy.engine import Connection
 
 from .common import _get_union_origin, _resolve_alias, _unwrap_optional, _validate_identifier
+from .decimals import _DecimalDecorator
+from .json_values import _coercion_for_key_type, _json_reader, _JSONDecorator
 from .state import _db_state_guard
 from .values import (
-    _BytesFromJSON, _DateText, _EnumDecorator, _FromJSONText, _TimeDecorator,
-    _UTCDateTimeDecorator, _UUIDDecorator,
+    _BytesFromJSON,
+    _DateText,
+    _EnumDecorator,
+    _FromJSONText,
+    _TimeDecorator,
+    _UTCDateTimeDecorator,
+    _UUIDDecorator,
 )
-from .decimals import _DecimalDecorator
-from .json_values import _JSONDecorator, _coercion_for_key_type, _json_reader
 
 if TYPE_CHECKING:
     from .files import _File
@@ -46,7 +64,7 @@ def _literal_type(tp):
     return None
 
 
-def _shared_table(file: "_File", table_name: str, schema_class: type) -> tuple[MetaData, Table]:
+def _shared_table(file: _File, table_name: str, schema_class: type) -> tuple[MetaData, Table]:
     """The MetaData of the file and this schema's Table inside it.
 
     Re-declaring a table is normal and has two shapes, both supported:
@@ -92,7 +110,7 @@ def _shared_table(file: "_File", table_name: str, schema_class: type) -> tuple[M
         return metadata, table
 
 
-def _was_json_until_0_28(ftype, sa_type) -> Optional[str]:
+def _was_json_until_0_28(ftype, sa_type) -> str | None:
     """How the rows an older esuls wrote for this column differ, if they do: a
     NewType or alias over anything but a number, a list or a dict was JSON
     text up to 0.28 (`_settle_old_json`). "str" text that may be a
@@ -201,7 +219,7 @@ _SQL_TOKEN = re.compile(
     r"|[\w.]+|[<>=!|]+|\S)", re.DOTALL)
 
 
-def _sql_tokens(sql: str) -> "tuple[str, ...]":
+def _sql_tokens(sql: str) -> tuple[str, ...]:
     """SQL as its tokens, to compare: without comments, spaces, the case and the
     quotes of names, and the parentheses around it all."""
     out = []
@@ -213,7 +231,7 @@ def _sql_tokens(sql: str) -> "tuple[str, ...]":
     return _bare(out)
 
 
-def _bare(tokens) -> "tuple[str, ...]":
+def _bare(tokens) -> tuple[str, ...]:
     while tokens[:1] in (["("], ("(",)) and _closes(tokens, 0) == len(tokens) - 1:
         tokens = tokens[1:-1]
     return tuple(tokens)
@@ -229,12 +247,12 @@ def _closes(tokens, at: int) -> int:
     return len(tokens)
 
 
-def _or_null(tokens) -> "tuple[str, ...]":
+def _or_null(tokens) -> tuple[str, ...]:
     """A CHECK as `_ensure_checks` adds it to a table where it is NULL for some rows."""
     return ("(", *tokens, ")", "is", "not", "false")
 
 
-def _checks_in(ddl: str) -> "list[tuple[str, ...]]":
+def _checks_in(ddl: str) -> list[tuple[str, ...]]:
     """The CHECKs of a CREATE TABLE."""
     tokens = _sql_tokens(ddl)
     # The tokens as they are: joined and read again, `"in progress"` was two, and

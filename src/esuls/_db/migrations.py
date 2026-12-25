@@ -3,9 +3,10 @@
 import importlib.util
 import re
 import sqlite3
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, List, TYPE_CHECKING, Tuple
+from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 from sqlalchemy import text
@@ -53,7 +54,7 @@ _LOOKS_LIKE_MIGRATION = re.compile(r"^\d")
 class _Migration:
     version: int
     description: str
-    upgrade: Callable[["ConnLike"], Awaitable[None]]
+    upgrade: Callable[[ConnLike], Awaitable[None]]
     source: Path
 
 
@@ -62,7 +63,7 @@ class _Migration:
 # are reused. Stops `_ensure_engines()` from re-executing every migration
 # module on every (instance, loop) — important for test suites that
 # create many short-lived AsyncDBs against a shared migrations dir.
-_migration_module_cache: Dict[Tuple[str, int], Any] = {}
+_migration_module_cache: dict[tuple[str, int], Any] = {}
 
 
 def _load_migration_module(fp: Path) -> Any:
@@ -97,7 +98,7 @@ def _load_migration_module(fp: Path) -> Any:
     return module
 
 
-def _discover_migrations(migrations_dir: Path) -> List[_Migration]:
+def _discover_migrations(migrations_dir: Path) -> list[_Migration]:
     """Load + sort + validate migration scripts in `migrations_dir`.
 
     Raises `ValueError` on gaps, duplicate versions, or invalid module
@@ -117,7 +118,7 @@ def _discover_migrations(migrations_dir: Path) -> List[_Migration]:
             f"{migrations_dir}: {strays} look like migrations but are not named "
             f"NNN_name.py, so they would never run"
         )
-    migrations: List[_Migration] = []
+    migrations: list[_Migration] = []
     for fp in candidates:
         module = _load_migration_module(fp)
 
@@ -160,7 +161,7 @@ def _discover_migrations(migrations_dir: Path) -> List[_Migration]:
     return migrations
 
 
-def discover_migrations(migrations_dir: Path) -> List[Dict[str, Any]]:
+def discover_migrations(migrations_dir: Path) -> list[dict[str, Any]]:
     """Public introspection of migration files without opening a db.
 
     Returns one dict per migration with `version`, `description`, and
@@ -255,8 +256,8 @@ class _MigrationConn(_AwaitableConn):
 
 
 async def _apply_pending_migrations(
-    conn: "ConnLike", migrations_dir: Path
-) -> List[int]:
+    conn: ConnLike, migrations_dir: Path
+) -> list[int]:
     """Apply all migrations whose `version` > current `PRAGMA user_version`.
 
     Runs inside the caller's transaction (`writer.begin()`), so a
@@ -270,7 +271,7 @@ async def _apply_pending_migrations(
     if not migrations:
         return []
     current = (conn.execute(text("PRAGMA user_version"))).scalar() or 0
-    applied: List[int] = []
+    applied: list[int] = []
     for m in migrations:
         if m.version <= current:
             continue

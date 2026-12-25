@@ -6,7 +6,8 @@ import contextvars
 import functools
 import threading
 import weakref
-from typing import AsyncGenerator, Optional, TYPE_CHECKING
+from collections.abc import AsyncGenerator
+from typing import TYPE_CHECKING
 
 from .threads import _when_the_loop_ends
 
@@ -48,11 +49,11 @@ class _Loop:
     __slots__ = ("files", "end")
 
     def __init__(self):
-        self.files: "dict[_File, _InLoop]" = {}         # `_File.here`
-        self.end: Optional[AsyncGenerator] = None       # runs when the loop ends
+        self.files: dict[_File, _InLoop] = {}         # `_File.here`
+        self.end: AsyncGenerator | None = None       # runs when the loop ends
 
 
-_loops: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _Loop]" = (
+_loops: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _Loop] = (
     weakref.WeakKeyDictionary()
 )
 
@@ -78,7 +79,7 @@ def _this_loop() -> _Loop:
     return this
 
 
-def _forget_loop(ref: "weakref.ref") -> None:
+def _forget_loop(ref: weakref.ref) -> None:
     """When a loop ends: give back what it keeps of each file.
 
     Its shared read connection above all. What is kept refers to the loop through
@@ -97,7 +98,7 @@ def _forget_loop(ref: "weakref.ref") -> None:
 
 
 # Files the parent had open when this process was forked from it.
-_open_in_the_parent: "set[str]" = set()
+_open_in_the_parent: set[str] = set()
 
 
 def _refuse_if_open_in_the_parent(key: str) -> None:
@@ -111,6 +112,6 @@ def _refuse_if_open_in_the_parent(key: str) -> None:
 
 # The file whose migrations the running code is part of: a task they start
 # inherits it, and an AsyncDB of that file used there would wait for them.
-_migrating: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar(
+_migrating: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "esuls_migrating", default=None,
 )

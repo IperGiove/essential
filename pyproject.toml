@@ -94,3 +94,19 @@ testpaths = ["src/esuls/tests"]
 filterwarnings = [
     "ignore::DeprecationWarning:aiosqlite",
 ]
+
+[tool.ruff]
+line-length = 100
+# The database layer; the other modules do not follow these rules yet.
+include = ["src/esuls/_db/*.py", "src/esuls/db_cli.py"]
+
+[tool.ruff.lint]
+select = [
+    "E", "F", "W",  # pycodestyle, pyflakes
+    "I",            # the order of the imports
+    "UP",           # the syntax of the Python required above
+]
+ignore = ["UP046"]  # `SchemaType` is public: programs import the TypeVar
+
+[tool.ruff.lint.isort]
+split-on-trailing-comma = false

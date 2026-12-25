@@ -7,15 +7,15 @@ import asyncio
 import contextlib
 import threading
 import weakref
-from typing import Optional, TYPE_CHECKING
+from typing import TYPE_CHECKING
 
 from sqlalchemy import MetaData
 from sqlalchemy.engine import Connection, Engine
 
-from .state import _Loop, _db_state_guard, _loops, _this_loop
+from .checkpoints import _Checkpoints, _WalSync
 from .fsync import _FsyncRounds, _WalFd
 from .locks import _Baton, _WriteLock
-from .checkpoints import _Checkpoints, _WalSync
+from .state import _db_state_guard, _Loop, _loops, _this_loop
 from .writes import _WriteQueue
 
 if TYPE_CHECKING:
@@ -40,22 +40,22 @@ class _Opened:
     def __init__(self, path: str):
         self.path = path
         # The writer and the readers' engine (`_get_engines`).
-        self.engines: "Optional[tuple[_Writer, Engine]]" = None
+        self.engines: tuple[_Writer, Engine] | None = None
         # The `AsyncDB._db_key` whose table has been made and checked.
-        self.ready: "set[tuple]" = set()
+        self.ready: set[tuple] = set()
         self.in_wal = False             # seen in WAL mode (`_ensure_wal`)
         # By table, in lower case: what else a write to it moves (`_moves`).
-        self.moves: "dict[str, _Moves]" = {}
+        self.moves: dict[str, _Moves] = {}
         # Tables whose dates have been looked at, and rewritten if need be; those
         # being looked at, and the tasks that wait for it and rewrite
         # (`AsyncDB._check_dates_once`).
-        self.dates_checked: "set[str]" = set()
-        self.dates_looks: "dict[str, _Look]" = {}
-        self.dates_tasks: "dict[str, weakref.ref]" = {}
+        self.dates_checked: set[str] = set()
+        self.dates_looks: dict[str, _Look] = {}
+        self.dates_tasks: dict[str, weakref.ref] = {}
         self.wal_fd = _WalFd()
         self.wal_sync = _WalSync()
         # Since when a thread is fsyncing the WAL (monotonic), if one is.
-        self.flushing: Optional[float] = None
+        self.flushing: float | None = None
         # Whether the last fsync of the WAL took less than `_SLOW_DISK`. Until
         # one has, the COMMITs made during an fsync run in the thread: on a disk
         # not yet known, the first fsync held the loop up to 0.2 s, before it
@@ -72,15 +72,15 @@ class _InLoop:
     __slots__ = ("lock", "owner", "queue", "init_lock", "init_owner", "read_conn",
                  "fsyncs", "checkpoints")
 
-    def __init__(self, file: "_File"):
+    def __init__(self, file: _File):
         self.lock = _WriteLock(file)
         # The task inside a `transaction()`, or making a table: it holds the lock.
-        self.owner: "Optional[asyncio.Task]" = None
+        self.owner: asyncio.Task | None = None
         self.queue = _WriteQueue(self.lock.pending)
         # Held, before the write lock, to make a table (`_ensure_schema_initialized`).
         self.init_lock = asyncio.Lock()
-        self.init_owner: "Optional[asyncio.Task]" = None
-        self.read_conn: Optional[Connection] = None     # `AsyncDB._loop_read_conn`
+        self.init_owner: asyncio.Task | None = None
+        self.read_conn: Connection | None = None     # `AsyncDB._loop_read_conn`
         self.fsyncs = _FsyncRounds()
         self.checkpoints = _Checkpoints()
 
@@ -126,7 +126,7 @@ class _File:
         # of it; a batch in its thread could also commit in part, or crash the
         # process. An instance that is garbage collected without `close()` leaves
         # the set by itself.
-        self.users: "weakref.WeakSet" = weakref.WeakSet()
+        self.users: weakref.WeakSet = weakref.WeakSet()
         # One MetaData for all of them, and the reason is foreign keys.
         # SQLAlchemy resolves `ForeignKey("parent.id")` by looking `parent` up in
         # the SAME MetaData as the child, so with one per AsyncDB, the natural
@@ -136,7 +136,7 @@ class _File:
         self.metadata = MetaData()
         # Table -> the schema class that declared it, so a second AsyncDB claiming
         # the table can be told apart from a re-import of the same one.
-        self.owners: "dict[str, type]" = {}
+        self.owners: dict[str, type] = {}
         self.baton = _Baton()           # the turn among the process's event loops
         # The error of an fsync of the WAL that failed. Linux may drop the pages a
         # failed fsync was writing and report success on the next one: every
@@ -145,13 +145,13 @@ class _File:
         # confirmed on the file any more, until the last AsyncDB on it closes and
         # the next open reads what the disk has. SQLite does the same for its own
         # fsyncs: after an I/O error it gives up on the file.
-        self.fsync_failed: Optional[BaseException] = None
+        self.fsync_failed: BaseException | None = None
         # The newest generation this process has queued in (`_Turn`).
         self.generation = 0
         # Places in the queue given up whose thread was still asleep. Behind a
         # process stopped inside a transaction every `asyncio.run(db.save())` that
         # timed out left one more thread and descriptor.
-        self.given_up: "list[_Place]" = []
+        self.given_up: list[_Place] = []
 
     def here(self) -> _InLoop:
         """What the running event loop keeps of it."""
@@ -207,9 +207,9 @@ class _File:
             _kept.discard(self)
 
 
-_files: "weakref.WeakValueDictionary[str, _File]" = weakref.WeakValueDictionary()
+_files: weakref.WeakValueDictionary[str, _File] = weakref.WeakValueDictionary()
 # Those that stay with no AsyncDB referring to them.
-_kept: "set[_File]" = set()
+_kept: set[_File] = set()
 
 
 def _file_at(path: str) -> _File:

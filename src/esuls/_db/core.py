@@ -2,27 +2,28 @@
 """
 import asyncio
 import inspect
+from collections.abc import Callable
 from dataclasses import fields, is_dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Generic, Optional, Type, Union
+from typing import Any, Generic
 
 from loguru import logger
 from sqlalchemy import Column, bindparam, select
 from sqlalchemy.engine import Engine
 
-from .common import _validate_identifier
-from .values import _EnumDecorator, _UTCDateTimeDecorator, _UUIDDecorator
-from .decimals import _DecimalDecorator
-from .tables import _class_number, _shared_table
-from .connections import _SYNCHRONOUS_MODES, _Writer, _declare_synchronous
 from .block import _READ_KEYWORDS
-from .moves import _UNKNOWN_MOVES
-from .writes import _FastRead, _FastStmt
+from .common import _validate_identifier
+from .connections import _SYNCHRONOUS_MODES, _declare_synchronous, _Writer
+from .decimals import _DecimalDecorator
 from .files import _file_at
 from .models import SchemaType
+from .moves import _UNKNOWN_MOVES
+from .tables import _class_number, _shared_table
+from .values import _EnumDecorator, _UTCDateTimeDecorator, _UUIDDecorator
+from .writes import _FastRead, _FastStmt
 
 
-def _init_takes(cls) -> Optional[tuple]:
+def _init_takes(cls) -> tuple | None:
     """The names `cls(...)` takes positionally, in order, or None if it takes
     anything else. Rows are made positionally only when these are exactly the
     table's columns: an `InitVar` or an `__init__` of its own shifted every
@@ -36,7 +37,7 @@ def _init_takes(cls) -> Optional[tuple]:
     return tuple(p.name for p in params)
 
 
-def _row_makers(cls, names: tuple) -> "tuple[Callable, Callable]":
+def _row_makers(cls, names: tuple) -> tuple[Callable, Callable]:
     """`make(mapping)` and `make_row(*values)`, the values in the order of `names`."""
     # The fields `__init__` takes, then the others (`field(init=False)`): passing
     # them made every read of the table fail.
@@ -57,7 +58,7 @@ def _row_makers(cls, names: tuple) -> "tuple[Callable, Callable]":
     return make, lambda *values: make(dict(zip(names, values)))
 
 
-def _columns_with_index(table) -> "tuple[set[str], set[str]]":
+def _columns_with_index(table) -> tuple[set[str], set[str]]:
     """The columns a query can be bounded by, the primary key and those declared
     `index` or `unique`; and among them, those where a value is in one row at
     most."""
@@ -73,7 +74,7 @@ def _columns_with_index(table) -> "tuple[set[str], set[str]]":
     return indexed & served, unique & served
 
 
-def _database_path(db_path: Union[str, Path]) -> Path:
+def _database_path(db_path: str | Path) -> Path:
     if str(db_path) in ("", ":memory:") or str(db_path).startswith("file:"):
         # Every AsyncDB on a file shares its connections, and a :memory:
         # database is one per connection; ":memory:" was a file of that
@@ -105,12 +106,12 @@ class _Core(Generic[SchemaType]):
 
     def __init__(
         self,
-        db_path: Union[str, Path],
+        db_path: str | Path,
         table_name: str,
-        schema_class: Type[SchemaType],
+        schema_class: type[SchemaType],
         *,
         strict_schema: bool = False,
-        synchronous: Optional[str] = None,
+        synchronous: str | None = None,
     ):
         """
         `strict_schema=True` promotes schema-drift warnings (type mismatch
@@ -193,13 +194,13 @@ class _Core(Generic[SchemaType]):
         # a WeakKeyDictionary keyed on the running loop and a dict keyed on the
         # path just to reach them, and at 4 microseconds of actual query that
         # bookkeeping is not a rounding error.
-        self._engines: Optional[tuple[_Writer, Engine]] = None
+        self._engines: tuple[_Writer, Engine] | None = None
         self._schema_ready = False
         # The background rewrite of dates stored in another zone, if started.
-        self._datetimes_fixed: "Optional[asyncio.Task]" = None
+        self._datetimes_fixed: asyncio.Task | None = None
         self._last_moves = _UNKNOWN_MOVES
         # Point-write statements compiled once per shape (see `_FastStmt`).
-        self._fast_cache: Dict[tuple, _FastStmt] = {}
+        self._fast_cache: dict[tuple, _FastStmt] = {}
         self._keyword_columns = bool(self._valid_columns & {"max_retries", "conn"})
         shadowed = sorted(self._valid_columns & _READ_KEYWORDS)
         if shadowed:
@@ -219,13 +220,13 @@ class _Core(Generic[SchemaType]):
         self._make, self._make_row = _row_makers(
             schema_class, tuple(c.name for c in self._table.columns))
         # The compiled reads `find()` took, by the shape of its arguments.
-        self._find_plans: Dict[tuple, Any] = {}
-        self._by_id: Optional[_FastRead] = None
-        self._pk_target: Optional[tuple] = None
+        self._find_plans: dict[tuple, Any] = {}
+        self._by_id: _FastRead | None = None
+        self._pk_target: tuple | None = None
         # (loop, connection, sqlite3 connection) of the loop's shared reader.
-        self._hot_read: Optional[tuple] = None
+        self._hot_read: tuple | None = None
         # Enum columns, and how a value written to them is checked.
-        self._enum_columns: Dict[str, Callable[[Any], Any]] = {
+        self._enum_columns: dict[str, Callable[[Any], Any]] = {
             c.name: c.type.coerce for c in self._table.columns
             if isinstance(c.type, (_EnumDecorator, _UUIDDecorator))
         }

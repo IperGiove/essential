@@ -6,30 +6,28 @@ import functools
 import sqlite3
 from pathlib import Path
 from time import monotonic
-from typing import Optional, TYPE_CHECKING
+from typing import TYPE_CHECKING
 
+import sqlalchemy.exc as sa_exc
 from loguru import logger
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
-import sqlalchemy.exc as sa_exc
 
+from .block import _guarded, _raw_conn, _still_open, _TransactionConn
 from .common import _DONE
-from .errors import _in_transaction
-from .threads import _YIELD_EVERY, _a_step, _own_thread_to_the_end, _yielded
-from .state import _db_state_guard, _migrating
-from .tables import _unclash_index_names
 from .connections import _WRITE_LOCK_TIMEOUT, _get_engines, _rollback_quietly
-from .old_json import (
-    _OLD_JSON, _aliases_of, _has_old_json_list, _list_old_json, _settle_old_json,
-)
+from .drift import _Drift
+from .errors import _in_transaction
 from .fsync import _timed_fsync
 from .locks import _open_write, _transaction_here
-from .block import _TransactionConn, _guarded, _raw_conn, _still_open
-from .moves import _forget_moves
 from .migrations import _apply_pending_migrations, _discover_migrations, _no_transaction_end
 from .models import SchemaType
+from .moves import _forget_moves
+from .old_json import _OLD_JSON, _aliases_of, _has_old_json_list, _list_old_json, _settle_old_json
+from .state import _db_state_guard, _migrating
 from .stored import _StoredValues
-from .drift import _Drift
+from .tables import _unclash_index_names
+from .threads import _YIELD_EVERY, _a_step, _own_thread_to_the_end, _yielded
 
 if TYPE_CHECKING:
     from .block import ConnLike
@@ -39,7 +37,7 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
     """An `AsyncDB`'s table: made, migrated and checked before its first use."""
 
     async def _ensure_schema_initialized(
-        self, conn: Optional["ConnLike"] = None,
+        self, conn: ConnLike | None = None,
     ) -> None:
         """Run schema init + pending migrations once per (instance, process).
 
@@ -195,7 +193,7 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
                     # mismatch"): the check itself fails on it, and refused the
                     # very migration that repairs it.
 
-                    def _broken_keys() -> "Optional[set]":
+                    def _broken_keys() -> set | None:
                         try:
                             return set(conn.execute(text("PRAGMA foreign_key_check")).fetchall())
                         except sa_exc.OperationalError as e:
@@ -384,7 +382,7 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
             if migs:
                 conn.execute(text(f"PRAGMA user_version = {int(migs[-1].version)}"))
 
-    def _add_missing_columns(self, conn: Connection, existing: "set[str]") -> "set[str]":
+    def _add_missing_columns(self, conn: Connection, existing: set[str]) -> set[str]:
         """The columns added: those declared and not among `existing`."""
         added = set()
         for col in self._table.columns:
@@ -400,7 +398,7 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
             added.add(col.name)
         return added
 
-    def _ready_on(self, conn: "ConnLike"):
+    def _ready_on(self, conn: ConnLike):
         """`_ensure_schema_initialized(conn)`, as an awaitable that costs
         nothing in the usual case: an esuls transaction on this file, with
         the table ready. A coroutine made and awaited at every write of a
@@ -417,7 +415,7 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
             return _a_step(conn)
         return self._ensure_schema_initialized(conn)
 
-    def _check_same_file(self, conn: "ConnLike") -> None:
+    def _check_same_file(self, conn: ConnLike) -> None:
         """`conn=` must be a connection to this AsyncDB's file. One of another
         file wrote this table, and its schema and migrations, into that file:
         SQLite cannot make two files one transaction."""

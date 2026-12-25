@@ -2,26 +2,30 @@
 """
 import dataclasses
 import sqlite3
+from collections.abc import Iterator
 from dataclasses import fields
-from typing import Iterator, Optional
 
+import sqlalchemy.exc as sa_exc
 from loguru import logger
 from sqlalchemy import Boolean, CheckConstraint, Column, UniqueConstraint, text
 from sqlalchemy.engine import Connection
-import sqlalchemy.exc as sa_exc
 
 from .common import _normalise_sql_type, _quoted, _types_equivalent
+from .core import _Core
+from .decimals import _DecimalDecorator
 from .errors import _in_transaction
+from .models import SchemaType
+from .old_json import _from_old_json
+from .tables import (
+    _change_default,
+    _checks_in,
+    _clash_free_name,
+    _or_null,
+    _sql_literal,
+    _sql_tokens,
+)
 from .threads import _own_thread_to_the_end
 from .values import _EnumDecorator, _FromJSONText
-from .decimals import _DecimalDecorator
-from .tables import (
-    _change_default, _checks_in, _clash_free_name, _or_null, _sql_literal, _sql_tokens,
-)
-from .old_json import _from_old_json
-from .models import SchemaType
-from .core import _Core
-
 
 # Constraints SQLite adds to an existing table only by rebuilding it:
 # declared since, they were never enforced, and nothing said so, not
@@ -69,7 +73,7 @@ class _Drift(_Core[SchemaType]):
         literal = _sql_literal(processor(value) if processor else value)
         return f" DEFAULT {literal}" if literal else ""
 
-    def _settle_json_defaults(self, conn: Connection, defaults: "dict[str, str]") -> None:
+    def _settle_json_defaults(self, conn: Connection, defaults: dict[str, str]) -> None:
         """A column esuls up to 0.28 added with its default has the JSON of it in
         the table, `DEFAULT '"EUR"'`: a process of an older version of the
         application, which does not know the column, still wrote it, and it was
@@ -241,7 +245,7 @@ class _Drift(_Core[SchemaType]):
         self,
         conn: Connection,
         retrofit_names: set[str],
-        issues: "Optional[list[str]]" = None,
+        issues: list[str] | None = None,
     ) -> None:
         """Diff live schema against dataclass and surface issues.
 
@@ -281,8 +285,8 @@ class _Drift(_Core[SchemaType]):
     # table_info has them, by name in lower case.
 
     def _drift_of_types(
-        self, conn: Connection, live: dict, retrofit_names: "set[str]",
-    ) -> "Iterator[str]":
+        self, conn: Connection, live: dict, retrofit_names: set[str],
+    ) -> Iterator[str]:
         # The dataclass says what is `required`: a Column does not carry it.
         required = {f.name: f.metadata.get("required") for f in fields(self.schema_class)}
         for name, col in self._table.columns.items():
@@ -340,7 +344,7 @@ class _Drift(_Core[SchemaType]):
                     f"but writes can store values the schema can't decode."
                 )
 
-    def _drift_of_primary_key(self, live: dict) -> "Iterator[str]":
+    def _drift_of_primary_key(self, live: dict) -> Iterator[str]:
         live_pk = [r[1].lower() for r in sorted(live.values(), key=lambda r: r[5]) if r[5]]
         declared_pk = [c.name.lower() for c in self._table.primary_key]
         if sorted(live_pk) != sorted(declared_pk):
@@ -350,7 +354,7 @@ class _Drift(_Core[SchemaType]):
                 f"changes it only by rebuilding the table, in a migration."
             )
 
-    def _drift_of_foreign_keys(self, conn: Connection) -> "Iterator[str]":
+    def _drift_of_foreign_keys(self, conn: Connection) -> Iterator[str]:
         live_fks = {
             (r[3], r[2], r[4], (r[6] or "NO ACTION").upper())
             for r in conn.execute(
@@ -376,7 +380,7 @@ class _Drift(_Core[SchemaType]):
                 f"dataclass does not declare. {_REBUILD}."
             )
 
-    def _drift_of_not_null(self, live: dict, retrofit_names: "set[str]") -> "Iterator[str]":
+    def _drift_of_not_null(self, live: dict, retrofit_names: set[str]) -> Iterator[str]:
         for name, col in self._table.columns.items():
             live_row = live.get(name.lower())
             if live_row is None or col.primary_key or name in retrofit_names:
@@ -393,7 +397,7 @@ class _Drift(_Core[SchemaType]):
                     f"has it {'NOT NULL' if live_row[3] else 'nullable'}. {_REBUILD}."
                 )
 
-    def _orphan_columns(self, live: dict) -> "Iterator[str]":
+    def _orphan_columns(self, live: dict) -> Iterator[str]:
         known = {c.name.lower() for c in self._table.columns}
         for name in (row[1] for row in live.values()):
             if name.lower() not in known:

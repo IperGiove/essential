@@ -6,27 +6,27 @@ import sqlite3
 import uuid
 import warnings
 from dataclasses import asdict
-from typing import Any, Dict, List, Optional, TYPE_CHECKING, Tuple, Union
+from typing import TYPE_CHECKING, Any
 
+import sqlalchemy.exc as sa_exc
 from loguru import logger
 from sqlalchemy import bindparam, delete, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 from sqlalchemy.sql.elements import ClauseElement
-import sqlalchemy.exc as sa_exc
 
+from .block import _raw_conn
 from .common import _UNSET, utcnow
-from .errors import _in_transaction
-from .threads import _INLINE_LIMIT
-from .values import _is_integer_type
 from .connections import _WRITE_LOCK_TIMEOUT, _get_engines
+from .errors import _in_transaction
 from .fsync import _started
 from .locks import _refuse_to_wait_for_itself
-from .block import _raw_conn
-from .moves import _Moves, _moves
-from .writes import _FastStmt, _NOT_NOW, _PK_BIND, _Queued, _drain_writes, _try_inline_write
 from .models import SchemaType
+from .moves import _Moves, _moves
 from .reading import _Reading
+from .threads import _INLINE_LIMIT
+from .values import _is_integer_type
+from .writes import _NOT_NOW, _PK_BIND, _drain_writes, _FastStmt, _Queued, _try_inline_write
 
 if TYPE_CHECKING:
     from .block import ConnLike
@@ -37,7 +37,7 @@ class _Writing(_Reading[SchemaType]):
 
     def _resolve_conflict_target(
         self,
-        on_conflict: Optional[Union[str, Tuple[str, ...], List[str]]],
+        on_conflict: str | tuple[str, ...] | list[str] | None,
     ) -> tuple[str, ...]:
         """Validate and normalise `on_conflict` to a tuple of column names.
 
@@ -164,7 +164,7 @@ class _Writing(_Reading[SchemaType]):
                                       self._file, self.table_name)
         return self._last_moves
 
-    def _is_long_delete(self, record_id, conn: "Optional[ConnLike]" = None) -> bool:
+    def _is_long_delete(self, record_id, conn: ConnLike | None = None) -> bool:
         """Whether this row takes many others with it."""
         moves = self._moves()
         if not moves.deleting:
@@ -252,11 +252,11 @@ class _Writing(_Reading[SchemaType]):
     async def save(
         self,
         item: SchemaType,
-        skip_errors: Optional[bool] = None,
+        skip_errors: bool | None = None,
         *,
-        on_conflict: Optional[Union[str, Tuple[str, ...], List[str]]] = None,
+        on_conflict: str | tuple[str, ...] | list[str] | None = None,
         max_retries: int = 3,
-        conn: Optional["ConnLike"] = None,
+        conn: ConnLike | None = None,
     ) -> bool:
         """Atomically insert or upsert one item.
 
@@ -361,11 +361,11 @@ class _Writing(_Reading[SchemaType]):
 
     async def save_batch(
         self,
-        items: List[SchemaType],
+        items: list[SchemaType],
         *,
-        on_conflict: Optional[Union[str, Tuple[str, ...], List[str]]] = None,
+        on_conflict: str | tuple[str, ...] | list[str] | None = None,
         max_retries: int = 3,
-        conn: Optional["ConnLike"] = None,
+        conn: ConnLike | None = None,
         **deprecated_kwargs,
     ) -> int:
         """Save many items atomically via `executemany` — fail-fast.
@@ -460,11 +460,11 @@ class _Writing(_Reading[SchemaType]):
 
     async def save_each(
         self,
-        items: List[SchemaType],
+        items: list[SchemaType],
         *,
-        on_conflict: Optional[Union[str, Tuple[str, ...], List[str]]] = None,
+        on_conflict: str | tuple[str, ...] | list[str] | None = None,
         max_retries: int = 3,
-        conn: Optional["ConnLike"] = None,
+        conn: ConnLike | None = None,
     ) -> int:
         """Save items one-by-one inside a single transaction, skipping rotten ones.
 
@@ -519,10 +519,10 @@ class _Writing(_Reading[SchemaType]):
 
     async def delete(
         self,
-        record_id: Union[str, int],
+        record_id: str | int,
         *,
         max_retries: int = 3,
-        conn: Optional["ConnLike"] = None,
+        conn: ConnLike | None = None,
     ) -> bool:
         """Delete by id. `conn=` runs inline (see `save()` for semantics).
 
@@ -547,7 +547,7 @@ class _Writing(_Reading[SchemaType]):
         self,
         *,
         max_retries: int = _UNSET,
-        conn: Optional["ConnLike"] = None,
+        conn: ConnLike | None = None,
         **filters,
     ) -> int:
         """Delete every row matching `**filters`. `conn=` runs inline.
@@ -582,11 +582,11 @@ class _Writing(_Reading[SchemaType]):
 
     async def update_fields(
         self,
-        record_id: Union[str, int],
+        record_id: str | int,
         /,
         *,
         max_retries: int = _UNSET,
-        conn: Optional["ConnLike"] = None,
+        conn: ConnLike | None = None,
         **values,
     ) -> bool:
         """Update specific fields by id, without round-tripping the full row.
@@ -631,11 +631,11 @@ class _Writing(_Reading[SchemaType]):
 
     async def update_many(
         self,
-        values: Dict[str, Any],
+        values: dict[str, Any],
         /,
         *,
         max_retries: int = _UNSET,
-        conn: Optional["ConnLike"] = None,
+        conn: ConnLike | None = None,
         **filters,
     ) -> int:
         """Update every row matching `**filters` with the `values` dict.

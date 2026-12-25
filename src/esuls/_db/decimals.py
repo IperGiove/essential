@@ -3,17 +3,14 @@
 import decimal
 import functools
 from decimal import Decimal
-from typing import Optional
 
-from sqlalchemy import (
-    Integer, Numeric, Text, bindparam, func, literal, cast as sa_cast, type_coerce,
-)
+from sqlalchemy import Integer, Numeric, Text, bindparam, func, literal, type_coerce
+from sqlalchemy import cast as sa_cast
 from sqlalchemy.sql import operators as sa_operators
 from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.types import TypeDecorator
 
 from .values import _FromJSONText, _is_clause, _read_old_json, _unquoted
-
 
 # ─── Decimal: stored as text, compared and computed as numbers ───────────
 #
@@ -87,7 +84,7 @@ def _decimal_divide(a: Decimal, b: Decimal) -> Decimal:
 
 class _DecimalSum:
     def __init__(self):
-        self.total: Optional[Decimal] = None
+        self.total: Decimal | None = None
         self.n = 0
 
     def step(self, value):

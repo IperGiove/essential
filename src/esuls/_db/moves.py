@@ -2,7 +2,8 @@
 long.
 """
 import sqlite3
-from typing import Callable, Optional, TYPE_CHECKING
+from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 from .common import _quoted
 
@@ -44,7 +45,7 @@ class _Moves:
 _UNKNOWN_MOVES = _Moves(True, (), frozenset(("?",)), stale=True)
 
 
-def _forget_moves(file: "_File") -> None:
+def _forget_moves(file: _File) -> None:
     """The file's schema has changed, or nobody here uses it any more."""
     known = file.opened.moves
     for table in list(known):
@@ -53,7 +54,7 @@ def _forget_moves(file: "_File") -> None:
             gone.stale = True           # for the instances that hold it
 
 
-def _moves(dbapi, file: "_File", table: str, above: "tuple[str, ...]" = ()) -> _Moves:
+def _moves(dbapi, file: _File, table: str, above: tuple[str, ...] = ()) -> _Moves:
     name = table.lower()
     known = file.opened.moves.get(name)
     if known is not None and not known.stale:
@@ -68,7 +69,7 @@ def _moves(dbapi, file: "_File", table: str, above: "tuple[str, ...]" = ()) -> _
     return known
 
 
-def _look_for_moves(dbapi, file: "_File", table: str, above: "tuple[str, ...]") -> _Moves:
+def _look_for_moves(dbapi, file: _File, table: str, above: tuple[str, ...]) -> _Moves:
     probes, columns = [], set()
     many = ("CASCADE", "SET NULL", "SET DEFAULT")
     blind = dbapi.execute(
@@ -98,6 +99,6 @@ def _look_for_moves(dbapi, file: "_File", table: str, above: "tuple[str, ...]") 
     return _Moves(blind or bool(probes), () if blind else tuple(probes), frozenset(columns))
 
 
-def _is_key(dbapi, table: str, column: "Optional[str]") -> bool:
+def _is_key(dbapi, table: str, column: str | None) -> bool:
     keys = [r[1].lower() for r in dbapi.execute(f"PRAGMA table_info({_quoted(table)})") if r[5]]
     return len(keys) == 1 and (column is None or column.lower() == keys[0])

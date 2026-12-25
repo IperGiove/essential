@@ -6,11 +6,11 @@ import functools
 import os
 import threading
 from time import monotonic
-from typing import Optional, TYPE_CHECKING
+from typing import TYPE_CHECKING
 
 import sqlalchemy.exc as sa_exc
 
-from .threads import _WriterThread, _YIELD_EVERY
+from .threads import _YIELD_EVERY, _WriterThread
 
 if TYPE_CHECKING:
     from .connections import _Writer
@@ -64,8 +64,8 @@ class _WalFd:
     __slots__ = ("fd", "ino", "guard")
 
     def __init__(self):
-        self.fd: Optional[int] = None
-        self.ino: Optional[tuple] = None
+        self.fd: int | None = None
+        self.ino: tuple | None = None
         self.guard = threading.Lock()
 
     def keep(self, wal: str) -> bool:
@@ -87,7 +87,7 @@ class _WalFd:
         self.fd = self.ino = None
 
 
-def _keep_wal_fd(opened: "_Opened") -> None:
+def _keep_wal_fd(opened: _Opened) -> None:
     """Open the descriptor `_fsync_wal` uses, if not yet: right after a commit,
     before its pages can be written back."""
     kept = opened.wal_fd
@@ -96,12 +96,12 @@ def _keep_wal_fd(opened: "_Opened") -> None:
             kept.keep(opened.path + "-wal")
 
 
-def _drop_wal_fd(opened: "_Opened") -> None:
+def _drop_wal_fd(opened: _Opened) -> None:
     with opened.wal_fd.guard:
         opened.wal_fd.drop()
 
 
-def _fsync_wal(opened: "_Opened", sync_dir: bool) -> None:
+def _fsync_wal(opened: _Opened, sync_dir: bool) -> None:
     """Flush the file's WAL: every frame written before the call is on disk after it.
 
     The first time, the directory too, as SQLite does for a WAL it created:
@@ -144,13 +144,13 @@ class _FsyncRounds:
     __slots__ = ("next", "task", "dir_synced", "thread")
 
     def __init__(self):
-        self.next: "Optional[asyncio.Future]" = None
-        self.task: "Optional[asyncio.Task]" = None
+        self.next: asyncio.Future | None = None
+        self.task: asyncio.Task | None = None
         self.dir_synced = False
         self.thread = _WriterThread("esuls-fsync")
 
 
-def _durability_ticket(file: "_File") -> "asyncio.Future":
+def _durability_ticket(file: _File) -> asyncio.Future:
     """A future that completes once everything committed so far is on disk.
 
     The round it belongs to has not started yet, so it covers every commit
@@ -181,7 +181,7 @@ def _fsync_error(path: str, e: BaseException) -> sa_exc.OperationalError:
     )
 
 
-async def _run_fsyncs(rounds: _FsyncRounds, file: "_File") -> None:
+async def _run_fsyncs(rounds: _FsyncRounds, file: _File) -> None:
     """Run fsync rounds while commits wait for one: each round takes every ticket
     issued while the previous one ran."""
     path = file.path
@@ -223,7 +223,7 @@ async def _run_fsyncs(rounds: _FsyncRounds, file: "_File") -> None:
         rounds.task = None
 
 
-def _ticket_after_commit(file: "_File", writer: "_Writer") -> "Optional[asyncio.Future]":
+def _ticket_after_commit(file: _File, writer: _Writer) -> asyncio.Future | None:
     """Right after a commit on `writer`, still holding the write lock: what to
     wait for before telling the caller, or None when the COMMIT itself was
     durable.
@@ -235,7 +235,7 @@ def _ticket_after_commit(file: "_File", writer: "_Writer") -> "Optional[asyncio.
     return _durability_ticket(file) if writer.shares_fsync else None
 
 
-def _started(loop, coro) -> "Optional[asyncio.Task]":
+def _started(loop, coro) -> asyncio.Task | None:
     """`loop.create_task(coro)`, or None if it already ran to its end: an eager
     task factory runs it at once, and its `finally` has cleared the field the
     caller is about to fill."""
@@ -243,7 +243,7 @@ def _started(loop, coro) -> "Optional[asyncio.Task]":
     return None if task.done() else task
 
 
-async def _until_durable(ticket: "Optional[asyncio.Future]") -> None:
+async def _until_durable(ticket: asyncio.Future | None) -> None:
     if ticket is not None:
         await asyncio.shield(ticket)
 
@@ -272,7 +272,7 @@ _DISK_CALM = 10.0
 _BIG_WRITE = 0.0003
 
 
-def _commits_off_loop(file: "_File") -> bool:
+def _commits_off_loop(file: _File) -> bool:
     opened, now = file.opened, monotonic()
     if opened.off_loop_until > now:
         return True
@@ -280,7 +280,7 @@ def _commits_off_loop(file: "_File") -> bool:
     return since is not None and (not opened.disk_fast or now - since > _SLOW_DISK)
 
 
-def _note_write_time(file: "_File", took: float) -> None:
+def _note_write_time(file: _File, took: float) -> None:
     """A COMMIT that took longer than a step of the loop: the disk is slow."""
     if took > _BIG_WRITE:
         file.opened.wrote_much = True
@@ -288,12 +288,12 @@ def _note_write_time(file: "_File", took: float) -> None:
             file.opened.off_loop_until = monotonic() + _DISK_CALM
 
 
-def _note_fsync_time(opened: "_Opened", took: float) -> None:
+def _note_fsync_time(opened: _Opened, took: float) -> None:
     if took > _SLOW_DISK:
         opened.off_loop_until = monotonic() + _DISK_CALM
 
 
-def _timed(file: "_File", fn, *args):
+def _timed(file: _File, fn, *args):
     """`fn(*args)`, in a thread, noting how long it took (`_note_write_time`)."""
     t0 = monotonic()
     try:
@@ -302,7 +302,7 @@ def _timed(file: "_File", fn, *args):
         _note_write_time(file, monotonic() - t0)
 
 
-def _timed_fsync(file: "_File", fn, *args):
+def _timed_fsync(file: _File, fn, *args):
     """`fn(*args)`, which fsyncs, noting how long it took (`_note_fsync_time`)."""
     t0 = monotonic()
     try:

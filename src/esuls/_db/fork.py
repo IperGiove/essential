@@ -6,11 +6,10 @@ import contextlib
 import os
 import weakref
 
+from .files import _files, _kept, _Opened
+from .locks import _Baton
 from .state import _db_state_guard, _loops, _open_in_the_parent
 from .turns import _TURNS, _detach, _open_turns, _turn_fds, _turn_fds_guard
-from .locks import _Baton
-from .files import _Opened, _files, _kept
-
 
 # What a forked child inherited and must never use nor close: SQLite's
 # connections do not survive a fork, and closing them in the child may undo the

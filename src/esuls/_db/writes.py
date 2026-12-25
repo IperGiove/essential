@@ -7,16 +7,16 @@ import functools
 import itertools
 import sqlite3
 from time import monotonic
-from typing import Any, Dict, List, NamedTuple, Optional, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from sqlalchemy.sql import operators as sa_operators
 
-from .errors import _in_transaction, _is_sqlite_busy, _is_stale_connection, _wrap_db_error
-from .threads import _wait_out
-from .connections import _WRITE_LOCK_TIMEOUT, _Writer, _begin, _get_engines, _rollback_quietly
-from .fsync import _commits_off_loop, _durability_ticket, _note_write_time, _timed
-from .locks import _WriteLock, _locked_out, _open_write
 from .checkpoints import _after_commit
+from .connections import _WRITE_LOCK_TIMEOUT, _begin, _get_engines, _rollback_quietly, _Writer
+from .errors import _in_transaction, _is_sqlite_busy, _is_stale_connection, _wrap_db_error
+from .fsync import _commits_off_loop, _durability_ticket, _note_write_time, _timed
+from .locks import _locked_out, _open_write, _WriteLock
+from .threads import _wait_out
 
 if TYPE_CHECKING:
     from .files import _File
@@ -68,7 +68,7 @@ class _FastStmt:
         # Nothing to convert: the values as they are, in order.
         self._plain = all(p is None for p in self.processors)
 
-    def bind(self, values: Dict[str, Any]) -> tuple:
+    def bind(self, values: dict[str, Any]) -> tuple:
         """The positional parameters for `values`, converted for sqlite3.
 
         A value its type rejects raises `StatementError`, as it did when
@@ -104,7 +104,7 @@ class _FastRead:
         self.query = _FastStmt(compiled, dialect)
         # Parameters SQLAlchemy put there with a value of their own — SQLite's
         # compiler writes `OFFSET 0` as `OFFSET ?` when there is no offset.
-        self.fixed: Dict[str, Any] = {
+        self.fixed: dict[str, Any] = {
             k: b.effective_value for k, b in compiled.binds.items() if not b.required
         }
         columns = stmt.selected_columns
@@ -116,7 +116,7 @@ class _FastRead:
             is not None
         )
 
-    def rows(self, dbapi, values: Dict[str, Any]) -> List[Dict[str, Any]]:
+    def rows(self, dbapi, values: dict[str, Any]) -> list[dict[str, Any]]:
         """The rows for `values`, as dicts keyed like `.mappings()`.
 
         With the connection in autocommit, the SELECT runs in a read
@@ -139,7 +139,7 @@ class _FastRead:
             out.append(dict(zip(keys, r)))
         return out
 
-    def objects(self, dbapi, values: Dict[str, Any], make) -> list:
+    def objects(self, dbapi, values: dict[str, Any], make) -> list:
         """The rows for `values` as `make(*row)`: no dict in between."""
         params = self.query.bind({**self.fixed, **values} if self.fixed else values)
         try:
@@ -163,7 +163,7 @@ _FAST_READS = True
 
 # The `find()` filters the compiled path takes, and the SQLAlchemy operator
 # each one compares with — the one `coerce_compared_value` is asked about.
-_FAST_FILTER_OPS: Dict[str, Any] = {
+_FAST_FILTER_OPS: dict[str, Any] = {
     "eq": sa_operators.eq, "neq": sa_operators.ne,
     "gt": sa_operators.gt, "gte": sa_operators.ge,
     "lt": sa_operators.lt, "lte": sa_operators.le,
@@ -211,7 +211,7 @@ def _try_inline_write(lock: _WriteLock, stmt: _FastStmt, params: tuple):
         lock.baton.give(lock)
 
 
-def _inline_write(file: "_File", writer: "_Writer", dbapi, stmt: _FastStmt, params: tuple):
+def _inline_write(file: _File, writer: _Writer, dbapi, stmt: _FastStmt, params: tuple):
     what = "BEGIN IMMEDIATE"
     try:
         try:
@@ -259,12 +259,12 @@ class _WriteQueue:
     """Point writes waiting for one database file, in one event loop."""
     __slots__ = ("pending", "task", "timer")
 
-    def __init__(self, pending: "collections.deque[_Queued]"):
+    def __init__(self, pending: collections.deque[_Queued]):
         self.pending = pending          # the `_WriteLock`'s, which looks at it
-        self.task: "Optional[asyncio.Task]" = None
-        self.timer: "Optional[asyncio.TimerHandle]" = None
+        self.task: asyncio.Task | None = None
+        self.timer: asyncio.TimerHandle | None = None
 
-    def fill(self, batch: "list[_Queued]", now: float = 0.0) -> None:
+    def fill(self, batch: list[_Queued], now: float = 0.0) -> None:
         """Move to `batch` as many writes as a group takes. Not those whose caller
         gave up; those whose deadline is before `now` fail."""
         while self.pending and len(batch) < _MAX_GROUP:
@@ -276,7 +276,7 @@ class _WriteQueue:
                 continue
             batch.append(item)
 
-    def put_back(self, items: "list[_Queued]") -> None:
+    def put_back(self, items: list[_Queued]) -> None:
         """To run before those queued since."""
         self.pending.extendleft(reversed(items))
 
@@ -354,7 +354,7 @@ def _run_group(dbapi, batch: list) -> list:
 _REQUEUED = object()
 
 
-def _settle_when_durable(batch: list, outcomes: list, ticket: "asyncio.Future") -> None:
+def _settle_when_durable(batch: list, outcomes: list, ticket: asyncio.Future) -> None:
     """`_settle`, once the fsync covering the group's COMMIT has run."""
     if ticket.cancelled():
         for item in batch:
@@ -419,7 +419,7 @@ async def _drain_writes(queue: _WriteQueue, lock: _WriteLock) -> None:
     database has not).
     """
     file, loop = lock.file, asyncio.get_running_loop()
-    batch: "list[_Queued]" = []
+    batch: list[_Queued] = []
     try:
         while queue.pending:
             if lock.locked() or lock.waiting or lock.baton.taken_by_another(lock):

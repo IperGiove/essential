@@ -5,17 +5,20 @@ import asyncio
 import sqlite3
 import threading
 from time import monotonic
-from typing import Optional, TYPE_CHECKING
+from typing import TYPE_CHECKING
 
 from loguru import logger
 
-from .errors import _io_error
-from .threads import _in_own_thread, _wait_out
 from .connections import (
-    _CHECKPOINT_FRAMES, _WRITE_LOCK_TIMEOUT, _needs_shared_fsync, _rollback_quietly,
+    _CHECKPOINT_FRAMES,
+    _WRITE_LOCK_TIMEOUT,
+    _needs_shared_fsync,
+    _rollback_quietly,
 )
+from .errors import _io_error
 from .fsync import _SLOW_DISK, _fsync_wal, _note_fsync_time
 from .locks import _begin_immediate
+from .threads import _in_own_thread, _wait_out
 
 if TYPE_CHECKING:
     from .files import _File, _Opened
@@ -70,10 +73,10 @@ class _Checkpoints:
 
     def __init__(self):
         # The writer's `total_changes` at the last look; the first write looks.
-        self.rows: Optional[int] = None
-        self.task: "Optional[asyncio.Task]" = None
+        self.rows: int | None = None
+        self.task: asyncio.Task | None = None
         # (salts, pages) of the WAL at the end of the last checkpoint.
-        self.last: "tuple[Optional[bytes], int]" = (None, 0)
+        self.last: tuple[bytes | None, int] = (None, 0)
 
 
 class _WalSync:
@@ -85,21 +88,21 @@ class _WalSync:
     __slots__ = ("thread", "done")
 
     def __init__(self):
-        self.thread: "Optional[threading.Thread]" = None
+        self.thread: threading.Thread | None = None
         # (salts, pages) of the WAL that the last fsync put on disk.
-        self.done: "tuple[Optional[bytes], int]" = (None, 0)
+        self.done: tuple[bytes | None, int] = (None, 0)
 
     def running(self) -> bool:
         return self.thread is not None and self.thread.is_alive()
 
 
-def _wal_salts_at(path: str, frame: int) -> Optional[bytes]:
+def _wal_salts_at(path: str, frame: int) -> bytes | None:
     """The salts of the current WAL if it has reached `frame` pages, else None."""
     salts, (reached,) = _wal_reaches(path, frame)
     return salts if reached else None
 
 
-def _wal_reaches(path: str, *frames: int) -> "tuple[Optional[bytes], list[bool]]":
+def _wal_reaches(path: str, *frames: int) -> tuple[bytes | None, list[bool]]:
     """The salts of the current WAL, and whether it has reached each of `frames` pages.
 
     The size of the -wal file does not tell: SQLite starts over from its
@@ -127,7 +130,7 @@ def _wal_reaches(path: str, *frames: int) -> "tuple[Optional[bytes], list[bool]]
         return None, [False] * len(frames)      # no WAL
 
 
-def _sync_wal(opened: "_Opened", salts: bytes, pages: int) -> None:
+def _sync_wal(opened: _Opened, salts: bytes, pages: int) -> None:
     """In a thread: put the WAL on disk, at least its first `pages` pages.
 
     Best effort, as the checkpoint is, which fsyncs the WAL again. A failure is
@@ -147,7 +150,7 @@ def _sync_wal(opened: "_Opened", salts: bytes, pages: int) -> None:
         opened.disk_fast = took <= _SLOW_DISK
 
 
-def _start_sync(opened: "_Opened", salts: bytes, pages: int) -> None:
+def _start_sync(opened: _Opened, salts: bytes, pages: int) -> None:
     """Start `_sync_wal` for a WAL that has reached `pages` pages, or more.
 
     A thread of its own, for the reasons in `_in_own_thread`, and not a task:
@@ -165,7 +168,7 @@ def _start_sync(opened: "_Opened", salts: bytes, pages: int) -> None:
     opened.wal_sync.thread = thread
 
 
-def _after_commit(file: "_File", dbapi) -> None:
+def _after_commit(file: _File, dbapi) -> None:
     """Start a background checkpoint, or an fsync of the WAL, if the commits so
     far made it long enough.
 
@@ -204,7 +207,7 @@ def _after_commit(file: "_File", dbapi) -> None:
     cp.task = asyncio.Task(_run_checkpoint(cp, file), loop=asyncio.get_running_loop())
 
 
-def _checkpoint_file(path: str, writer=None) -> "tuple[Optional[bytes], int]":
+def _checkpoint_file(path: str, writer=None) -> tuple[bytes | None, int]:
     """Checkpoint the file on a connection of its own; returns `_Checkpoints.last`.
 
     With `writer`, the writer connection in the empty transaction that holds
@@ -223,7 +226,7 @@ def _checkpoint_file(path: str, writer=None) -> "tuple[Optional[bytes], int]":
     return salts, max(pages, 0)
 
 
-def _checkpoint_and_end(path: str, writer, lock: "_WriteLock") -> "tuple[Optional[bytes], int]":
+def _checkpoint_and_end(path: str, writer, lock: _WriteLock) -> tuple[bytes | None, int]:
     """`_checkpoint_file`, then the end of the writer's empty transaction, in
     this same thread. The loop may have stopped: a synchronous program goes from
     one `run_until_complete(db.save())` to the next, and the save that started
@@ -268,7 +271,7 @@ def _restart_wal(dbapi) -> bool:
         return False
 
 
-async def _run_checkpoint(cp: _Checkpoints, file: "_File") -> None:
+async def _run_checkpoint(cp: _Checkpoints, file: _File) -> None:
     """One checkpoint, in a thread, while this task holds the write lock.
 
     Both write locks: the asyncio one for this loop's writers, and an empty

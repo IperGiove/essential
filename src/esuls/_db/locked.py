@@ -7,23 +7,21 @@ import inspect
 import random
 import sqlite3
 from time import monotonic
-from typing import Any, Dict, Optional, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+import sqlalchemy.exc as sa_exc
 from loguru import logger
 from sqlalchemy.engine import Connection
-import sqlalchemy.exc as sa_exc
 
-from .errors import _LOST, _db_closed, _in_transaction, _is_sqlite_busy, _wrap_db_error
-from .threads import _INLINE_LIMIT, _WriterThread
-from .connections import _WRITE_LOCK_TIMEOUT, _changes, _rollback_quietly
-from .fsync import (
-    _commits_off_loop, _note_write_time, _ticket_after_commit, _timed, _until_durable,
-)
-from .locks import _open_write, _refuse_to_wait_for_itself, _transaction_here
+from .block import _guarded, _raw_conn, _still_open, _TransactionConn
 from .checkpoints import _after_commit
-from .block import _TransactionConn, _guarded, _raw_conn, _still_open
-from .models import SchemaType
+from .connections import _WRITE_LOCK_TIMEOUT, _changes, _rollback_quietly
 from .core import _Core
+from .errors import _LOST, _db_closed, _in_transaction, _is_sqlite_busy, _wrap_db_error
+from .fsync import _commits_off_loop, _note_write_time, _ticket_after_commit, _timed, _until_durable
+from .locks import _open_write, _refuse_to_wait_for_itself, _transaction_here
+from .models import SchemaType
+from .threads import _INLINE_LIMIT, _WriterThread
 
 if TYPE_CHECKING:
     from .block import ConnLike
@@ -32,7 +30,7 @@ if TYPE_CHECKING:
 class _LockedWrites(_Core[SchemaType]):
     """Write transactions, on a file already open."""
 
-    def _pending_tx(self) -> Optional[Connection]:
+    def _pending_tx(self) -> Connection | None:
         """The open transaction this table's schema was just made in, if any.
 
         A table first used inside another table's `transaction()` is created or
@@ -46,7 +44,7 @@ class _LockedWrites(_Core[SchemaType]):
         tx = _transaction_here(self._path_str)
         return None if tx is None else _raw_conn(tx)
 
-    async def _on_conn(self, conn: "ConnLike", fn, long: bool):
+    async def _on_conn(self, conn: ConnLike, fn, long: bool):
         """`fn()` for a `conn=` write: in the writer thread if `long`, as the
         same write without `conn=` runs. Inline, a batch of 50,000 held the
         loop 959 ms, `save_each` of 20,000 5.7 s. The transaction holds the
@@ -242,7 +240,7 @@ class _LockedWrites(_Core[SchemaType]):
         await _until_durable(ticket)
         return result
 
-    def _run_on(self, conn: "ConnLike", stmt_for, values: Dict[str, Any]) -> int:
+    def _run_on(self, conn: ConnLike, stmt_for, values: dict[str, Any]) -> int:
         """A point write on the caller's connection; returns its rowcount.
 
         `stmt_for(dialect)` gives the `_FastStmt`. In a `transaction()` that

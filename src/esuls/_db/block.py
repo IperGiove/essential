@@ -5,16 +5,18 @@ import contextlib
 import sqlite3
 import threading
 import weakref
-from typing import Optional, TYPE_CHECKING, Union
+from typing import TYPE_CHECKING
 
+import sqlalchemy.exc as sa_exc
 from sqlalchemy.engine import Connection
 from sqlalchemy.engine.cursor import (
-    BufferedRowCursorFetchStrategy, CursorFetchStrategy, FullyBufferedCursorFetchStrategy,
+    BufferedRowCursorFetchStrategy,
+    CursorFetchStrategy,
+    FullyBufferedCursorFetchStrategy,
 )
-import sqlalchemy.exc as sa_exc
 
-from .errors import _LOST, _in_transaction, _wrap_db_error
 from .connections import _Writer, _WriterConnection
+from .errors import _LOST, _in_transaction, _wrap_db_error
 
 if TYPE_CHECKING:
     from .threads import _WriterThread
@@ -122,13 +124,13 @@ class _TransactionConn(_AwaitableConn):
     )
 
     def __init__(self, writer: _Writer, dbapi: _WriterConnection, path: str,
-                 thread: "_WriterThread"):
+                 thread: _WriterThread):
         self._writer = writer
         self._thread = thread           # free: the block holds the write lock
         # None once SQLAlchemy has taken over, or the transaction is over: a
         # late `save(conn=)` must not land in somebody else's.
-        self._dbapi: Optional[sqlite3.Connection] = dbapi
-        self._sa: Optional[Connection] = None
+        self._dbapi: sqlite3.Connection | None = dbapi
+        self._sa: Connection | None = None
         self._trans = None
         # SQLite rolled the transaction back by itself, as it does on some
         # errors (a full disk). What the block still writes would commit on its
@@ -140,8 +142,8 @@ class _TransactionConn(_AwaitableConn):
         self.done = False
         # Held by a task that keeps the connection over an `await`; made for
         # the first one. And the thread that uses the connection then.
-        self._keeping: "Optional[asyncio.Lock]" = None
-        self._user: Optional[int] = None
+        self._keeping: asyncio.Lock | None = None
+        self._user: int | None = None
         # Run once the transaction has committed.
         self.on_commit: list = []
         self._results: list = []        # by weak reference: what `execute` returned
@@ -285,10 +287,10 @@ def _still_open(dbapi, dialect) -> None:
         raise _wrap_db_error(sqlite3.OperationalError(_LOST), "COMMIT", None, dialect)
 
 
-ConnLike = Union[Connection, _AwaitableConn]
+ConnLike = Connection | _AwaitableConn
 
 
-def _raw_conn(conn: "ConnLike") -> Connection:
+def _raw_conn(conn: ConnLike) -> Connection:
     """Unwrap a caller-supplied connection to the synchronous one underneath."""
     return conn._conn if isinstance(conn, _AwaitableConn) else conn
 

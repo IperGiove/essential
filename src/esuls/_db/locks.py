@@ -7,23 +7,29 @@ import contextlib
 import contextvars
 import sqlite3
 import threading
+from collections.abc import Callable
 from time import monotonic
-from typing import Any, Callable, Optional, TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import sqlalchemy.exc as sa_exc
 
-from .errors import _is_sqlite_busy, _is_stale_connection, _wrap_db_error
-from .threads import _WriterThread, _own_thread_to_the_end, _wake
-from .state import _migrating
 from .connections import (
-    _BUSY_DELAYS, _WRITE_LOCK_TIMEOUT, _Writer, _WriterConnection, _begin, _get_engines,
+    _BUSY_DELAYS,
+    _WRITE_LOCK_TIMEOUT,
+    _begin,
+    _get_engines,
+    _Writer,
+    _WriterConnection,
 )
+from .errors import _is_sqlite_busy, _is_stale_connection, _wrap_db_error
 from .fsync import _timed_fsync
-from .turns import _AGAIN, _Turn, _WAIT
+from .state import _migrating
+from .threads import _own_thread_to_the_end, _wake, _WriterThread
+from .turns import _AGAIN, _WAIT, _Turn
 
 if TYPE_CHECKING:
-    from .files import _File
     from .block import _TransactionConn
+    from .files import _File
 
 
 # ─── event loops take turns too ──────────────────────────────────────────
@@ -45,12 +51,12 @@ if TYPE_CHECKING:
 # table used for the first time in there prepares its schema IN that
 # transaction (`_ensure_schema_initialized`): with a transaction of its own it
 # would wait for the write lock the block holds.
-_open_transaction: "contextvars.ContextVar[Optional[_TransactionConn]]" = (
+_open_transaction: contextvars.ContextVar[_TransactionConn | None] = (
     contextvars.ContextVar("esuls_open_transaction", default=None)
 )
 
 
-def _transaction_here(path: str) -> "Optional[_TransactionConn]":
+def _transaction_here(path: str) -> _TransactionConn | None:
     """The open write transaction on `path` the running code is part of, if any."""
     tx = _open_transaction.get()
     if (
@@ -80,10 +86,10 @@ class _Baton:
 
     def __init__(self):
         self._mutex = threading.Lock()
-        self._holder: Optional[object] = None
-        self._waiting: "collections.deque" = collections.deque()
+        self._holder: object | None = None
+        self._waiting: collections.deque = collections.deque()
         # When the holder was handed the baton, until it takes it.
-        self._handed: Optional[float] = None
+        self._handed: float | None = None
 
     def try_take(self, holder) -> bool:
         with self._mutex:
@@ -190,7 +196,7 @@ class _WriteLock(asyncio.Lock):
     file's `_Baton` as well, so no other event loop of the process writes.
     """
 
-    def __init__(self, file: "_File"):
+    def __init__(self, file: _File):
         super().__init__()
         self.file = file
         self.turn = _Turn(file)
@@ -200,7 +206,7 @@ class _WriteLock(asyncio.Lock):
         self._idle_steps = 0
         self._released = 0.0
         self._series = _SERIES          # > 0: writes have been coming in series
-        self.pending: "collections.deque" = collections.deque()     # `_WriteQueue`'s
+        self.pending: collections.deque = collections.deque()     # `_WriteQueue`'s
         self.thread = _WriterThread()
 
     async def acquire(self) -> bool:
@@ -281,13 +287,13 @@ def _locked_out() -> sa_exc.OperationalError:
     )
 
 
-def _inside_its_own_transaction(file: "_File") -> bool:
+def _inside_its_own_transaction(file: _File) -> bool:
     """Whether the running code is part of a write transaction on the file."""
     return (file.here().owner is asyncio.current_task()
             or _migrating.get() == file.path or _transaction_here(file.path) is not None)
 
 
-def _refuse_to_wait_for_itself(file: "_File", what: str) -> None:
+def _refuse_to_wait_for_itself(file: _File, what: str) -> None:
     """A write that takes the lock, from inside this task's own `transaction()`
     on the file, would wait for the block it is part of: forever, with the file
     locked for every other process too."""
@@ -330,7 +336,7 @@ async def _retry_while_busy(
 
 
 async def _begin_immediate(
-    file: "_File", writer: "_Writer", dbapi, deadline: float,
+    file: _File, writer: _Writer, dbapi, deadline: float,
 ) -> None:
     """`BEGIN IMMEDIATE` on the writer, waiting for the lock ON THE LOOP.
 
@@ -383,7 +389,7 @@ async def _begin_immediate(
         step += 1
 
 
-async def _ensure_wal(file: "_File") -> None:
+async def _ensure_wal(file: _File) -> None:
     """Put the file in WAL mode before the engines' first connection opens it.
 
     The `connect` listener runs `PRAGMA journal_mode=WAL` on every connection.
@@ -437,7 +443,7 @@ async def _ensure_wal(file: "_File") -> None:
     opened.in_wal = True
 
 
-async def _open_write(file: "_File", deadline: float) -> "tuple[_Writer, _WriterConnection]":
+async def _open_write(file: _File, deadline: float) -> tuple[_Writer, _WriterConnection]:
     """Take the file's write lock: the current writer, with its transaction open.
 
     Resolves the writer through `_get_engines` on every call, not through an

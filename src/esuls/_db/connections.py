@@ -5,18 +5,19 @@ import re
 import sqlite3
 import warnings
 import weakref
-from typing import Callable, Optional, TYPE_CHECKING
+from collections.abc import Callable
+from typing import TYPE_CHECKING
 
+import sqlalchemy.exc as sa_exc
 from loguru import logger
 from sqlalchemy import create_engine, event
-from sqlalchemy.engine import Connection, Engine, URL
+from sqlalchemy.engine import URL, Connection, Engine
 from sqlalchemy.pool import StaticPool
-import sqlalchemy.exc as sa_exc
 
-from .errors import _LOST, _wrap_db_error
-from .state import _db_state_guard, _refuse_if_open_in_the_parent
 from .decimals import _register_decimal_sql
+from .errors import _LOST, _wrap_db_error
 from .json_values import _json_text
+from .state import _db_state_guard, _refuse_if_open_in_the_parent
 
 if TYPE_CHECKING:
     from .files import _File
@@ -77,7 +78,7 @@ class _Writer:
     __slots__ = ("engine", "dialect", "synchronous", "durable", "shares_fsync", "marker",
                  "_dbapi", "__weakref__")
 
-    def __init__(self, engine: Engine, synchronous: str, marker: "_EngineDisposalMarker"):
+    def __init__(self, engine: Engine, synchronous: str, marker: _EngineDisposalMarker):
         self.engine = engine
         self.dialect = engine.dialect
         self.synchronous = synchronous
@@ -86,12 +87,12 @@ class _Writer:
         # And do so by one fsync for many (`_durability_ticket`): the file is in WAL.
         self.shares_fsync = False
         self.marker = marker
-        self._dbapi: "Optional[_WriterConnection]" = None
+        self._dbapi: _WriterConnection | None = None
 
     def connect(self) -> Connection:
         return self.engine.connect()
 
-    def dbapi(self) -> "_WriterConnection":
+    def dbapi(self) -> _WriterConnection:
         if self._dbapi is None:
             try:
                 # Opening it runs the `connect` PRAGMAs. `raw_connection()` does not
@@ -112,7 +113,7 @@ class _Writer:
 
 def _on_connect(
     engine: Engine, synchronous: Callable[[bool], str], busy_timeout_ms: int,
-    autocheckpoint: Optional[int] = None,
+    autocheckpoint: int | None = None,
 ) -> None:
     """Have each new SQLite connection of the engine set its PRAGMAs, and leave
     the transactions to the `begin` listener: `sqlite3` would COMMIT by itself
@@ -144,7 +145,7 @@ def _on_connect(
         dbapi.isolation_level = None
 
 
-def _listen_on_reader(engine: Engine, synchronous: str, marker: "_EngineDisposalMarker") -> None:
+def _listen_on_reader(engine: Engine, synchronous: str, marker: _EngineDisposalMarker) -> None:
     """A deferred `BEGIN`: a read never upgrades its lock, and WAL readers run
     beside the writer."""
     _on_connect(engine, lambda in_wal: synchronous, _BUSY_TIMEOUT_MS)
@@ -288,7 +289,7 @@ def _maybe_warn_undisposed_engine(db_path: str, marker: _EngineDisposalMarker) -
     )
 
 
-def _get_engines(file: "_File") -> "tuple[_Writer, Engine]":
+def _get_engines(file: _File) -> tuple[_Writer, Engine]:
     """The process-wide writer and readers' engine of the file.
 
     No active disposal happens from a finalizer — a finalizer triggered at GC
@@ -346,10 +347,10 @@ def _get_engines(file: "_File") -> "tuple[_Writer, Engine]":
 # PRAGMA synchronous per database FILE, as declared by `AsyncDB(synchronous=)`.
 # Never forgotten: an AsyncDB made later without a mode takes the file's, and a
 # FULL forgotten with the last one would make it NORMAL.
-_synchronous_by_path: "dict[str, str]" = {}
+_synchronous_by_path: dict[str, str] = {}
 
 
-def _declare_synchronous(file: "_File", mode: str) -> None:
+def _declare_synchronous(file: _File, mode: str) -> None:
     """Record `PRAGMA synchronous` for a database file, refusing a conflict.
 
     It is a property of the file's connections, which every AsyncDB on the file
@@ -375,7 +376,7 @@ def _declare_synchronous(file: "_File", mode: str) -> None:
         _synchronous_by_path[key] = mode
 
 
-def _needs_shared_fsync(file: "_File") -> bool:
+def _needs_shared_fsync(file: _File) -> bool:
     """True when a commit on this file is durable only once `_durability_ticket` completes."""
     pair = file.opened.engines
     return pair is not None and pair[0].shares_fsync
@@ -418,7 +419,7 @@ _CHECKPOINT_FRAMES = 4000
 # Not with a SQLite that has the WAL-reset bug: that checkpoint runs after the
 # COMMIT, the write lock already let go. Nothing is lost by it: such a loop
 # gives way every `_YIELD_EVERY`, and the WAL stays at ~4100 pages without.
-def _has_wal_reset_bug(version: "tuple[int, int, int]") -> bool:
+def _has_wal_reset_bug(version: tuple[int, int, int]) -> bool:
     return not (version >= (3, 51, 3) or (3, 50, 7) <= version < (3, 51)
                 or (3, 44, 6) <= version < (3, 45))
 

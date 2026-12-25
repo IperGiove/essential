@@ -9,7 +9,8 @@ import contextlib
 import sqlite3
 import threading
 import urllib.parse
-from typing import Any, Callable, Optional, TYPE_CHECKING
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 from sqlalchemy import Table
@@ -36,11 +37,11 @@ class _Look:
     can end it: SQLite interrupts a query.
     """
 
-    def __init__(self, path: str, queries: "list[tuple[Any, str]]"):
+    def __init__(self, path: str, queries: list[tuple[Any, str]]):
         self.path, self.queries = path, queries
-        self.found: "concurrent.futures.Future" = concurrent.futures.Future()
+        self.found: concurrent.futures.Future = concurrent.futures.Future()
         self.stopped = False
-        self.dbapi: Optional[sqlite3.Connection] = None
+        self.dbapi: sqlite3.Connection | None = None
         self.thread = threading.Thread(target=self._run, name="esuls-look")
         self.thread.start()
 
@@ -77,7 +78,7 @@ class _Look:
             self.thread.join(0.01)
 
 
-async def _end_date_checks(opened: "_Opened") -> None:
+async def _end_date_checks(opened: _Opened) -> None:
     """Before the last `close()`: nothing of them may use the file after it.
     They get a moment first: in a program that opens, writes and closes they
     would never finish."""
@@ -174,7 +175,7 @@ def _list_old_json(conn) -> None:
         f"AND m.sql NOT LIKE 'CREATE VIRTUAL%' AND m.name <> ?", (_OLD_JSON,))
 
 
-def _aliases_of(table: Table) -> "dict[str, tuple[str, Any]]":
+def _aliases_of(table: Table) -> dict[str, tuple[str, Any]]:
     """The columns an older esuls stored as JSON: name -> (kind, type)."""
     return {c.name: (c.info["esuls_was_json"], c.type)
             for c in table.columns if c.info.get("esuls_was_json")}
@@ -204,7 +205,7 @@ def _keys_and_triggers_off(dbapi):
             dbapi.setconfig(flag, on)
 
 
-def _linked_columns(conn) -> "dict[tuple[str, str], set[tuple[str, str]]]":
+def _linked_columns(conn) -> dict[tuple[str, str], set[tuple[str, str]]]:
     """Each column in a foreign key -> those it refers to or is referred to by."""
     links: dict = collections.defaultdict(set)
     for table, col, parent, to in conn.exec_driver_sql(
@@ -220,8 +221,8 @@ def _linked_columns(conn) -> "dict[tuple[str, str], set[tuple[str, str]]]":
     return links
 
 
-def _convert_old_json(conn, wanted: "dict[tuple[str, str], tuple[str, Any]]",
-                      pending: "Optional[set]" = None) -> int:
+def _convert_old_json(conn, wanted: dict[tuple[str, str], tuple[str, Any]],
+                      pending: set | None = None) -> int:
     """Rewrite as native what an older esuls wrote as JSON in the columns
     `wanted`, (table, column) -> (kind, type), and in those tied to them by
     foreign keys, declared here or not: together, or the references break.
@@ -252,8 +253,8 @@ def _convert_old_json(conn, wanted: "dict[tuple[str, str], tuple[str, Any]]",
             continue
         keys = {(t.lower(), c.lower()) for t, c, _ in group}
         counts = [conn.exec_driver_sql(
-            f'SELECT count("{c}"), count(CASE WHEN {_old_json_where(c, kind)} THEN 1 END) FROM "{t}"'
-        ).first() for t, c, _ in group]
+            f'SELECT count("{c}"), count(CASE WHEN {_old_json_where(c, kind)} THEN 1 END) '
+            f'FROM "{t}"').first() for t, c, _ in group]
         values, quoted = sum(n for n, _ in counts), sum(q for _, q in counts)
         if not quoted:
             if pending is not None:
@@ -310,7 +311,7 @@ def _convert_old_json(conn, wanted: "dict[tuple[str, str], tuple[str, Any]]",
     return total
 
 
-def _settle_old_json(conn, table: Table, others: "list[Table]") -> None:
+def _settle_old_json(conn, table: Table, others: list[Table]) -> None:
     """At the first use of an existing `table`: what esuls up to 0.28 wrote as
     JSON in it becomes native, once for good (`_OLD_JSON`).
 

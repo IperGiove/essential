@@ -8,16 +8,15 @@ import functools
 import json
 import math
 import uuid
-from datetime import date, datetime, time, timezone
-from typing import Optional
+from datetime import UTC, date, datetime, time
 
-from sqlalchemy import Boolean, Integer, LargeBinary, Text, literal, cast as sa_cast
+from sqlalchemy import Boolean, Integer, LargeBinary, Text, literal
+from sqlalchemy import cast as sa_cast
 from sqlalchemy.sql import operators as sa_operators
 from sqlalchemy.sql.elements import ClauseElement
 from sqlalchemy.types import TypeDecorator
 
 from .common import _B64_PREFIX
-
 
 # ─── TypeDecorators ──────────────────────────────────────────────────────
 #
@@ -114,8 +113,8 @@ class _UTCDateTimeDecorator(TypeDecorator):
         if value is None:
             return None
         if value.tzinfo is None:
-            return value.replace(tzinfo=timezone.utc).isoformat()
-        return value.astimezone(timezone.utc).isoformat()
+            return value.replace(tzinfo=UTC).isoformat()
+        return value.astimezone(UTC).isoformat()
 
     def process_result_value(self, value, dialect):
         if value is None:
@@ -127,11 +126,11 @@ class _UTCDateTimeDecorator(TypeDecorator):
                 value = _read_old_json(value, datetime.fromisoformat)
                 if isinstance(value, str):
                     return value
-        if value.tzinfo is timezone.utc:       # what is written: nothing to do
+        if value.tzinfo is UTC:       # what is written: nothing to do
             return value
         if value.tzinfo is None:
-            return value.replace(tzinfo=timezone.utc)
-        return value.astimezone(timezone.utc)
+            return value.replace(tzinfo=UTC)
+        return value.astimezone(UTC)
 
 
 # What `_UTCDateTimeDecorator` writes, as a GLOB: the date, 'T', the time, and
@@ -141,15 +140,15 @@ _UTC_TEXT_GLOB = (
 )
 
 
-def _in_utc_text(value) -> Optional[str]:
+def _in_utc_text(value) -> str | None:
     """A stored date as `_UTCDateTimeDecorator` writes it, or None if it is none."""
     try:
         dt = datetime.fromisoformat(_unquoted(value))
     except (TypeError, ValueError):
         return None
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc).isoformat()
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC).isoformat()
 
 
 class _TimeDecorator(TypeDecorator):

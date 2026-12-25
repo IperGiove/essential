@@ -3,21 +3,30 @@
 import json
 import math
 from decimal import Decimal
-from typing import Any, Dict
+from typing import Any
 
 from sqlalchemy import (
-    bindparam, Boolean, cast as sa_cast, Float, func, Integer, literal, Numeric,
-    select, Text, type_coerce,
+    Boolean,
+    Float,
+    Integer,
+    Numeric,
+    Text,
+    bindparam,
+    func,
+    literal,
+    select,
+    type_coerce,
 )
+from sqlalchemy import cast as sa_cast
 from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.types import NullType
 
-from .common import _SQLITE, _UNSET
-from .values import _FromJSONText, _is_clause
-from .decimals import _NumberColumn, _is_number_type
 from .block import _is_connection
-from .models import SchemaType
+from .common import _SQLITE, _UNSET
 from .core import _Core
+from .decimals import _is_number_type, _NumberColumn
+from .models import SchemaType
+from .values import _FromJSONText, _is_clause
 
 
 def _many_values(lhs, values: list):
@@ -106,7 +115,7 @@ class _Filters(_Core[SchemaType]):
                 sa_cast(column, kind) if column.type.text_column else column, _NumberColumn(kind))
         return column
 
-    def _split_key(self, key: str) -> "tuple[str, str]":
+    def _split_key(self, key: str) -> tuple[str, str]:
         """A filter key as (column, operator). A column may have "__" in its
         name (`a__b`): `a__b=1` and `a__b__gt=1` filter on it, where they took
         `a` for the column."""
@@ -209,7 +218,7 @@ class _Filters(_Core[SchemaType]):
         # eq (default)
         return lhs == value
 
-    def _build_filter_clause(self, filters: Dict[str, Any]) -> list:
+    def _build_filter_clause(self, filters: dict[str, Any]) -> list:
         """Translate `key__op=value` kwargs into SQLA boolean expressions.
 
         Supported suffixes:

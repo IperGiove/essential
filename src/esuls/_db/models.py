@@ -6,11 +6,10 @@ import uuid
 from dataclasses import dataclass, field, fields, is_dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
-from typing import Any, Dict, Optional, Type, TypeVar, get_type_hints
+from typing import Any, TypeVar, get_type_hints
 
 from .common import _B64_PREFIX, _is_bytes_field, utcnow
 from .json_values import _json_reader, _stringify_dict_key
-
 
 T = TypeVar("T")
 SchemaType = TypeVar("SchemaType", bound="_ModelBase")
@@ -35,7 +34,7 @@ class _ModelBase:
         return result
 
     @classmethod
-    def from_dict(cls: Type[SchemaType], data: dict) -> SchemaType:
+    def from_dict(cls: type[SchemaType], data: dict) -> SchemaType:
         """The object `to_dict()` was made from, also after a trip through JSON.
 
         Each field is read back by its annotation, as a JSON column is: dates,
@@ -46,7 +45,7 @@ class _ModelBase:
         is kept as it came.
         """
         type_hints, readers = _transport_readers(cls)
-        converted: Dict[str, Any] = {}
+        converted: dict[str, Any] = {}
         for k, v in data.items():
             if (
                 isinstance(v, str)
@@ -122,7 +121,7 @@ class IntIdModel(_ModelBase):
     """Integer autoincrement PK. SQLite assigns the rowid on insert when
     `id` is None. Use for high-throughput tables where UUID4-as-string PK
     fragments the B-tree."""
-    id: Optional[int] = field(default=None, metadata={"primary_key": True})
+    id: int | None = field(default=None, metadata={"primary_key": True})
 
 
 @dataclass

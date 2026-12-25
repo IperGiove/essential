@@ -2,10 +2,8 @@
 they become SQLAlchemy's.
 """
 import sqlite3
-from typing import Optional
 
 import sqlalchemy.exc as sa_exc
-
 
 # ─── retry classification ────────────────────────────────────────────────
 
@@ -78,7 +76,7 @@ def _in_transaction(dbapi) -> bool:
         return False
 
 
-def _wrap_db_error(exc: BaseException, statement: Optional[str], params, dialect):
+def _wrap_db_error(exc: BaseException, statement: str | None, params, dialect):
     """The exception SQLAlchemy would have raised for `exc` on `statement`.
 
     The point-write path talks to sqlite3 directly, and callers catch
