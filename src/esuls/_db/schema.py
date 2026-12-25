@@ -18,7 +18,7 @@ from .common import _DONE
 from .connections import _WRITE_LOCK_TIMEOUT, _dbapi_of
 from .drift import _Drift
 from .fsync import _timed_fsync
-from .locks import _transaction_here, _TransactionToTakeOver
+from .locks import _transaction_here, _TransactionToTakeOver, _WriteLock
 from .migrations import _apply_pending_migrations, _discover_migrations, _no_transaction_end
 from .models import SchemaType
 from .moves import _forget_moves
@@ -92,10 +92,10 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
             await here.lock.acquire_from_block()
             try:
                 here.init_owner = here.owner = asyncio.current_task()
-                if await self._run_migrations(deadline):
+                if await self._run_migrations(here.lock, deadline):
                     # They may take longer than any wait.
                     deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
-                await self._init_schema_in_own_transaction(deadline)
+                await self._init_schema_in_own_transaction(here.lock, deadline)
             finally:
                 here.init_owner = here.owner = None
                 here.lock.release()
@@ -126,7 +126,7 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
             self._file.opened.ready.add(self._db_key)
             self._check_dates_once()
 
-    async def _run_migrations(self, deadline: float) -> bool:
+    async def _run_migrations(self, lock: _WriteLock, deadline: float) -> bool:
         """Apply the pending migrations, before the automatic changes and on their own.
         Whether there were any.
 
@@ -145,7 +145,6 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
         migrations = _discover_migrations(self.migrations_dir)
         if not migrations:
             return False
-        lock = self._file.here().lock
         dbapi = lock.writer().dbapi
         if dbapi.execute("PRAGMA user_version").fetchone()[0] >= migrations[-1].version:
             return False
@@ -223,8 +222,9 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
                 self._file.opened.ready.clear()
         return bool(applied)
 
-    async def _init_schema_in_own_transaction(self, deadline: float) -> None:
-        lock = self._file.here().lock
+    async def _init_schema_in_own_transaction(
+        self, lock: _WriteLock, deadline: float,
+    ) -> None:
         async with _TransactionToTakeOver(lock, deadline) as (writer, dbapi):
             with _guarded(dbapi), writer.connect() as own_conn:
                 trans = own_conn.begin()

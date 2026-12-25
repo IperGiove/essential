@@ -496,6 +496,42 @@ def test_a_read_as_the_file_is_closed_leaves_no_connection(temp_db, monkeypatch)
     assert not left
 
 
+async def test_a_loop_never_has_two_locks_for_a_file(temp_db, tmp_path):
+    """What it kept of a file was forgotten between two tasks that make a table: the
+    second had one lock and wrote under the other. Two transactions on one connection."""
+    db, another = (AsyncDB(path, "items", TestItem) for path in (temp_db, tmp_path / "b.db"))
+    here = db._file.here()
+    await here.init_lock.acquire()          # somebody makes a table
+    first_use = asyncio.create_task(db.save(TestItem(name="a", value=0), skip_errors=False))
+    await _until(lambda: here.init_lock._waiters)
+    await asyncio.to_thread(asyncio.run, _closed(temp_db))
+    here.init_lock.release()                # `first_use` has it from the next step on
+    another._file.here()                    # looks at what can be forgotten
+    assert db._file.here() is here
+    assert await asyncio.wait_for(first_use, 20)
+    await db.close()
+    await another.close()
+    assert not _open_files(temp_db)
+
+
+async def test_a_forgotten_lock_is_found_again_by_who_has_only_that(temp_db):
+    """As a write between two attempts: the next writer made a lock of its own."""
+    db = AsyncDB(temp_db, "items", TestItem)
+    await db.count()
+    lock = db._file.here().lock
+    await db.close()
+    gc.collect()
+    assert db._file not in db_cli._this_loop().files
+    assert db._file.here().lock is lock
+
+
+async def _closed(path):
+    """Opened and closed as the last user, whoever else has it."""
+    async with AsyncDB(path, "items", TestItem) as db:
+        await db.count()
+        db._file.users.clear()
+
+
 def test_close_sees_a_loop_that_is_closed_while_it_waits(temp_db):
     """In the middle of a block, which nobody will end: 30 s."""
     db = AsyncDB(temp_db, "items", TestItem)

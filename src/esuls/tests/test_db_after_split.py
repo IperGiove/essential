@@ -303,8 +303,8 @@ async def test_the_wait_after_a_long_migration_begins_when_it_ends(tmp_path, mon
     other = sqlite3.connect(path, isolation_level=None)
     real = AsyncDB._run_migrations
 
-    async def _then_another_writes(self, deadline):
-        applied = await real(self, deadline)
+    async def _then_another_writes(self, lock, deadline):
+        applied = await real(self, lock, deadline)
         other.execute("BEGIN IMMEDIATE")
         asyncio.get_running_loop().call_later(0.1, other.execute, "COMMIT")
         return applied

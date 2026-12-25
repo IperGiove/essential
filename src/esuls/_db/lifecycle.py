@@ -134,8 +134,7 @@ class _Lifecycle(_Schema[SchemaType]):
             file.let_go()
         finally:
             lock.release()
-        if here.holds_nothing():
-            _this_loop().files.pop(file, None)
+        _this_loop().forget(file)
 
     async def _dispose(self, was: _Opened, reader: Engine) -> bool:
         """Whether the WAL was emptied into the file."""

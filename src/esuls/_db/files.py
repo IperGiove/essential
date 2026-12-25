@@ -92,10 +92,10 @@ class _InLoop:
     """What one event loop keeps of a file: asyncio's locks, tasks and futures
     belong to a loop, and so does the connection its short reads share."""
     __slots__ = ("lock", "owner", "queue", "init_lock", "init_owner", "read_conn",
-                 "fsyncs", "checkpoint")
+                 "fsyncs", "checkpoint", "__weakref__")
 
     def __init__(self, file: _File) -> None:
-        self.lock = _WriteLock(file)
+        self.lock = _WriteLock(file, self)
         # The task inside a `transaction()`, or making a table: it holds the lock.
         self.owner: asyncio.Task | None = None
         self.queue = _WriteQueue(self.lock.pending)
@@ -206,14 +206,14 @@ class _File:
 
     def here(self) -> _InLoop:
         """What the running event loop keeps of it."""
-        files = _this_loop().files
-        here = files.get(self)
+        this = _this_loop()
+        here = this.files.get(self)
         if here is None:
-            for file, there in list(files.items()):         # those closed by another loop
+            for file, there in list(this.files.items()):    # those closed by another loop
                 there.close_if_shut()
-                if file.opened.reader is None and there.holds_nothing():
-                    del files[file]
-            here = files[self] = _InLoop(self)
+                if file.opened.reader is None:
+                    this.forget(file)
+            here = this.files[self] = this.forgotten.get(self) or _InLoop(self)
         return here
 
     def let_go_in_other_loops(self, loop: asyncio.AbstractEventLoop, was: _Opened) -> None:

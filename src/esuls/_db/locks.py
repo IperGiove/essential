@@ -28,7 +28,7 @@ from .turns import _AGAIN, _WAIT, _Turn
 
 if TYPE_CHECKING:
     from .block import _TransactionConn
-    from .files import _File
+    from .files import _File, _InLoop
 
 
 # The write transaction the running code is in, seen by the tasks it starts too. A
@@ -69,10 +69,13 @@ class _WriteLock(asyncio.Lock):
     more than the writes.
     """
 
-    def __init__(self, file: _File) -> None:
+    def __init__(self, file: _File, here: _InLoop) -> None:
         super().__init__()
         self.loop = asyncio.get_running_loop()
         self.file = file
+        # Kept with it: whoever has only the lock, between two attempts of a write, must
+        # find it again and not a second one (`_Loop.forgotten`).
+        self.here = here
         self.turn = _Turn(file)
         self.waiting = 0
         self._lingering = False
@@ -99,6 +102,7 @@ class _WriteLock(asyncio.Lock):
         with self.mutex:
             if self._writer is None or self._writer.opened.shut:
                 self._let_go()
+                self.file.here()        # known again to a `close()` in another loop
                 self._writer = _writer_of(self.file)
             return self._writer
 

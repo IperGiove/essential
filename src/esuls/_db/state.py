@@ -34,11 +34,21 @@ _db_state_guard = threading.RLock()
 
 class _Loop:
     """What the process keeps of an event loop, until it ends (`_forget`)."""
-    __slots__ = ("files", "end")
+    __slots__ = ("files", "forgotten", "end")
 
     def __init__(self) -> None:
         self.files: dict[_File, _InLoop] = {}         # `_File.here`
+        # Those let go of, for as long as a task has one still. Never two for a file:
+        # with a lock each, two tasks wrote on one connection.
+        self.forgotten: weakref.WeakValueDictionary[_File, _InLoop] = (
+            weakref.WeakValueDictionary())
         self.end: AsyncGenerator | None = None       # `_when_the_generators_end`
+
+    def forget(self, file: _File) -> None:
+        """What it keeps of a file that is closed, if nothing of it is open."""
+        here = self.files.get(file)
+        if here is not None and here.holds_nothing():
+            self.forgotten[file] = self.files.pop(file)
 
 
 _loops: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _Loop] = (
