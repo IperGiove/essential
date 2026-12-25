@@ -9,7 +9,7 @@ import contextvars
 import functools
 import queue
 import threading
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import Callable
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
@@ -25,12 +25,12 @@ async def _a_step(conn: _TransactionConn | None = None) -> None:
 
 
 # How long inline work may keep the event loop before giving it a step
-# (`AsyncDB._ensure_engines`), and when it last did.
+# (`AsyncDB._ensure_open`), and when it last did.
 _YIELD_EVERY = 0.010
 
 
 class _YieldClock(threading.local):
-    """When this thread's loop last got a step from `_ensure_engines`. One per
+    """When this thread's loop last got a step from `_ensure_open`. One per
     process let a loop in another thread reset it: this one then stopped
     yielding, 140 ms stalls."""
     t = 0.0
@@ -87,15 +87,6 @@ async def _wait_out(fut: asyncio.Future) -> bool:
 _WRITER_THREAD_IDLE = 1.0
 
 
-async def _when_the_loop_ends(call: Callable[[], None]) -> AsyncGenerator[None]:
-    """Started once and left there: `asyncio.run()` closes the async generators
-    still open when it is over, after the last task and before it returns."""
-    try:
-        yield
-    finally:
-        call()
-
-
 class _WriterThread:
     """Runs what takes the writer connection off the loop: durable COMMITs, batches,
     scans. One per file and event loop, like the `_WriteLock` its callers hold, so it
@@ -107,23 +98,18 @@ class _WriterThread:
     It starts with the first job and ends with the loop, with `close()` or when it has
     been idle for a while: an idle thread makes a later `os.fork()` unsafe.
     """
-    __slots__ = ("_jobs", "_guard", "_thread", "_loop_end", "_name")
+    __slots__ = ("_jobs", "_guard", "_thread", "_name")
 
     def __init__(self, name: str = "esuls-writer") -> None:
         self._name = name
         self._jobs: queue.SimpleQueue = queue.SimpleQueue()
         self._guard = threading.Lock()
         self._thread: threading.Thread | None = None
-        self._loop_end: AsyncGenerator[None] | None = None
 
     def submit(self, fn: Callable[[], Any]) -> asyncio.Future:
         """Hand over `fn`, which runs in the caller's context, as `to_thread`
         does; the future has its outcome."""
         loop = asyncio.get_running_loop()
-        if self._loop_end is None:
-            self._loop_end = _when_the_loop_ends(self.stop)
-            with contextlib.suppress(StopIteration):
-                self._loop_end.asend(None).send(None)       # up to its `yield`
         fut = loop.create_future()
         with self._guard:
             if self._thread is None:
@@ -148,14 +134,15 @@ class _WriterThread:
             await _wait_out(self.submit(lambda: None))
             raise
 
-    def stop(self) -> None:
+    def stop(self, wait: bool = True) -> None:
         """End the thread, after the job it may be running."""
         with self._guard:
             thread, self._thread = self._thread, None
             if thread is None:
                 return
             self._jobs.put(None)
-        thread.join()
+        if wait:
+            thread.join()
 
     def _work(self) -> None:
         # No local names for the job: they would keep it, the loop and the
@@ -217,6 +204,14 @@ class _OwnThread(threading.Thread):
     def __init__(self, loop: asyncio.AbstractEventLoop, run: Callable[[], None]) -> None:
         super().__init__(target=run, name="esuls-checkpoint")
         self.loop = loop
+
+
+def _start_thread(fn: Callable[[], None]) -> None:
+    """`fn()` in a thread that nobody waits for; here if there can be none."""
+    try:
+        threading.Thread(target=fn, name="esuls-end").start()
+    except RuntimeError:                # the interpreter is exiting
+        fn()
 
 
 def _wait_for_threads_of(loop: asyncio.AbstractEventLoop) -> None:

@@ -111,10 +111,11 @@ def test_the_writer_begins_immediately_and_the_reader_does_not():
     """
     from sqlalchemy import event, text
 
-    from esuls.db_cli import _file_at, _get_engines
+    from esuls.db_cli import _file_at, _open_reader, _Writer
 
     percorso = Path(tempfile.mkdtemp()) / "begin.db"
-    writer, reader = _get_engines(_file_at(str(percorso)))
+    file = _file_at(str(percorso))
+    reader, writer = _open_reader(file), _Writer(file.opened)
 
     emesso: dict[str, list[str]] = {"writer": [], "reader": []}
 

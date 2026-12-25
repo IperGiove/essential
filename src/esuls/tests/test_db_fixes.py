@@ -322,38 +322,38 @@ async def test_identifier_validation_in_constructor(temp_db):
 
 
 async def test_connection_pooling(temp_db):
-    """The engines are one pair per file, reused across operations and reset
+    """The readers' engine is one per file, reused across operations and reset
     after `close()`.
     """
     db = AsyncDB(temp_db, "items", TestItem)
     key = str(temp_db.resolve())
 
-    # First operation creates the engine pair
+    # First operation creates the engine
     await db.save(TestItem(name="first", value=1))
-    pair1 = _file_at(key).opened.engines
-    assert pair1 is not None
+    reader1 = _file_at(key).opened.reader
+    assert reader1 is not None
 
-    # Subsequent operations reuse the same engines
+    # Subsequent operations reuse it
     await db.find()
-    assert _file_at(key).opened.engines is pair1, "engines should be reused"
+    assert _file_at(key).opened.reader is reader1, "the engine should be reused"
 
     await db.count()
-    assert _file_at(key).opened.engines is pair1
+    assert _file_at(key).opened.reader is reader1
 
     await db.save(TestItem(name="second", value=2))
-    assert _file_at(key).opened.engines is pair1
+    assert _file_at(key).opened.reader is reader1
 
     # Explicit close clears the cache
     await db.close()
-    assert _file_at(key).opened.engines is None
+    assert _file_at(key).opened.reader is None
 
-    # Next operation creates a fresh engine pair
+    # Next operation creates a fresh one
     await db.find()
-    pair2 = _file_at(key).opened.engines
-    assert pair2 is not None and pair2 is not pair1, "fresh engines after close"
+    reader2 = _file_at(key).opened.reader
+    assert reader2 is not None and reader2 is not reader1, "a fresh engine after close"
 
     await db.close()
-    print("✓ Engine pool reuses (writer, reader) across ops and resets on close")
+    print("✓ The readers' engine is reused across ops and reset on close")
 
 
 async def test_close_idempotent(temp_db):
@@ -468,7 +468,7 @@ async def test_context_manager(temp_db):
         assert items[0].name == "ctx"
 
     # After __aexit__, the engine pair is no longer in the registry.
-    assert _file_at(key).opened.engines is None
+    assert _file_at(key).opened.reader is None
 
     # Should still work when reopened
     async with AsyncDB(temp_db, "items", TestItem) as db:
@@ -491,7 +491,7 @@ async def test_read_paths_skip_commit(temp_db):
         # Force engines open with one initial save.
         await db.save(TestItem(name="seed", value=1))
 
-        writer, reader = await db._ensure_engines()
+        reader, writer = await db._ensure_open(), db._file.here().lock.writer()
         reader_commits = 0
         writer_commits = 0
 

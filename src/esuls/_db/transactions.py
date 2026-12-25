@@ -4,7 +4,9 @@ import asyncio
 import contextlib
 import functools
 import sqlite3
-from collections.abc import AsyncIterator
+from types import TracebackType
+
+import sqlalchemy.exc as sa_exc
 
 from .block import _AwaitableConn, _TransactionConn
 from .checkpoints import _after_commit
@@ -14,7 +16,7 @@ from .fsync import _commits_off_loop, _ticket_after_commit, _timed, _until_durab
 from .lifecycle import _Lifecycle
 from .locks import _open_transaction, _open_write, _refuse_to_wait_for_itself
 from .models import SchemaType
-from .threads import _INLINE_LIMIT, _WriterThread
+from .threads import _INLINE_LIMIT
 
 
 class _Transactions(_Lifecycle[SchemaType]):
@@ -43,79 +45,117 @@ class _Transactions(_Lifecycle[SchemaType]):
         Tables of different files cannot: SQLite has no atomic commit across them
         in WAL.
         """
-        return self._read_block() if read_only else self._write_block()
+        return _ReadBlock(self) if read_only else _WriteBlock(self)
 
-    @contextlib.asynccontextmanager
-    async def _read_block(self) -> AsyncIterator[_AwaitableConn]:
-        """Beside the writers, without the lock: under WAL they do not conflict."""
-        _, reader = await self._ensure_engines()
+
+class _ReadBlock(contextlib.AbstractAsyncContextManager[_AwaitableConn]):
+    """Beside the writers, without the lock: under WAL they do not conflict."""
+
+    def __init__(self, db: _Transactions) -> None:
+        self.db = db
+
+    async def __aenter__(self) -> _AwaitableConn:
+        reader = await self.db._ensure_open()
         try:
-            with reader.connect() as conn:
-                dbapi = _dbapi_of(conn)
-                # A write fails: accepted and thrown away at the end of the block,
-                # it looked like it had worked.
-                dbapi.execute("PRAGMA query_only=1")
-                try:
-                    yield _AwaitableConn(conn)
-                finally:
-                    with contextlib.suppress(sqlite3.Error):
-                        dbapi.execute("PRAGMA query_only=0")
+            self.conn = reader.connect()
+            # A write fails: accepted and thrown away at the end of the block, it looked
+            # like it had worked.
+            _dbapi_of(self.conn).execute("PRAGMA query_only=1")
         except Exception as e:
-            if _db_closed(e):
-                self._forget_engines()
+            self._if_closed(e)
             raise
+        return _AwaitableConn(self.conn)
 
-    @contextlib.asynccontextmanager
-    async def _write_block(self) -> AsyncIterator[_TransactionConn]:
-        await self._ensure_engines()
-        here = self._file.here()
-        lock = here.lock
-        if lock.locked():
-            _refuse_to_wait_for_itself(self._file, "transaction()")
+    async def __aexit__(
+        self, kind: type[BaseException] | None, error: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        with self.conn, contextlib.suppress(sqlite3.Error, sa_exc.SQLAlchemyError):
+            _dbapi_of(self.conn).execute("PRAGMA query_only=0")
+        self._if_closed(error)
+
+    def _if_closed(self, error: BaseException | None) -> None:
+        if isinstance(error, Exception) and _db_closed(error):
+            self.db._forget_reader()
+
+
+class _WriteBlock(contextlib.AbstractAsyncContextManager[_AwaitableConn]):
+    """The one block that writes to the file, from its BEGIN to its COMMIT. A class, not
+    a generator: see `_TransactionToTakeOver`."""
+
+    def __init__(self, db: _Transactions) -> None:
+        self.db = db
+
+    async def __aenter__(self) -> _TransactionConn:
+        await self.db._ensure_open()
+        file = self.db._file
+        here = self.here = file.here()
+        if here.lock.locked():
+            _refuse_to_wait_for_itself(file, "transaction()")
         # From the call: ten transactions queued here behind another process's lock
         # each waited the whole 30 s after the one before, the tenth 300 s.
         deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
-        await lock.acquire_from_block()
+        await here.lock.acquire_from_block()
         try:
             here.owner = asyncio.current_task()
-            writer, dbapi = await _open_write(self._file, deadline)
-            conn = _TransactionConn(writer, dbapi, self._path_str, lock.thread)
+            writer, dbapi = await _open_write(file, deadline)
+            self.conn = _TransactionConn(writer, dbapi, file.path, here.lock.thread)
+        except BaseException as e:
+            self._let_go(e)
+            raise
+        self.token = _open_transaction.set(self.conn)
+        return self.conn
+
+    async def __aexit__(
+        self, kind: type[BaseException] | None, error: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        with contextlib.suppress(ValueError):           # left in another context
+            _open_transaction.reset(self.token)
+        conn, file = self.conn, self.db._file
+        try:
             try:
-                token = _open_transaction.set(conn)
+                if error is not None:
+                    await self._undo(error)
+                    return
                 try:
-                    yield conn
-                finally:
-                    with contextlib.suppress(ValueError):       # left in another context
-                        _open_transaction.reset(token)
-                await self._commit_block(conn, lock.thread)
-            except BaseException as e:
-                if await conn.undo() and not isinstance(e, asyncio.CancelledError):
-                    raise asyncio.CancelledError() from e
-                raise
+                    await self._commit()
+                except BaseException as e:
+                    await self._undo(e)
+                    raise
             finally:
                 conn.let_go()
-            _after_commit(self._file, dbapi)
+            _after_commit(file, conn.writer)
             for call in conn.on_commit:
                 call()
-            ticket = _ticket_after_commit(self._file, writer)
-        except Exception as e:
-            if _db_closed(e):
-                self._forget_engines()
+            ticket = _ticket_after_commit(file, conn.writer)
+        except BaseException as e:
+            error = e
             raise
         finally:
-            here.owner = None
-            lock.release()
+            self._let_go(error)
         # Committed and the lock released: the next transaction runs while this
         # one's fsync does.
         await _until_durable(ticket)
 
-    async def _commit_block(self, conn: _TransactionConn, thread: _WriterThread) -> None:
+    async def _undo(self, error: BaseException) -> None:
+        if await self.conn.undo() and not isinstance(error, asyncio.CancelledError):
+            raise asyncio.CancelledError() from error
+
+    def _let_go(self, error: BaseException | None) -> None:
+        self.here.owner = None
+        self.here.lock.release()
+        if isinstance(error, Exception) and _db_closed(error):
+            self.db._forget_reader()
+
+    async def _commit(self) -> None:
         """In a thread if it waits for the disk (on a WAL file the fsync is shared, and
         waited for once the lock is released), or if it is long: it writes its pages
         to the WAL, 60 ms for 50,000 rows on the loop."""
+        conn, file = self.conn, self.db._file
         await conn.end()
         if (conn.writer.durable or conn.changes > _INLINE_LIMIT
-                or _commits_off_loop(self._file)):
-            await thread.run(functools.partial(_timed, self._file, conn.commit_now))
+                or _commits_off_loop(file)):
+            await self.here.lock.thread.run(functools.partial(_timed, file, conn.commit_now))
         else:
-            _timed(self._file, conn.commit_now)
+            _timed(file, conn.commit_now)

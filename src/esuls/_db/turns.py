@@ -17,7 +17,6 @@ from loguru import logger
 from .threads import _wake
 
 if TYPE_CHECKING:
-    from .connections import _Writer
     from .files import _File
     from .locks import _WriteLock
 
@@ -322,8 +321,7 @@ class _Turn:
     Every method runs on the loop; the waiting happens in `_line_up`.
     """
     __slots__ = ("file", "fd", "gen", "held", "holder", "since", "place", "missed",
-                 "passed", "_free",
-                 "_writer", "_close", "_let_go", "__weakref__")
+                 "passed", "_free", "_close", "_let_go", "__weakref__")
 
     def __init__(self, file: _File) -> None:
         self.file = file
@@ -340,7 +338,6 @@ class _Turn:
         self.place: _Place | None = None     # while waiting for the turn
         self.missed = False             # it came while the loop was busy, and went on
         self.passed = 0                 # `got_past()` in a row
-        self._writer: Callable[[], _Writer | None] = lambda: None
         self._close: weakref.finalize[Any, Any] | None = None
 
     @property
@@ -349,33 +346,30 @@ class _Turn:
         place = self.place
         return None if place is None else place.future
 
-    def _open(self, writer: _Writer) -> None:
-        """(Re)open the -wal. It lives as long as the writer's connection does."""
-        self.close()
+    def _open(self) -> None:
+        """Open the -wal: the one there is as long as the loop's writer is open, which
+        closes this with it (`_WriteLock`)."""
         fd = _open_turn_fd(self.file.path)
         if fd is None:
             return
         self.fd = fd
-        self._writer = weakref.ref(writer)
         self._close = weakref.finalize(self, _close_turn_fd, fd)
         _open_turns.add(self)
 
     def close(self) -> None:
-        """Let the file go, unless it is in use; then the next writer does."""
-        if self.held or self.place is not None:
-            return
+        """Let the file go, once the turn and the place are given up."""
         if self._close is not None:
             self._close()
         self.fd = self._close = None
 
-    def take(self, writer: _Writer) -> bool:
+    def take(self) -> bool:
         """Take the turn if nobody is ahead; False means `queue()` for it."""
         if self.held or not _TURNS:
             return True
         if self.place is not None:
             return False
-        if self.fd is None or self._writer() is not writer:
-            self._open(writer)
+        if self.fd is None:
+            self._open()
             if self.fd is None:
                 return True
         try:

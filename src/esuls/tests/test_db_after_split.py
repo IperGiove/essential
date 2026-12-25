@@ -235,7 +235,13 @@ async def _checkpoint_in(first, then):
         await then.checkpoint()
 
 
-@pytest.mark.parametrize("how", [_block_in, _batch_in, _first_use_in, _checkpoint_in])
+async def _close_in(first, then):
+    async with first.transaction():
+        await asyncio.sleep(0.02)
+        await then.close()
+
+
+@pytest.mark.parametrize("how", [_block_in, _batch_in, _first_use_in, _checkpoint_in, _close_in])
 async def test_two_transactions_that_wait_for_each_other_give_up(tmp_path, monkeypatch, how):
     """Each inside its own on the file the other wants: they waited for ever, with both
     files locked for every process."""
@@ -278,3 +284,22 @@ async def test_every_call_waits_from_when_it_was_made(db, monkeypatch, what):
     took = await asyncio.gather(*[_call() for _ in range(8)])
     other.close()
     assert max(took) < 0.8
+
+
+async def test_a_commit_of_a_file_closed_meanwhile_leaves_no_descriptor(tmp_path, monkeypatch):
+    """The fsync it waited for was of the file opened next, which nobody closes."""
+    db = AsyncDB(tmp_path / "x.db", "rows", _Row, synchronous="FULL")
+    await db.count()
+    was, real = db._file.opened, db_cli._after_commit
+
+    def _closed_by_another_loop(file, writer):
+        real(file, writer)
+        file.shut()
+    monkeypatch.setattr(db_cli, "_after_commit", _closed_by_another_loop)
+    await db.save(_Row(id="a"), skip_errors=False)
+    monkeypatch.undo()
+    assert db._file.opened.wal_fd.fd is None
+    assert was.wal_fd.fd is not None                    # `close()` lets it go
+    db_cli._drop_wal_fd(was)
+    was.reader.dispose()
+    await db.close()

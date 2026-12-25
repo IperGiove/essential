@@ -138,7 +138,7 @@ async def test_a1_the_last_instance_closes_after_the_writes_in_flight(tmp_path):
     await db.close()
     assert await batch == 20_000
     assert len(_ids_in(path)) == 20_000
-    assert db._file.opened.engines is None
+    assert db._file.opened.reader is None
 
 
 async def test_a1_the_last_instance_cannot_close_inside_its_own_transaction(tmp_path):
@@ -159,7 +159,7 @@ async def test_a1_a_transaction_never_moves_to_another_connection(tmp_path):
     with pytest.raises(sa_exc.SQLAlchemyError):
         async with db.transaction() as conn:
             await db.save(_Acc(id="debit"), conn=conn, skip_errors=False)
-            db_cli._get_engines(db._file)[0].engine.dispose()
+            db._file.here().lock.writer().engine.dispose()
             with pytest.raises(sa_exc.ResourceClosedError):
                 await conn.execute(
                     text("INSERT INTO acc (id, email, balance) VALUES ('credit', '', 0)")
@@ -264,7 +264,7 @@ async def test_a5_first_read_in_a_task_of_the_transaction(tmp_path):
 
 def _fill_the_disk(db, room: int):
     """SQLITE_FULL after `room` more pages: PRAGMA max_page_count stands for the disk."""
-    dbapi = db_cli._get_engines(db._file)[0].dbapi()
+    dbapi = db._file.here().lock.writer().dbapi
     pages = dbapi.execute("PRAGMA page_count").fetchone()[0]
     dbapi.execute(f"PRAGMA max_page_count={pages + room}")
     return lambda: dbapi.execute("PRAGMA max_page_count=1073741823")
@@ -471,10 +471,10 @@ async def test_b5_a_refused_commit_does_not_keep_the_file_locked(tmp_path):
 # ─── B6: synchronous=FULL waits for the disk, whatever happens meanwhile ─
 
 
-async def test_b6_an_error_mentioning_closed_does_not_replace_the_engines(tmp_path):
+async def test_b6_an_error_mentioning_closed_does_not_replace_the_connections(tmp_path):
     db = AsyncDB(tmp_path / "x.db", "acc", _Acc, synchronous="FULL")
     await db.count()
-    before = db._file.opened.engines
+    before = db._file.opened.reader, db._file.here().lock.writer()
     for msg in ("no price", "market closed"):
         with pytest.raises(ValueError):
             async with db.transaction(read_only=True):
@@ -482,7 +482,7 @@ async def test_b6_an_error_mentioning_closed_does_not_replace_the_engines(tmp_pa
         with pytest.raises(ValueError):
             async with db.transaction():
                 raise ValueError(msg)
-    assert db._file.opened.engines is before
+    assert (db._file.opened.reader, db._file.here().lock.writer()) == before
     await db.close()
 
 
@@ -517,16 +517,17 @@ async def test_b6_a_durable_commit_is_on_disk_whatever_happens_meanwhile(tmp_pat
 
 
 async def test_b6_the_commit_decides_on_its_own_writer(tmp_path, fsyncs):
-    """Whatever happens to the file's engines meanwhile: here they are dropped
-    from the cache, as stale-connection handling used to do under everybody."""
+    """Whatever happens to the file's connections meanwhile: here the writer is
+    dropped, as stale-connection handling used to do under everybody."""
     db = AsyncDB(tmp_path / "x.db", "acc", _Acc, synchronous="FULL")
     await db.count()
     n = len(fsyncs)
     async with db.transaction() as conn:
         await db.save(_Acc(id="t"), conn=conn, skip_errors=False)
-        engines, db._file.opened.engines = db._file.opened.engines, None
+        lock = db._file.here().lock
+        writer, lock._writer = lock._writer, None
     assert len(fsyncs) > n
-    db._file.opened.engines = db._file.opened.engines or engines     # for close()
+    writer.close()
     await db.close()
 
 
@@ -608,7 +609,7 @@ def test_b10_one_instance_many_asyncio_runs(tmp_path):
     for i in range(12):
         asyncio.run(work(i))
     assert time.monotonic() - started < 10
-    reader = db_cli._get_engines(db._file)[1]
+    reader = db_cli._open_reader(db._file)
     assert reader.pool.checkedout() == 0
     gc.collect()
     assert [r for r in loops if r() is not None] == []

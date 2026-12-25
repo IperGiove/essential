@@ -149,7 +149,7 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
 
     async def _read[T](self, fn: Callable[[Connection], T], *, bounded: bool) -> T:
         """Execute a read: inline when bounded, in a worker thread otherwise."""
-        _, reader = await self._ensure_engines()
+        reader = await self._ensure_open()
         if not self._schema_ready:
             tx = self._pending_tx()
             if tx is not None:
@@ -225,11 +225,10 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
             raise
 
     def _ready_reader(self) -> Engine | None:
-        """The reader, when `_ensure_engines` would have nothing to do but give it:
+        """The reader, when `_ensure_open` would have nothing to do but give it:
         without the coroutine."""
-        if (self._schema_ready and self._engines is not None
-                and monotonic() - _yielded.t <= _YIELD_EVERY):
-            return self._engines[1]
+        if self._schema_ready and monotonic() - _yielded.t <= _YIELD_EVERY:
+            return self._reader
         return None
 
     async def _compiled_read(
@@ -254,7 +253,7 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
             plan = self._find_plans.get(shape, _NOT_NOW)
         except TypeError:                   # an ordering that is no name
             plan = None
-        reader = self._ready_reader() or (await self._ensure_engines())[1]
+        reader = self._ready_reader() or await self._ensure_open()
         if plan is _NOT_NOW:
             plan = _remember(self._find_plans, shape, self._find_plan(
                 kind, filters, order_by, limit, offset, reader.dialect))
@@ -338,7 +337,7 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
     ) -> SchemaType | None:
         """Fetch by primary key. Accepts `str` (UUID/IdModel/TimestampedModel)
         or `int` (IntIdModel) since the PK type depends on the schema."""
-        reader = self._ready_reader() or (await self._ensure_engines())[1]
+        reader = self._ready_reader() or await self._ensure_open()
         query = self._by_id
         if query is None:
             stmt = select(self._table).where(self._pk_column() == bindparam("pk_value"))
@@ -576,7 +575,7 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
             raise ValueError(f"stream(batch_size={batch_size!r}): must be at least 1")
         await self._before_sql()
         stmt = self._selected((self._table,), filters, order_by)
-        _, reader = await self._ensure_engines()
+        reader = await self._ensure_open()
         tx = None if self._schema_ready else self._pending_tx()
         if tx is not None:
             for row in tx.execute(stmt).mappings().all():

@@ -993,9 +993,9 @@ async def test_context_manager_closes_connection():
         p = Path(d) / "x.db"
         async with AsyncDB(p, "items", WithNaturalKey) as db:
             await db.save(WithNaturalKey(external_id="x", payload="v"))
-            assert db._file.opened.engines is not None
+            assert db._file.opened.reader is not None
         # After __aexit__, the engine pair has been removed.
-        assert db._file.opened.engines is None
+        assert db._file.opened.reader is None
 
 
 # ────────────────────────────────────────────────────────────────────────

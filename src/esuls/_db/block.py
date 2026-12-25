@@ -5,7 +5,7 @@ import contextlib
 import sqlite3
 import threading
 import weakref
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any, NoReturn
 
 import sqlalchemy.exc as sa_exc
@@ -89,6 +89,23 @@ class _FetchInBlock(CursorFetchStrategy):
 
     def handle_exception(self, result: Any, dbapi_cursor: Any, err: BaseException) -> NoReturn:
         self.how.handle_exception(result, dbapi_cursor, err)
+
+
+class _Alone:
+    """`_TransactionConn.alone()`."""
+    __slots__ = ("conn", "keeping")
+
+    def __init__(self, conn: _TransactionConn, keeping: asyncio.Lock) -> None:
+        self.conn, self.keeping = conn, keeping
+
+    async def __aenter__(self) -> None:
+        await self.keeping.acquire()
+        if self.conn.done:
+            self.keeping.release()
+            raise sa_exc.ResourceClosedError("This Connection is closed")
+
+    async def __aexit__(self, *_: object) -> None:
+        self.keeping.release()
 
 
 class _TransactionConn(_AwaitableConn):
@@ -183,7 +200,8 @@ class _TransactionConn(_AwaitableConn):
         self._dbapi = None
         self.buffer_results()
         if self._trans is not None and self._trans.is_active:
-            self._trans.rollback()
+            with contextlib.suppress(sa_exc.DBAPIError):        # closed: undone
+                self._trans.rollback()
         # Without SQLAlchemy; and after a COMMIT that SQLite refused (a deferred
         # foreign key), which leaves the transaction open while SQLAlchemy considers
         # it over.
@@ -213,15 +231,11 @@ class _TransactionConn(_AwaitableConn):
                 cancelled = True
         return cancelled
 
-    @contextlib.asynccontextmanager
-    async def alone(self) -> AsyncIterator[None]:
+    def alone(self) -> _Alone:
         """Keep the connection from the block's other tasks, over an `await`."""
         if self._keeping is None:
             self._keeping = asyncio.Lock()
-        async with self._keeping:
-            if self.done:
-                raise sa_exc.ResourceClosedError("This Connection is closed")
-            yield
+        return _Alone(self, self._keeping)
 
     async def off_loop[T](self, fn: Callable[[], T]) -> T:
         """`fn()` in the writer thread, alone on the connection."""

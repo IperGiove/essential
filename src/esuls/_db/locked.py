@@ -16,7 +16,7 @@ from .connections import _WRITE_LOCK_TIMEOUT, _dbapi_of
 from .core import _Core
 from .errors import _db_closed, _in_transaction, _is_sqlite_busy, _wrap_db_error
 from .fsync import _commits_off_loop, _ticket_after_commit, _timed, _until_durable
-from .locks import _refuse_to_wait_for_itself, _transaction_here, _transaction_to_take_over
+from .locks import _refuse_to_wait_for_itself, _transaction_here, _TransactionToTakeOver
 from .models import SchemaType
 from .statements import _FastStmt
 
@@ -50,7 +50,7 @@ class _LockedWrites(_Core[SchemaType]):
     ) -> T:
         """`await action()`, `max_retries` times at most and once at least: again
         when SQLite says "busy", after a pause that doubles each time, and when
-        the connection turned out closed, on engines looked up anew. Not past
+        the connection turned out closed, on one opened anew. Not past
         `deadline` (loop time), the one of the call."""
         attempt = 1
         while True:
@@ -66,7 +66,7 @@ class _LockedWrites(_Core[SchemaType]):
                     logger.debug(f"DB busy/locked, retry {attempt}/{max_retries} in {pause}s")
                     await asyncio.sleep(pause)
                 elif _db_closed(e):
-                    self._forget_engines()
+                    self._forget_reader()
                     logger.debug(f"Stale connection, reconnecting (retry {attempt}/{max_retries})")
                 else:
                     raise
@@ -89,7 +89,7 @@ class _LockedWrites(_Core[SchemaType]):
         used: list = []
 
         async def _attempt() -> T:
-            async with _transaction_to_take_over(self._file, deadline) as (writer, dbapi):
+            async with _TransactionToTakeOver(self._file, deadline) as (writer, dbapi):
                 def _run() -> T:
                     with _guarded(dbapi), writer.connect() as conn:
                         trans = conn.begin()
@@ -107,7 +107,7 @@ class _LockedWrites(_Core[SchemaType]):
                     result = await lock.thread.run(_run)
                 else:
                     result = _run()
-                _after_commit(self._file, dbapi)
+                _after_commit(self._file, writer)
                 used.append(writer)
                 return result
 

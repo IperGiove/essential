@@ -11,13 +11,28 @@ It takes `loop.run_until_complete(...)` and `loop.close()`, then another loop:
 - after a batch long enough to start a checkpoint, the checkpoint went on in its
   thread, on the connection the next loop was writing with, and ended its
   transactions: 18 saves of 48,000 told True were not in the file, and transactions
-  were committed in part. Now 0 of 48,000. The new loop waits for the checkpoint, up
-  to ~0.1 s, at its first use of the file;
+  were committed in part. Now 0 of 48,000;
 - a task left inside `transaction()` was undone when the garbage collector destroyed
   it, and with it the transaction another loop had open then: 148 saves of 316,000.
   Until then it kept the file locked, for every process. It is undone at once now, by
   the next loop that uses the file or by one that waits to write;
 - a migration left halfway made every later write fail with "not authorized".
+
+`loop.shutdown_asyncgens()` was taken for the end of the loop, and is not: tasks may run
+after it, in `asyncio.run()` those that a cancelled task starts to save what is left.
+After it
+
+- a `transaction()` still open was told saved with nothing in the file;
+- a `save_batch()` at work was saved in part (8 of 150 runs), and could leave the file
+  locked for the rest of the process.
+
+A loop has ended when it is closed.
+
+### Each event loop writes on a connection of its own
+
+They shared one, and what a loop left halfway was on the connection the next one wrote
+with: hence the losses above. Two loops of a process now meet in SQLite and in the
+queue, as two processes do. A program with one loop at a time sees no difference.
 
 ### Wrong results in 0.32.0: `await conn.execute()` in a `transaction()`
 

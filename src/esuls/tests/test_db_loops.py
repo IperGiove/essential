@@ -1,0 +1,179 @@
+"""Several event loops of one process on a file: each writes on a connection of its own."""
+import asyncio
+import contextlib
+import os
+import sqlite3
+import sys
+import threading
+import time
+
+import pytest
+
+import esuls.db_cli as db_cli
+from esuls.db_cli import AsyncDB
+from esuls.tests._common import TestItem
+
+linux = pytest.mark.skipif(sys.platform != "linux", reason="reads /proc")
+
+
+def _writer(db):
+    return db._file.here().lock.writer()
+
+
+def _names(path):
+    with contextlib.closing(sqlite3.connect(path, timeout=0)) as conn:
+        return {name for (name,) in conn.execute("SELECT name FROM items")}
+
+
+def _open_files(path):
+    out = []
+    for fd in os.listdir("/proc/self/fd"):
+        with contextlib.suppress(OSError):
+            if os.readlink(f"/proc/self/fd/{fd}").startswith(str(path)):
+                out.append(fd)
+    return out
+
+
+class _InAThread:
+    """An event loop that runs in a thread of its own."""
+
+    def __init__(self):
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self.loop.run_forever)
+        self.thread.start()
+
+    def start(self, coro):
+        return asyncio.run_coroutine_threadsafe(coro, self.loop)
+
+    def run(self, coro):
+        return self.start(coro).result(20)
+
+    def stop(self):
+        self.loop.call_soon_threadsafe(self.loop.stop)
+        self.thread.join()
+        self.loop.close()
+
+
+@pytest.fixture
+def elsewhere():
+    there = _InAThread()
+    yield there
+    there.stop()
+
+
+async def _until(what, seconds=5):
+    end = time.monotonic() + seconds
+    while not what():
+        assert time.monotonic() < end
+        await asyncio.sleep(0.005)
+
+
+async def test_each_loop_writes_on_a_connection_of_its_own(temp_db, elsewhere):
+    async def _mine(db):
+        return _writer(db)
+    async with AsyncDB(temp_db, "items", TestItem) as db:
+        await db.save(TestItem(name="here"), skip_errors=False)
+        there = await asyncio.to_thread(elsewhere.run, _mine(db))
+        assert there is not _writer(db)
+        assert db._file.opened.writers == {there, _writer(db)}
+
+
+def test_a_loop_that_ends_leaves_its_connection_to_the_next(temp_db):
+    """Opening one costs as much as the rest of `asyncio.run(db.save(x))`."""
+    db, seen = AsyncDB(temp_db, "items", TestItem), []
+
+    async def _save(name):
+        await db.save(TestItem(name=name), skip_errors=False)
+        seen.append(_writer(db))
+
+    for k in range(3):
+        asyncio.run(_save(f"run{k}"))
+    loop = asyncio.new_event_loop()
+    loop.run_until_complete(_save("closed at once"))
+    loop.close()
+    asyncio.run(_save("last"))
+    assert len(set(map(id, seen))) == 1
+    asyncio.run(db.close())
+
+
+def test_no_more_connections_are_kept_than_a_few(temp_db):
+    db = AsyncDB(temp_db, "items", TestItem)
+    asyncio.run(db.count())
+    together = threading.Barrier(7)
+
+    async def _save(k):
+        await db.save(TestItem(name=str(k)), skip_errors=False)
+        together.wait(10)
+
+    threads = [threading.Thread(target=lambda k=k: asyncio.run(_save(k))) for k in range(7)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    opened = db._file.opened
+    assert len(opened.spare) == len(opened.writers) == db_cli._SPARE_WRITERS
+    asyncio.run(db.close())
+    assert not opened.writers
+
+
+async def test_close_waits_for_the_transaction_of_another_loop(temp_db, elsewhere):
+    db, started, go = AsyncDB(temp_db, "items", TestItem), threading.Event(), threading.Event()
+
+    async def _block():
+        async with db.transaction() as conn:
+            await db.save(TestItem(name="a"), conn=conn, skip_errors=False)
+            started.set()
+            await asyncio.to_thread(go.wait)
+            await db.save(TestItem(name="b"), conn=conn, skip_errors=False)
+
+    block = elsewhere.start(_block())
+    await asyncio.to_thread(started.wait)
+    closing = asyncio.create_task(db.close())
+    await asyncio.sleep(0.1)
+    assert not closing.done()
+    go.set()
+    await asyncio.wait_for(closing, 5)
+    await asyncio.wrap_future(block)
+    assert _names(temp_db) == {"a", "b"}
+
+
+@linux
+async def test_a_file_closed_in_one_loop_has_no_descriptor_left(temp_db, elsewhere):
+    db = AsyncDB(temp_db, "items", TestItem)
+    for run in (elsewhere.run, None):
+        coro = db.save(TestItem(name="x"), skip_errors=False)
+        await (asyncio.to_thread(run, coro) if run else coro)
+    await db.close()
+    assert _open_files(temp_db) == []
+
+
+async def test_two_loops_that_close_together_do_not_wait_for_each_other(temp_db, elsewhere):
+    db = AsyncDB(temp_db, "items", TestItem)
+    for k in range(20):
+        await db.save(TestItem(name=f"here{k}"), skip_errors=False)
+        await asyncio.to_thread(
+            elsewhere.run, db.save(TestItem(name=f"there{k}"), skip_errors=False))
+        t = time.monotonic()
+        there = asyncio.wrap_future(elsewhere.start(db.close()))
+        await asyncio.gather(db.close(), there)
+        assert time.monotonic() - t < 5
+    assert len(_names(temp_db)) == 40
+
+
+async def test_a_writer_opened_as_another_loop_closes_is_as_durable(temp_db, monkeypatch):
+    """The file was closed between the engine's opening and the writer's: the writer took
+    the mode of a file nobody had opened yet, NORMAL, and confirmed without an fsync."""
+    db = AsyncDB(temp_db, "items", TestItem, synchronous="FULL")
+    await db.count()
+    await db.close()
+    real = db_cli._open
+
+    def _closed_just_after(file):
+        opened = real(file)
+        monkeypatch.undo()
+        file.shut().reader.dispose()
+        return opened
+    monkeypatch.setattr(db_cli, "_open", _closed_just_after)
+    assert _writer(db).durable
+    assert _writer(db).durable
+    await db.close()

@@ -26,21 +26,21 @@ async def test_every_asyncdb_of_a_file_meets_at_one_object(tmp_path):
     assert set(a._file.users) == {a, b}
     assert a._file.here().lock is b._file.here().lock
     await a.close()
-    assert a._file.opened.engines is not None           # b still uses it
+    assert a._file.opened.reader is not None           # b still uses it
     await b.close()
-    assert a._file.opened.engines is None
+    assert a._file.opened.reader is None
 
 
 async def test_close_leaves_nothing_of_what_was_true_of_the_open_file(tmp_path):
     db = AsyncDB(tmp_path / "x.db", "rows", _Row, synchronous="FULL")
     await db.save(_Row(id="1"), skip_errors=False)
     was = db._file.opened
-    assert was.engines and was.ready and was.in_wal and was.wal_fd.fd is not None
+    assert was.reader and was.ready and was.in_wal and was.wal_fd.fd is not None
     await db.close()
     now, new = db._file.opened, db_cli._Opened(db._file.path)
     assert now is not was and was.wal_fd.fd is None
     for name in db_cli._Opened.__slots__:
-        if name not in ("wal_fd", "wal_sync"):
+        if name not in ("wal_fd", "wal_sync", "no_writers"):
             assert getattr(now, name) == getattr(new, name), name
     assert now.wal_fd.fd is None and now.wal_sync.thread is None
     assert await db.save(_Row(id="2"), skip_errors=False) and await db.count() == 2
@@ -51,11 +51,11 @@ async def test_an_open_file_stays_when_its_asyncdb_goes(tmp_path):
     """Dropped without close(): the next one finds the same connections."""
     db = AsyncDB(tmp_path / "x.db", "rows", _Row)
     await db.save(_Row(id="1"), skip_errors=False)
-    path, engines = db._path_str, db._file.opened.engines
+    path, reader = db._path_str, db._file.opened.reader
     del db
     gc.collect()
     again = AsyncDB(path, "rows", _Row)
-    assert again._file.opened.engines is engines
+    assert again._file.opened.reader is reader
     assert await again.count() == 1
     await again.close()
 
@@ -69,7 +69,7 @@ async def test_a_declared_full_outlives_the_file(tmp_path):
     assert path not in db_cli._files
     async with AsyncDB(path, "rows", _Row) as db:
         await db.count()
-        assert db._file.opened.engines[0].durable
+        assert db._file.here().lock.writer().durable
 
 
 async def test_a_file_to_distrust_is_remembered_without_an_asyncdb(tmp_path):
@@ -90,13 +90,14 @@ async def test_the_writer_knows_how_its_file_is_synced(tmp_path):
             AsyncDB(tmp_path / "f.db", "rows", _Row, synchronous="FULL") as full:
         for db, durable in ((normal, False), (full, True)):
             await db.save(_Row(id="1"), skip_errors=False)
-            writer, _ = db._file.opened.engines
+            writer = db._file.here().lock.writer()
             assert (writer.durable, writer.shares_fsync) == (durable, durable)      # in WAL
 
 
 async def test_the_writer_s_marks_do_not_outlive_a_transaction(tmp_path):
     async with AsyncDB(tmp_path / "x.db", "rows", _Row) as db:
-        dbapi = (await db._ensure_engines())[0].dbapi()
+        await db.count()
+        dbapi = db._file.here().lock.writer().dbapi
         for how in ("block", "failed", "batch"):
             if how == "batch":
                 assert await db.save_batch([_Row(id=str(i)) for i in range(5)]) == 5

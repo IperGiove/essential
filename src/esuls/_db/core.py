@@ -13,7 +13,7 @@ from sqlalchemy.engine import Engine
 
 from .block import _READ_KEYWORDS
 from .common import _validate_identifier
-from .connections import _SYNCHRONOUS_MODES, _declare_synchronous, _Writer
+from .connections import _SYNCHRONOUS_MODES, _declare_synchronous
 from .decimals import _DecimalDecorator
 from .files import _file_at
 from .models import SchemaType
@@ -179,7 +179,7 @@ class _Core(Generic[SchemaType]):
             self._file, self.table_name, schema_class
         )
         # Kept here: reaching them through the file's registry cost as much as a query.
-        self._engines: tuple[_Writer, Engine] | None = None
+        self._reader: Engine | None = None
         self._schema_ready = False
         # The background rewrite of dates stored in another zone, if started.
         self._datetimes_fixed: asyncio.Task | None = None
@@ -230,12 +230,9 @@ class _Core(Generic[SchemaType]):
             )
         return pk[0]
 
-    def _forget_engines(self) -> None:
-        """A connection was found closed: look the file's engines up again.
-
-        The instance's own cache only. The engines are shared by the file's
-        other instances, possibly in the middle of a write.
-        """
+    def _forget_reader(self) -> None:
+        """A connection was found closed: look the file's engine up again. The
+        instance's own cache only: the file's other instances share it."""
         self._file.here().drop_read_conn()
-        self._engines = None
+        self._reader = None
         self._schema_ready = False

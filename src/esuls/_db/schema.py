@@ -15,10 +15,10 @@ from sqlalchemy.engine import Connection
 
 from .block import ConnLike, _guarded, _raw_conn, _still_open, _TransactionConn
 from .common import _DONE
-from .connections import _WRITE_LOCK_TIMEOUT, _dbapi_of, _get_engines
+from .connections import _WRITE_LOCK_TIMEOUT, _dbapi_of
 from .drift import _Drift
 from .fsync import _timed_fsync
-from .locks import _transaction_here, _transaction_to_take_over
+from .locks import _transaction_here, _TransactionToTakeOver
 from .migrations import _apply_pending_migrations, _discover_migrations, _no_transaction_end
 from .models import SchemaType
 from .moves import _forget_moves
@@ -142,8 +142,7 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
         migrations = _discover_migrations(self.migrations_dir)
         if not migrations:
             return
-        writer, _ = _get_engines(self._file)
-        dbapi = writer.dbapi()
+        dbapi = self._file.here().lock.writer().dbapi
         if dbapi.execute("PRAGMA user_version").fetchone()[0] >= migrations[-1].version:
             return
         if dbapi.execute(
@@ -154,7 +153,7 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
         off = dbapi
         off.execute("PRAGMA foreign_keys=OFF")
         try:
-            async with _transaction_to_take_over(self._file, deadline) as (writer, dbapi):
+            async with _TransactionToTakeOver(self._file, deadline) as (writer, dbapi):
                 with _guarded(dbapi), writer.engine.begin() as conn:
                     if conn.execute(text("PRAGMA foreign_keys")).scalar():
                         raise RuntimeError("foreign keys still on: migrations not run")
@@ -220,7 +219,7 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
                 self._file.opened.ready.clear()
 
     async def _init_schema_in_own_transaction(self, deadline: float) -> None:
-        async with _transaction_to_take_over(self._file, deadline) as (writer, dbapi):
+        async with _TransactionToTakeOver(self._file, deadline) as (writer, dbapi):
             with _guarded(dbapi), writer.connect() as own_conn:
                 trans = own_conn.begin()
                 try:
@@ -352,7 +351,7 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
                 return conn.free()
             if monotonic() - _yielded.t <= _YIELD_EVERY:
                 return _DONE
-            # A step for the loop every `_YIELD_EVERY`, as `_ensure_engines`
+            # A step for the loop every `_YIELD_EVERY`, as `_ensure_open`
             # gives one: 10,000 save(conn=) held it 185 ms. Nothing else writes
             # meanwhile: the block holds the lock.
             return _a_step(conn)

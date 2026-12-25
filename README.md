@@ -61,9 +61,9 @@ first one is raised at once, and no other task starts.
 
 Built on SQLAlchemy 2.0 Core async. Dataclass-as-schema ergonomics; SQLite
 behind the scenes with a tuned PRAGMA set (WAL, foreign_keys=ON, mmap_size,
-temp_store=MEMORY, wal_autocheckpoint). Two engines per db: a `StaticPool`
-writer (single conn, serialised by an in-process write lock) and a 4-conn
-reader pool for concurrent WAL reads.
+temp_store=MEMORY, wal_autocheckpoint). Per file, a 4-connection reader pool
+for concurrent WAL reads, and one writer connection for each event loop, whose
+tasks take turns on it.
 
 ```python
 import asyncio
@@ -243,11 +243,12 @@ print(await db.list_migrations())
 
 #### Concurrency model
 
-- Writes serialise through a per-loop, per-db-path `asyncio.Lock` + a
-  single physical writer connection. Event loops of one process running in
-  different threads take turns on it too, in order of arrival. Each of them
-  queues for the file as a process does: beside another process that writes all
-  the time, one loop per process writes more than several.
+- Each event loop writes on a connection of its own, behind an `asyncio.Lock`.
+  Two loops of one process, in two threads, are to each other what two processes
+  are: they queue for the file in the same way, and nothing one leaves halfway
+  touches the other. A loop that ends leaves its connection to the next one, so
+  that an `asyncio.run()` per write does not open it each time; one that ends in
+  the middle of a write is rolled back, and its connection closed.
 - Inside `transaction()` every write to the same file goes through `conn=conn`.
   A write without it, from the block's own task, would wait for the block
   forever: it raises `RuntimeError` at once. A table used for the first time
@@ -268,12 +269,12 @@ print(await db.list_migrations())
   (its loop busy, or the process stopped: Ctrl-Z, a paused container) cannot
   hand it over; the others find out in 20 ms (0.3 s if two are stopped, one with
   each), then queue without it. Stopped INSIDE a transaction it holds SQLite's own lock, and everybody waits.
-- On 64-bit Linux the processes writing to a file queue for it in order of
-  arrival, asleep in the kernel until their turn (two locks on the `-wal`
-  file). A process that writes one transaction after the other goes on for 10 ms,
-  then lets the next one in; one that saves row by row (`for x in xs: await
-  db.save(x)`) lets it in after a few rows: use `save_batch`. Elsewhere, and against programs that do not queue, such as the
-  `sqlite3` shell, a writer tries again after a pause.
+- On 64-bit Linux the processes and loops writing to a file queue for it in order
+  of arrival, asleep in the kernel until their turn (two locks on the `-wal`
+  file). One that writes without a pause goes on for 10 ms, then lets the next one
+  in: with N of them a write waits up to about N-1 times that. Elsewhere, and
+  against programs that do not queue, such as the `sqlite3` shell, a writer tries
+  again after a pause.
 - Point writes — `save`, `update_fields`, `delete` — run a statement
   compiled once per shape on the raw sqlite3 connection (~10x less CPU than
   going through SQLAlchemy's compiler each time). Errors are still
@@ -363,8 +364,8 @@ print(await db.list_migrations())
   name, `":memory:"` is refused (every AsyncDB on a file shares its
   connections). A filter `name__in=[...]` takes any number of values.
 - Cross-loop reuse is supported: the same `AsyncDB` instance survives
-  multiple `asyncio.run()` calls because locks/engines are keyed on the
-  running loop.
+  multiple `asyncio.run()` calls, and may be used by several loops at once,
+  because locks and writer connections are the running loop's.
 - `await db.close()` (or `async with AsyncDB(...)`) is required for
   clean fd release. Skipping it keeps the file's connections open until the
   process exits (a `ResourceWarning` then, with warnings enabled); the

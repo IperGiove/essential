@@ -492,7 +492,7 @@ async def test_drift_warning_on_required_retrofit(temp_db):
     try:
         db2 = AsyncDB(temp_db, "items", _V2)
         try:
-            await db2.fetch_all()  # forces _ensure_engines → drift check
+            await db2.fetch_all()  # forces _ensure_open → drift check
         finally:
             await db2.close()
     finally:
@@ -1327,7 +1327,7 @@ async def test_list_migrations_reports_applied_status(tmp_path):
     db2 = AsyncDB(db_path, "items", _SimpleRow)
     try:
         migs = await db2.list_migrations()
-        # After _ensure_engines fires (which list_migrations triggers),
+        # After _ensure_open fires (which list_migrations triggers),
         # the migration has been applied; entry should report applied=True.
         assert len(migs) == 1
         assert migs[0]["version"] == 1
@@ -1367,10 +1367,10 @@ async def test_close_flips_the_engines_marker(temp_db, db):
     calling dispose() — so a GC finalizer racing with close() sees the
     flag and skips the leak warning."""
     await db.save(db.schema_class(name="x", value=1))
-    writer, _ = await db._ensure_engines()
-    assert writer.marker.disposed is False
+    marker = db._file.opened.marker
+    assert marker.disposed is False
     await db.close()
-    assert writer.marker.disposed is True
+    assert marker.disposed is True
 
 
 def test_maybe_warn_emits_resource_warning_for_undisposed():
@@ -1648,7 +1648,7 @@ async def test_exists_uses_select_1_not_count(temp_db, db, monkeypatch):
     """
     await db.save(db.schema_class(name="x", value=1))
     captured: list[str] = []
-    _, reader = await db._ensure_engines()
+    reader = await db._ensure_open()
     from sqlalchemy import event as _event
 
     @_event.listens_for(reader, "before_cursor_execute")

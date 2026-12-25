@@ -20,7 +20,7 @@ from sqlalchemy.sql.elements import ClauseElement
 
 from .block import ConnLike, _raw_conn
 from .common import _UNSET, utcnow
-from .connections import _WRITE_LOCK_TIMEOUT, _dbapi_of, _get_engines
+from .connections import _WRITE_LOCK_TIMEOUT, _dbapi_of, _open_reader
 from .errors import _in_transaction
 from .fsync import _started
 from .locks import _refuse_to_wait_for_itself
@@ -155,7 +155,7 @@ class _Writing(_Reading[SchemaType]):
 
     def _moves(self) -> _Moves:
         if self._last_moves.stale:
-            self._last_moves = _moves(self._shared_read_dbapi(_get_engines(self._file)[1]),
+            self._last_moves = _moves(self._shared_read_dbapi(_open_reader(self._file)),
                                       self._file, self.table_name)
         return self._last_moves
 
@@ -167,10 +167,10 @@ class _Writing(_Reading[SchemaType]):
         if not moves.probes:
             return True
         if conn is None:
-            dbapi = self._shared_read_dbapi(_get_engines(self._file)[1])
+            dbapi = self._shared_read_dbapi(_open_reader(self._file))
         else:                           # which sees what the block has written
             dbapi = getattr(conn, "_dbapi", None) or _dbapi_of(_raw_conn(conn))
-        stmt = self._fast_delete(self._writer_dialect())
+        stmt = self._fast_delete(self._dialect())
         return moves.by_delete(dbapi, lambda: stmt.bind({_PK_BIND: record_id}))
 
     def _is_long_update(self, values: Iterable[str]) -> bool:
@@ -204,8 +204,8 @@ class _Writing(_Reading[SchemaType]):
             queue.task = _started(loop, _drain_writes(queue, lock))
         return await fut
 
-    def _writer_dialect(self) -> Dialect:
-        return (self._engines or _get_engines(self._file))[0].dialect
+    def _dialect(self) -> Dialect:
+        return (self._reader or _open_reader(self._file)).dialect
 
     def _fast_stmt(
         self, key: tuple[Any, ...], build: Callable[[], ClauseElement], dialect: Dialect,
@@ -309,9 +309,9 @@ class _Writing(_Reading[SchemaType]):
 
         # Outside the try: a failed schema init or migration is not a write error for
         # `skip_errors` to swallow.
-        await self._ensure_engines()
+        await self._ensure_open()
         try:
-            stmt = self._fast_upsert(conflict_target, row, self._writer_dialect())
+            stmt = self._fast_upsert(conflict_target, row, self._dialect())
             await self._point_write(stmt, stmt.bind(row))
             return True
         except (sa_exc.SQLAlchemyError, sqlite3.Error) as e:
@@ -451,8 +451,8 @@ class _Writing(_Reading[SchemaType]):
                     conn, lambda: self._run_on(conn, self._fast_delete, key), True) > 0
             return self._run_on(conn, self._fast_delete, key) > 0
 
-        await self._ensure_engines()
-        stmt = self._fast_delete(self._writer_dialect())
+        await self._ensure_open()
+        stmt = self._fast_delete(self._dialect())
         return (await self._point_write(
             stmt, stmt.bind({_PK_BIND: record_id}),
             self._last_moves.deleting and self._is_long_delete(record_id))) > 0
@@ -522,8 +522,8 @@ class _Writing(_Reading[SchemaType]):
                     conn, lambda: self._run_on(conn, build, params), True) > 0
             return self._run_on(conn, build, params) > 0
 
-        await self._ensure_engines()
-        stmt = self._fast_update(values, self._writer_dialect())
+        await self._ensure_open()
+        stmt = self._fast_update(values, self._dialect())
         return (await self._point_write(
             stmt, stmt.bind(params),
             bool(self._last_moves.columns) and self._is_long_update(values))) > 0

@@ -426,7 +426,7 @@ async def test_close_waits_for_the_checkpoint_and_folds_the_wal(tmp_path, spy):
     wal = tmp_path / "closing.db-wal"
     assert not wal.exists() or wal.stat().st_size == 0
     assert _in_main_file(tmp_path / "closing.db") == rows
-    assert db._file.opened.engines is None
+    assert db._file.opened.reader is None
 
 
 async def test_close_does_not_freeze_the_loop_behind_another_process(tmp_path):

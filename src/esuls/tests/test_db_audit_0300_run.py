@@ -241,21 +241,6 @@ async def test_a_checkpoint_never_starts_inside_the_write(tmp_path, monkeypatch)
     assert started and not any(started)
 
 
-async def test_loops_keep_excluding_each_other_when_the_file_is_forgotten(tmp_path):
-    """With the last AsyncDB gone the file got a new baton, while another loop's
-    lock kept the old one: both wrote on one connection."""
-    db = AsyncDB(tmp_path / "a.db", "rows", _Row)
-    await db.save(_Row(id="a"), skip_errors=False)
-    elsewhere = db_cli._WriteLock(db._file)          # another loop's, still referred to
-    await db.close()
-    del db
-    gc.collect()
-    db = AsyncDB(tmp_path / "a.db", "rows", _Row)
-    await db.save(_Row(id="b"), skip_errors=False)
-    assert db._file.here().lock.baton is elsewhere.baton
-    await db.close()
-
-
 def _in_a_loop_of_its_own():
     """A loop running in a thread, and how to run a coroutine there."""
     loop = asyncio.new_event_loop()
@@ -404,7 +389,7 @@ async def test_a_table_first_used_in_what_is_undone(db, undone_by):
 @pytest.mark.parametrize("write", ["save", "transaction", "update_many"])
 async def test_a_transaction_ctrl_c_left_open_is_rolled_back(db, write):
     """"cannot start a transaction within a transaction", for good."""
-    db._engines[0].dbapi().execute("BEGIN IMMEDIATE")
+    db._file.here().lock.writer().dbapi.execute("BEGIN IMMEDIATE")
     async with asyncio.timeout(5):
         if write == "save":
             assert await db.save(_Row(id="a"), skip_errors=False)

@@ -1,6 +1,7 @@
 """`AsyncDB`: opening the file, closing it, checkpoints.
 """
 import asyncio
+import contextlib
 import os
 import sqlite3
 import urllib.parse
@@ -14,13 +15,7 @@ from sqlalchemy.engine import Engine
 
 from .block import ConnLike
 from .checkpoints import _Checkpoints
-from .connections import (
-    _WRITE_LOCK_TIMEOUT,
-    _get_engines,
-    _has_wal_reset_bug,
-    _rollback_quietly,
-    _Writer,
-)
+from .connections import _WRITE_LOCK_TIMEOUT, _has_wal_reset_bug, _open_reader, _rollback_quietly
 from .files import _Opened
 from .fsync import _drop_wal_fd, _FsyncRounds
 from .locks import _ensure_wal, _inside_its_own_transaction, _open_write, _transaction_here
@@ -36,8 +31,9 @@ from .threads import _YIELD_EVERY, _own_thread_to_the_end, _wait_out, _yielded
 class _Lifecycle(_Schema[SchemaType]):
     """Opening the file, closing it, and the checkpoints asked for."""
 
-    async def _ensure_engines(self) -> tuple[_Writer, Engine]:
-        """Get/create the (writer, reader) pair; run schema init if needed.
+    async def _ensure_open(self) -> Engine:
+        """Open the file, and make its table ready, if need be; returns the readers'
+        engine.
 
         Here the loop gets a step every `_YIELD_EVERY`: point reads and writes await
         nothing, so `for x in xs: await db.save(x)` would hold it to the end.
@@ -46,21 +42,21 @@ class _Lifecycle(_Schema[SchemaType]):
         if now - _yielded.t > _YIELD_EVERY:
             _yielded.t = now
             await asyncio.sleep(0)
-        if self._engines is None:
+        if self._reader is None:
             _refuse_if_open_in_the_parent(self._path_str)
             await _ensure_wal(self._file)       # before the first connection opens it
-            self._engines = _get_engines(self._file)
+            self._reader = _open_reader(self._file)
             with _db_state_guard:
                 self._file.users.add(self)
             if not self._schema_ready:
                 await self._ensure_schema_initialized()
-            # A table made ready inside a transaction, by an instance without
-            # engines then: its dates are looked at now that it has them.
+            # A table made ready inside a transaction, by an instance that
+            # had not opened the file: its dates are looked at now that it has.
             self._check_dates_once()
         elif not self._schema_ready:
             await self._ensure_schema_initialized()
         # None if another task closed it meanwhile.
-        return self._engines or await self._ensure_engines()
+        return self._reader or await self._ensure_open()
 
     # ──────────────── lifecycle ────────────────
 
@@ -100,7 +96,7 @@ class _Lifecycle(_Schema[SchemaType]):
                 f"close() of {key} inside a write transaction() on it, or a task "
                 f"it started, would wait for the transaction to end: close after the block"
             )
-        self._engines = None
+        self._reader = None
         self._schema_ready = False
         with _db_state_guard:
             file.opened.ready.discard(self._db_key)
@@ -114,7 +110,8 @@ class _Lifecycle(_Schema[SchemaType]):
         if cp.task is not None:
             await asyncio.wait((cp.task,))
         lock = here.lock
-        async with lock:
+        await lock.acquire_from_block()
+        try:
             if file.users:
                 return                  # an AsyncDB started using it meanwhile
             rounds, here.fsyncs = here.fsyncs, _FsyncRounds()
@@ -122,14 +119,12 @@ class _Lifecycle(_Schema[SchemaType]):
                 await asyncio.wait((rounds.task,))
             rounds.thread.stop()
             _forget_moves(file)
-            lock.turn.drop()
-            lock.turn.end()
-            lock.thread.stop()          # idle: its jobs run under this lock
+            lock.close()
             here.drop_read_conn()
             was = file.shut()
-            if was.engines is not None and await self._dispose(was, *was.engines):
+            if was.reader is not None and await self._dispose(was, was.reader):
                 file.fsync_failed = None
-            elif was.engines is not None and file.fsync_failed is not None:
+            elif was.reader is not None and file.fsync_failed is not None:
                 # A reader of another process: what the failed fsync may have lost is
                 # still only in the -wal, and would be read back on reopening.
                 logger.error(
@@ -137,29 +132,28 @@ class _Lifecycle(_Schema[SchemaType]):
                     f"and its -wal could not be emptied: no write will be confirmed as "
                     f"durable until a close() that can"
                 )
-            lock.turn.close()
             file.let_go()
+        finally:
+            lock.release()
         if not here.in_use():
             _this_loop().files.pop(file, None)
 
-    async def _dispose(self, was: _Opened, writer: _Writer, reader: Engine) -> bool:
+    async def _dispose(self, was: _Opened, reader: Engine) -> bool:
         """Whether the WAL was emptied into the file."""
         # Mark disposed BEFORE the actual dispose so a finalizer racing
         # against close() (rare but possible if GC kicks in mid-method)
         # sees the flag set and skips the warning.
-        writer.marker.disposed = True
+        assert was.marker is not None
+        was.marker.disposed = True
 
         loop = asyncio.get_running_loop()
 
         def _teardown() -> bool:
             was.wal_sync.wait()                 # it has the -wal open
-            self._file.let_go_in_other_loops(loop)
+            self._file.let_go_in_other_loops(loop, was)
             _drop_wal_fd(was)
-            for engine in (reader, writer.engine):
-                try:
-                    engine.dispose()
-                except Exception:
-                    pass
+            with contextlib.suppress(Exception):
+                reader.dispose()
             # On a connection of its own, the others closed: TRUNCATE needs that.
             # PRAGMA optimize too: on the writer it would run in a transaction,
             # rolled back with its statistics. A new connection has run no queries,
@@ -224,7 +218,7 @@ class _Lifecycle(_Schema[SchemaType]):
         """
         if mode not in ("PASSIVE", "FULL", "RESTART", "TRUNCATE"):
             raise ValueError(f"Invalid checkpoint mode: {mode!r}")
-        await self._ensure_engines()          # crea il file se non c'è ancora
+        await self._ensure_open()               # makes the file, if it is not there
 
         def _run() -> tuple[int, int, int]:
             raw = sqlite3.connect(self._path_str, timeout=30.0)
@@ -256,7 +250,7 @@ class _Lifecycle(_Schema[SchemaType]):
         first use of a table with its numbers in TEXT, `delete_many(c__lt=50)`
         compared text: of 9, 10 and 100 it deleted 10 and 100."""
         if conn is None:
-            await self._ensure_engines()
+            await self._ensure_open()
         else:
             await self._ready_on(conn)
 
@@ -272,7 +266,7 @@ class _Lifecycle(_Schema[SchemaType]):
         if not migs:
             return []
         # A read: on the reader, so it neither takes nor waits for the write lock.
-        _, reader = await self._ensure_engines()
+        reader = await self._ensure_open()
         with reader.connect() as conn:
             current = (conn.execute(text("PRAGMA user_version"))).scalar() or 0
         return [

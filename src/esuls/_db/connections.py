@@ -1,5 +1,5 @@
-"""A file's two engines, the writer and the readers, with their PRAGMAs; and a
-transaction's BEGIN, COMMIT and ROLLBACK on the raw connection.
+"""A file's connections, the writers and the readers, with their PRAGMAs; and a
+transaction's BEGIN and ROLLBACK on the raw connection.
 """
 import contextlib
 import re
@@ -21,7 +21,7 @@ from .json_values import _json_text
 from .state import _db_state_guard, _refuse_if_open_in_the_parent
 
 if TYPE_CHECKING:
-    from .files import _File
+    from .files import _File, _Opened
 
 
 # SQL that ends a transaction: COMMIT, END, ROLLBACK but not ROLLBACK TO (a
@@ -70,69 +70,78 @@ class _WriterConnection(sqlite3.Connection):
     ours = False
 
 
+# Writers kept for the event loops to come (`_Opened.spare`).
+_SPARE_WRITERS = 4
+
+
 class _Writer:
-    """The one connection of the process that writes to a file.
+    """An event loop's connection for writing to a file.
 
     SQLAlchemy reaches it through `engine`, whose StaticPool holds exactly that
-    one; the point writes use it directly (`dbapi`). Under the write lock, both.
+    one; the point writes use it directly (`dbapi`). Both under the loop's
+    `_WriteLock`, which opens it and closes it.
     """
-    __slots__ = ("engine", "dialect", "synchronous", "durable", "shares_fsync", "marker",
-                 "_dbapi", "_warning", "__weakref__")
+    __slots__ = ("engine", "dialect", "opened", "durable", "shares_fsync", "dbapi")
 
-    def __init__(self, path: str, synchronous: str, marker: _EngineDisposalMarker) -> None:
+    def __init__(self, opened: _Opened) -> None:
+        self.opened = opened
         self.engine = engine = create_engine(
-            _url(path),
+            _url(opened.path),
             poolclass=StaticPool,       # one underlying conn; write lock serialises
+            pool_reset_on_return=None,  # every transaction is ended where it began
             connect_args={"timeout": 30.0, "check_same_thread": False,
                           "factory": _WriterConnection},
         )
         self.dialect = engine.dialect
-        self.synchronous = synchronous
         # Its commits must survive a power cut.
-        self.durable = synchronous != "NORMAL"
+        self.durable = opened.synchronous != "NORMAL"
         # And do so by one fsync for many (`_durability_ticket`): the file is in WAL.
         self.shares_fsync = False
-        self.marker = marker
-        self._dbapi: _WriterConnection | None = None
         _listen_on_writer(self)
-        self._warning = _warn_if_not_disposed(engine, path, marker)
+        try:
+            # Opening it runs the `connect` PRAGMAs. `raw_connection()` does not
+            # wrap their errors the way `connect()` does, so do it here.
+            proxied = engine.raw_connection()
+        except sqlite3.Error as e:
+            raise _wrap_db_error(e, None, None, self.dialect) from e
+        try:
+            self.dbapi = cast(_WriterConnection, proxied.dbapi_connection)
+            # The last connection to a file checkpoints it: `close()` may be on a loop.
+            self.dbapi.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+        finally:
+            proxied.close()             # StaticPool keeps the connection open
+        with _db_state_guard:
+            opened.writers.add(self)
 
     def connect(self) -> Connection:
         return self.engine.connect()
 
-    def dbapi(self) -> _WriterConnection:
-        if self._dbapi is None:
-            try:
-                # Opening it runs the `connect` PRAGMAs. `raw_connection()` does not
-                # wrap their errors the way `connect()` does, so do it here.
-                proxied = self.engine.raw_connection()
-            except sqlite3.Error as e:
-                raise _wrap_db_error(e, None, None, self.dialect) from e
-            try:
-                self._dbapi = cast(_WriterConnection, proxied.dbapi_connection)
-            finally:
-                proxied.close()         # StaticPool keeps the connection open
-        return self._dbapi
+    def leave_to_the_next(self) -> bool:
+        """To the next event loop that writes: this one ended with nobody writing. False
+        if there are enough, or the file has been closed."""
+        if _in_transaction(self.dbapi):         # a Ctrl-C, inside a point write
+            return False
+        with _db_state_guard:
+            spare = self.opened.spare
+            if self.opened.shut or len(spare) >= _SPARE_WRITERS:
+                return False
+            spare.append(self)
+            return True
 
-    def forget_dbapi(self) -> None:
-        """It turned out closed (the engine was disposed)."""
-        self._dbapi = None
-
-    def leave(self) -> None:
-        """To whom was writing on it, and does not run any more."""
-        self._warning.detach()
-        dbapi = self._dbapi
-        if dbapi is None:
-            return
-        if _in_transaction(dbapi):
-            logger.warning("an event loop ended in the middle of a write: rolled back")
-            dbapi.set_authorizer(None)              # a migration's, which refuses it
-            _rollback_quietly(dbapi)
-            return                      # open: a task destroyed later ends it once more
+    def close(self) -> None:
+        """Whatever was left halfway is undone, by an event loop that ended there. The
+        task that was writing refers to the connection for as long as it is not
+        destroyed: closed, it refuses what its clean-up still writes."""
         with contextlib.suppress(sqlite3.Error):
-            # The last connection to a file checkpoints it: this may be on a loop.
-            dbapi.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
-            dbapi.close()
+            if _in_transaction(self.dbapi):
+                logger.warning("an event loop ended in the middle of a write: rolled back")
+                self.dbapi.set_authorizer(None)     # a migration's, which refuses it
+                self.dbapi.rollback()   # first: a cursor left open keeps the file locked
+            self.dbapi.close()
+        with _db_state_guard:
+            self.opened.writers.discard(self)
+            if not self.opened.writers:
+                self.opened.no_writers.notify_all()
 
 
 def _dbapi_of(conn: Connection) -> sqlite3.Connection:
@@ -208,8 +217,8 @@ def _listen_on_writer(writer: _Writer) -> None:
         # A durable writer on a WAL file commits without the fsync: the caller
         # waits for one fsync shared with other commits instead
         # (`_durability_ticket`). Not in WAL, SQLite keeps doing it.
-        writer.shares_fsync = in_wal and writer.synchronous == "FULL"
-        return "NORMAL" if writer.shares_fsync else writer.synchronous
+        writer.shares_fsync = in_wal and writer.durable
+        return "NORMAL" if writer.shares_fsync else writer.opened.synchronous
 
     _on_connect(writer.engine, _synchronous, 0, _CHECKPOINT_BACKSTOP)
 
@@ -281,35 +290,25 @@ def _maybe_warn_undisposed_engine(db_path: str, marker: _EngineDisposalMarker) -
     )
 
 
-def _warn_if_not_disposed(
-    engine: Engine, path: str, marker: _EngineDisposalMarker,
-) -> weakref.finalize[Any, Any]:
-    # It takes the marker, not what holds it, so that it survives until then.
-    return weakref.finalize(engine, _maybe_warn_undisposed_engine, path, marker)
-
-
 def _url(path: str) -> URL:
     """Built, not parsed: in "sqlite:///shop?1.db" the "?" starts the URL's
     query, and shop?1.db and shop?2.db were both the file "shop"."""
     return URL.create("sqlite", database=path)
 
 
-def _get_engines(file: _File) -> tuple[_Writer, Engine]:
-    """The process-wide writer and readers' engine of the file. Dropped without
-    `close()`, they give a `ResourceWarning`: a finalizer may run anywhere, so it
-    does not dispose them."""
-    pair = file.opened.engines
-    if pair is not None:
-        return pair
+def _open(file: _File) -> _Opened:
+    """The file, with its readers' engine: one for the process, made if need be. Dropped
+    without `close()`, it gives a `ResourceWarning`: a finalizer may run anywhere, so it
+    does not dispose it."""
+    opened = file.opened
+    if opened.reader is not None:
+        return opened
     key = file.path
     _refuse_if_open_in_the_parent(key)
-
-    synchronous = _synchronous_by_path.get(key, "NORMAL")
     marker = _EngineDisposalMarker()
-    writer = _Writer(key, synchronous, marker)
-    # No limit on the reader connections: a checkout happens on the event loop,
-    # and would wait there for a free one. Past `pool_size` a connection is closed
-    # when it is given back.
+    # No limit on the connections: a checkout happens on the event loop, and would
+    # wait there for a free one. Past `pool_size` a connection is closed when it is
+    # given back.
     reader = create_engine(
         _url(key),
         pool_size=4,
@@ -317,36 +316,23 @@ def _get_engines(file: _File) -> tuple[_Writer, Engine]:
         pool_recycle=3600,
         connect_args={"timeout": 30.0, "check_same_thread": False},
     )
-    _listen_on_reader(reader, synchronous, marker)
-    _warn_if_not_disposed(reader, key, marker)
-
     with _db_state_guard:
-        # Another thread may have built the pair while we were: keep theirs and
-        # drop ours, so the process never holds two engines for one file.
-        existing = file.opened.engines
-        if existing is not None:
-            writer.engine.dispose()
-            reader.dispose()
-            return existing
-        file.opened.engines = (writer, reader)
-        file.keep()
-    return writer, reader
+        # Another thread may have opened it while we were: then ours is dropped.
+        opened = file.opened
+        if opened.reader is None:
+            opened.synchronous = _synchronous_by_path.get(key, "NORMAL")
+            opened.marker = marker
+            _listen_on_reader(reader, opened.synchronous, marker)
+            weakref.finalize(reader, _maybe_warn_undisposed_engine, key, marker)
+            opened.reader = reader
+            file.keep()
+    return opened
 
 
-def _replace_writer(file: _File) -> None:
-    """The loop that was writing has ended, with its threads. What it left halfway, a
-    task inside `transaction()` or a migration, still refers to the connection, and will
-    end its transaction and restore its settings when the garbage collector destroys it,
-    at any time: on a connection that nobody else uses."""
-    with _db_state_guard:
-        pair = file.opened.engines
-    if pair is None:
-        return
-    left, reader = pair
-    writer = _Writer(file.path, left.synchronous, left.marker)
-    with _db_state_guard:
-        file.opened.engines = (writer, reader)
-    left.leave()
+def _open_reader(file: _File) -> Engine:
+    reader = _open(file).reader
+    assert reader is not None
+    return reader
 
 
 # PRAGMA synchronous per database FILE, as declared by `AsyncDB(synchronous=)`.
@@ -366,20 +352,14 @@ def _declare_synchronous(file: _File, mode: str) -> None:
                 f"{key}: synchronous={mode!r} conflicts with synchronous="
                 f"{declared!r} declared by another AsyncDB on the same file"
             )
-        pair = file.opened.engines
-        if pair is not None and pair[0].synchronous != mode:
+        opened = file.opened
+        if opened.reader is not None and opened.synchronous != mode:
             raise ValueError(
                 f"{key}: already open with synchronous="
-                f"{pair[0].synchronous!r}; declare "
+                f"{opened.synchronous!r}; declare "
                 f"synchronous={mode!r} on the AsyncDB instances before first use"
             )
         _synchronous_by_path[key] = mode
-
-
-def _needs_shared_fsync(file: _File) -> bool:
-    """True when a commit on this file is durable only once `_durability_ticket` completes."""
-    pair = file.opened.engines
-    return pair is not None and pair[0].shares_fsync
 
 
 def _rollback_quietly(dbapi: sqlite3.Connection) -> None:

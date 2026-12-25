@@ -9,12 +9,7 @@ from typing import TYPE_CHECKING
 
 from loguru import logger
 
-from .connections import (
-    _CHECKPOINT_FRAMES,
-    _WRITE_LOCK_TIMEOUT,
-    _needs_shared_fsync,
-    _rollback_quietly,
-)
+from .connections import _CHECKPOINT_FRAMES, _WRITE_LOCK_TIMEOUT, _rollback_quietly, _Writer
 from .errors import _io_error
 from .fsync import _SLOW_DISK, _fsync_wal, _note_fsync_time
 from .locks import _begin_immediate
@@ -22,7 +17,6 @@ from .threads import _in_own_thread, _wait_out
 
 if TYPE_CHECKING:
     from .files import _File, _Opened
-    from .locks import _WriteLock
 
 
 # ─── checkpoints leave the event loop ────────────────────────────────────
@@ -161,17 +155,17 @@ def _start_sync(opened: _Opened, salts: bytes, pages: int) -> None:
     opened.wal_sync.thread = thread
 
 
-def _after_commit(file: _File, dbapi: sqlite3.Connection) -> None:
+def _after_commit(file: _File, writer: _Writer) -> None:
     """Start a background checkpoint, or an fsync of the WAL, if it is long enough.
 
-    Called on the loop after every commit on the writer connection `dbapi`, still
-    under the write lock. It must not fail: the write is committed.
+    Called on the loop after every commit on `writer`, still under the write lock. It
+    must not fail: the write is committed.
     """
     try:
-        rows = dbapi.total_changes
+        rows = writer.dbapi.total_changes
     except sqlite3.Error:
-        return                          # closed under us by another AsyncDB's `close()`
-    key, opened, cp = file.path, file.opened, file.here().checkpoints
+        return                          # closed under us
+    key, opened, cp = file.path, writer.opened, file.here().checkpoints
     if cp.rows is not None and 0 <= rows - cp.rows < _LOOK_EVERY and not opened.wrote_much:
         return
     cp.rows = rows
@@ -183,7 +177,7 @@ def _after_commit(file: _File, dbapi: sqlite3.Connection) -> None:
     )
     if salts != synced_salts:           # the WAL has started over since
         synced, unsynced = 0, unsynced_new
-    if unsynced and salts is not None and not sync.running() and not _needs_shared_fsync(file):
+    if unsynced and salts is not None and not sync.running() and not writer.shares_fsync:
         _start_sync(opened, salts, synced + _SYNC_FRAMES)
     if not long or (cp.task is not None and not cp.task.done()):
         return
@@ -218,9 +212,7 @@ def _checkpoint_file(
     return salts, max(pages, 0)
 
 
-def _checkpoint_and_end(
-    path: str, writer: sqlite3.Connection, lock: _WriteLock,
-) -> tuple[bytes | None, int]:
+def _checkpoint_and_end(path: str, writer: sqlite3.Connection) -> tuple[bytes | None, int]:
     """`_checkpoint_file`, then the end of the writer's empty transaction, in
     this same thread. The loop may have stopped: a synchronous program goes from
     one `run_until_complete(db.save())` to the next, and the save that started
@@ -230,7 +222,6 @@ def _checkpoint_and_end(
         return _checkpoint_file(path, writer)
     finally:
         _rollback_quietly(writer)
-        lock.baton.lend(lock)
 
 
 def _restart_wal(dbapi: sqlite3.Connection) -> bool:
@@ -272,15 +263,12 @@ async def _run_checkpoint(cp: _Checkpoints, file: _File) -> None:
     loop = asyncio.get_running_loop()
     try:
         async with lock:
-            pair = file.opened.engines
-            if pair is None:
+            if file.opened.reader is None:
                 return                  # closed meanwhile, and `close()` checkpoints
-            dbapi = pair[0].dbapi()
-            await _begin_immediate(
-                file, pair[0], dbapi, loop.time() + _WRITE_LOCK_TIMEOUT
-            )
+            dbapi = lock.writer().dbapi
+            await _begin_immediate(lock, dbapi, loop.time() + _WRITE_LOCK_TIMEOUT)
             try:
-                fut = _in_own_thread(_checkpoint_and_end, key, dbapi, lock)
+                fut = _in_own_thread(_checkpoint_and_end, key, dbapi)
             except BaseException:       # no thread to end the transaction
                 _rollback_quietly(dbapi)
                 raise

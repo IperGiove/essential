@@ -7,7 +7,6 @@ import os
 import weakref
 
 from .files import _files, _kept, _Opened
-from .locks import _Baton
 from .state import _db_state_guard, _loops, _open_in_the_parent
 from .turns import _TURNS, _detach, _open_turns, _turn_fds, _turn_fds_guard
 
@@ -38,13 +37,13 @@ def _forget_the_parents_connections() -> None:
         _kept.clear()
     for file in files:
         was = file.opened
-        if was.engines is not None:
+        if was.reader is not None:
             _open_in_the_parent.add(file.path)
         was.wal_fd.drop()               # the child's copy of the parent's
-        file.opened, file.baton, file.fsync_failed = _Opened(file.path), _Baton(), None
+        file.opened, file.fsync_failed = _Opened(file.path), None
         users, file.users = list(file.users), weakref.WeakSet()
         for db in users:
-            db._engines = None
+            db._reader = None
             db._schema_ready = False
 
 

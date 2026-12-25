@@ -3,11 +3,11 @@
 What programs import; the code is in `esuls._db`, a module for each concern, listed
 in its docstring. In short:
 
-  - Each file has one writer connection and a pool of readers, in WAL mode, shared by
-    every AsyncDB on it. They are synchronous: bounded work runs on the event loop, what
-    may read a whole table in a thread.
-  - Writers take turns: tasks and event loops of a process on a lock, processes in a
-    queue in the kernel. All of them wait on the event loop, up to 30 s.
+  - Each file has a pool of readers and, for each event loop, a connection that writes,
+    in WAL mode, shared by every AsyncDB on it. They are synchronous: bounded work runs
+    on the event loop, what may read a whole table in a thread.
+  - Writers take turns: the tasks of an event loop on a lock, event loops and processes
+    in a queue in the kernel. All of them wait on the event loop, up to 30 s.
   - Point reads and writes run statements compiled once per shape, on the sqlite3
     connection; writes that find the file busy are committed in groups.
   - The disk is waited for in threads: fsyncs, shared by the commits of the moment,

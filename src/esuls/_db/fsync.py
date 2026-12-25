@@ -140,16 +140,17 @@ class _FsyncRounds:
 
     On a thread of their own: in the loop's default pool a durable save()
     waited behind long reads, 15 s behind 24 unindexed finds."""
-    __slots__ = ("next", "task", "dir_synced", "thread")
+    __slots__ = ("next", "task", "dir_synced", "thread", "opened")
 
     def __init__(self) -> None:
         self.next: asyncio.Future | None = None
         self.task: asyncio.Task | None = None
         self.dir_synced = False
+        self.opened: _Opened | None = None
         self.thread = _WriterThread("esuls-fsync")
 
 
-def _durability_ticket(file: _File) -> asyncio.Future:
+def _durability_ticket(file: _File, writer: _Writer) -> asyncio.Future:
     """A future that completes once everything committed so far is on disk.
 
     Its round has not started yet, so it covers every commit that finished
@@ -161,7 +162,10 @@ def _durability_ticket(file: _File) -> asyncio.Future:
     if rounds.next is None:
         rounds.next = loop.create_future()
     ticket = rounds.next
-    _keep_wal_fd(file.opened)
+    # The file as it was opened for the commit, whose `close()` lets go of its -wal:
+    # another loop may have closed it since.
+    rounds.opened = writer.opened
+    _keep_wal_fd(writer.opened)
     if rounds.task is None:
         # Kept before the task starts: under `asyncio.eager_task_factory` it runs
         # at once up to its first await, and takes `rounds.next` with it.
@@ -185,8 +189,9 @@ async def _run_fsyncs(rounds: _FsyncRounds, file: _File) -> None:
     try:
         while rounds.next is not None:
             current, rounds.next = rounds.next, None
+            opened, failed = rounds.opened, file.fsync_failed
+            assert opened is not None                   # there is a ticket
             try:
-                opened, failed = file.opened, file.fsync_failed
                 if failed is None:
                     await rounds.thread.run(
                         functools.partial(_fsync_wal, opened, not rounds.dir_synced)
@@ -196,7 +201,8 @@ async def _run_fsyncs(rounds: _FsyncRounds, file: _File) -> None:
                     raise failed.with_traceback(None)       # it grew at every raise
             except Exception as e:
                 if isinstance(e, _FsyncFailed):
-                    file.fsync_failed = file.fsync_failed or e
+                    if not opened.shut:                 # else `close()` has seen to it
+                        file.fsync_failed = file.fsync_failed or e
                     error = _fsync_error(path, e)
                 else:
                     error = sa_exc.OperationalError(
@@ -224,9 +230,9 @@ async def _run_fsyncs(rounds: _FsyncRounds, file: _File) -> None:
 def _ticket_after_commit(file: _File, writer: _Writer) -> asyncio.Future | None:
     """Right after a commit on `writer`, still holding the write lock: what to
     wait for before telling the caller, or None when the COMMIT itself was
-    durable. Asked of the writer that committed: the file's engines may have been
-    replaced meanwhile."""
-    return _durability_ticket(file) if writer.shares_fsync else None
+    durable. Asked of the writer that committed: the file may have been closed and
+    opened again meanwhile."""
+    return _durability_ticket(file, writer) if writer.shares_fsync else None
 
 
 def _started(

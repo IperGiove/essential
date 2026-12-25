@@ -348,14 +348,14 @@ async def test_a_new_table_or_field_reads_inside_a_transaction(tmp_path):
 
 
 async def test_reads_after_a_first_use_inside_a_transaction(tmp_path, monkeypatch):
-    """Marked ready without engines: a read then raised TypeError."""
+    """Marked ready without a reader: a read then raised TypeError."""
     path = tmp_path / "x.db"
     rows, other = AsyncDB(path, "rows", _Row), AsyncDB(path, "coupon", _Coupon)
     await rows.count()
     for k in range(2):
         async with rows.transaction() as conn:
             await other.save(_Coupon(id=f"c{k}"), conn=conn, skip_errors=False)
-    assert other._engines is None
+    assert other._reader is None
     monkeypatch.setattr(db_cli._yielded, "t", time.monotonic())   # a step just given
     assert (await other.get_by_id("c0")).id == "c0"
     assert await other.count() == 2
@@ -399,8 +399,8 @@ async def test_close_does_not_leave_the_date_check_running(tmp_path):
     async with AsyncDB(path, "ev", _Stamp) as ev:
         await ev.count()
     await asyncio.sleep(0.2)
-    assert ev._file.opened.engines is None
-    assert ev._engines is None
+    assert ev._file.opened.reader is None
+    assert ev._reader is None
 
 
 async def test_a_migration_in_a_running_process_brings_the_index_back(tmp_path):
@@ -502,7 +502,7 @@ async def test_a_full_disk_fails_only_the_write_that_did_not_fit(tmp_path):
     """The whole group was told "no such savepoint", the disk's error hidden."""
     db = AsyncDB(tmp_path / "x.db", "rows", _Row)
     await db.save(_Row(id="seed"), skip_errors=False)
-    dbapi = db_cli._get_engines(db._file)[0].dbapi()
+    dbapi = db._file.here().lock.writer().dbapi
     pages = dbapi.execute("PRAGMA page_count").fetchone()[0]
     dbapi.execute(f"PRAGMA max_page_count={pages + 2}")
     release = asyncio.Event()
@@ -601,7 +601,7 @@ async def test_first_uses_on_two_files_do_not_wait_for_each_other(tmp_path):
         await db.close()
 
 
-async def test_the_baton_passes_on_from_a_loop_that_does_not_run(tmp_path):
+async def test_the_turn_passes_on_from_a_loop_that_does_not_run(tmp_path):
     """Handed to a stopped loop, it stayed there: every other loop's writes
     failed after 30 s with the file free."""
     path = tmp_path / "x.db"

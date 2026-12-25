@@ -21,7 +21,6 @@ import subprocess
 import sys
 import threading
 import time
-import types
 from dataclasses import dataclass, field
 
 import pytest
@@ -307,7 +306,7 @@ async def test_the_turn_ends_when_whoever_it_was_kept_for_is_cancelled(db, monke
     """Released with a writer waiting, so kept; and that writer never runs."""
     monkeypatch.setattr(db_cli, "_TURN_SECONDS", 60.0)
     lock = _lock(db)
-    writer, _ = db_cli._get_engines(db._file)
+    await db.count()
 
     async def _through_the_lock():
         return asyncio.create_task(lock.acquire())
@@ -326,7 +325,7 @@ async def test_the_turn_ends_when_whoever_it_was_kept_for_is_cancelled(db, monke
     saves: list = []
     for start in (_through_the_lock, _through_the_queue):
         await lock.acquire()
-        assert lock.turn.take(writer)
+        assert lock.turn.take()
         waiter = await start()
         await asyncio.sleep(0)
         lock.release()
@@ -339,7 +338,7 @@ async def test_the_turn_ends_when_whoever_it_was_kept_for_is_cancelled(db, monke
 
 # ─── only good manners ───────────────────────────────────────────────────
 
-async def test_a_turn_that_never_comes_does_not_stop_the_writes(db, other):
+async def test_a_turn_that_never_comes_does_not_stop_the_writes(db, other, monkeypatch):
     """A process stopped (SIGSTOP, a debugger) between two writes of its turn.
 
     The first write waits for the turn as long as it is patient; once the file
@@ -351,13 +350,17 @@ async def test_a_turn_that_never_comes_does_not_stop_the_writes(db, other):
     assert await db.save(_Row(name="x"), skip_errors=False)
     assert 0.015 < time.perf_counter() - t0 < 2
     assert _turn(db).gen.number == 1, "it still queues behind the one that does not run"
-    t1 = time.perf_counter()
+    # Counted, not timed: under FULL 20 fsyncs of a busy disk take as long as the waits.
+    waits, queue = [], db_cli._Turn.queue
+
+    def _queue(turn, *args):
+        waits.append(turn)
+        return queue(turn, *args)
+    monkeypatch.setattr(db_cli._Turn, "queue", _queue)
     for i in range(20):
         async with db.transaction() as conn:
             await db.save(_Row(name=f"y{i}"), conn=conn, skip_errors=False)
-    # Waiting for the turn again would cost 0.1 s each, 2 s in all. Half of
-    # that leaves room for FULL's 20 fsyncs on a slow disk (0.4 s at 20 ms).
-    assert time.perf_counter() - t1 < 1.0
+    assert not waits
     other.free_turn()
     # The place it gave up wakes, and lets go of the turn that came too late.
     await _until(other.take_turn)
@@ -527,9 +530,9 @@ async def test_the_others_moved_on_and_it_follows(db, other, monkeypatch):
     # In its turn of generation 1, it finds the file locked by one in 2.
     monkeypatch.setattr(db_cli, "_TURN_SECONDS", 60.0)
     gen2 = _generation(2)
-    lock, (writer, _) = _lock(db), db_cli._get_engines(db._file)
+    lock = _lock(db)
     async with lock:
-        assert lock.turn.take(writer) and lock.turn.gen.number == 1
+        assert lock.turn.take() and lock.turn.gen.number == 1
     holder = sqlite3.connect(db.db_path, isolation_level=None, check_same_thread=False)
     holder.execute("BEGIN IMMEDIATE")
     other._lock(db_cli._OFD_SETLK, gen2.take_turn)
@@ -788,41 +791,6 @@ def _ends(call) -> bool:
     thread.start()
     thread.join(5)
     return not thread.is_alive()
-
-
-def _a_lock():
-    """All the baton knows of a `_WriteLock`."""
-    return types.SimpleNamespace(loop=asyncio.get_running_loop())
-
-
-async def test_a_destroyed_wait_for_the_baton_does_not_stop_its_thread():
-    """The thread waited for ever for the lock it had, and with it all the
-    writes of the process."""
-    baton, holder, waiting = db_cli._Baton(), _a_lock(), _a_lock()
-    assert baton.try_take(holder)
-    wait = baton.take(waiting, 30)
-    wait.send(None)                     # in the queue, asleep
-
-    def collected():
-        with baton._mutex:
-            wait.close()
-
-    assert _ends(collected)
-    assert not baton._waiting
-    baton.give(holder)
-    assert baton.try_take(holder)
-
-
-async def test_a_destroyed_holder_of_the_baton_does_not_stop_its_thread():
-    baton, holder = db_cli._Baton(), _a_lock()
-    assert baton.try_take(holder)
-
-    def collected():
-        with baton._mutex:
-            baton.give(holder)
-
-    assert _ends(collected)
-    assert baton.try_take(_a_lock())
 
 
 async def test_a_destroyed_wait_for_the_turn_lets_its_descriptor_go(db, other):

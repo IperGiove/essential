@@ -10,7 +10,7 @@ from time import monotonic
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from .checkpoints import _after_commit
-from .connections import _WRITE_LOCK_TIMEOUT, _begin, _get_engines, _rollback_quietly, _Writer
+from .connections import _WRITE_LOCK_TIMEOUT, _begin, _rollback_quietly, _Writer
 from .errors import _in_transaction, _is_sqlite_busy, _is_stale_connection, _wrap_db_error
 from .fsync import _commits_off_loop, _durability_ticket, _note_write_time, _timed
 from .locks import _locked_out, _open_write, _WriteLock
@@ -41,35 +41,25 @@ _NOT_NOW = object()
 def _try_inline_write(lock: _WriteLock, stmt: _FastStmt, params: tuple) -> Any:
     """The uncontended point write: BEGIN, the statement, COMMIT, right here.
 
-    The caller has checked that nothing in this process holds or awaits the write
+    The caller has checked that nothing in this loop holds or awaits the write
     lock, and nothing below awaits, so nothing can interleave. Returns the rowcount,
-    or `_NOT_NOW` when the write has to queue: another process holds the lock or
-    waits for its turn, or the write is durable, and in the queue it shares its
+    or `_NOT_NOW` when the write has to queue: another loop or process holds the file
+    or waits for its turn, or the write is durable, and in the queue it shares its
     COMMIT with others.
     """
-    file = lock.file
-    writer, _ = _get_engines(file)
-    if writer.durable or _commits_off_loop(file):
+    file, writer, turn = lock.file, lock.writer(), lock.turn
+    if writer.durable or _commits_off_loop(file) or not turn.take():
         return _NOT_NOW
-    dbapi = writer.dbapi()
-    if not lock.baton.try_take(lock):  # another event loop is writing
-        return _NOT_NOW
+    t0 = monotonic()
     try:
-        if not lock.turn.take(writer):
-            return _NOT_NOW
-        t0 = monotonic()
-        try:
-            return _inline_write(file, writer, dbapi, stmt, params)
-        finally:
-            lock.turn.end()
-            _note_write_time(file, monotonic() - t0)
+        return _inline_write(file, writer, stmt, params)
     finally:
-        lock.baton.give(lock)
+        turn.end()
+        _note_write_time(file, monotonic() - t0)
 
 
-def _inline_write(
-    file: _File, writer: _Writer, dbapi: sqlite3.Connection, stmt: _FastStmt, params: tuple,
-) -> Any:
+def _inline_write(file: _File, writer: _Writer, stmt: _FastStmt, params: tuple) -> Any:
+    dbapi = writer.dbapi
     what = "BEGIN IMMEDIATE"
     try:
         try:
@@ -87,15 +77,14 @@ def _inline_write(
             if isinstance(e, sqlite3.OperationalError) and _is_sqlite_busy(e):
                 return _NOT_NOW
             if isinstance(e, sqlite3.ProgrammingError) and _is_stale_connection(e):
-                writer.forget_dbapi()
-                return _NOT_NOW
+                return _NOT_NOW         # `_open_write` opens another
         _rollback_quietly(dbapi)
         raise _wrap_db_error(
             e, what, params if what is stmt.sql else None, stmt.dialect) from e
     except BaseException:               # Ctrl-C
         _rollback_quietly(dbapi)
         raise
-    _after_commit(file, dbapi)
+    _after_commit(file, writer)
     return rowcount
 
 
@@ -284,7 +273,7 @@ async def _drain_writes(queue: _WriteQueue, lock: _WriteLock) -> None:
     batch: list[_Queued] = []
     try:
         while queue.pending:
-            if lock.locked() or lock.waiting or lock.baton.taken_by_another(lock):
+            if lock.locked() or lock.waiting:
                 _expire_at_deadline(queue, loop)
             async with lock:
                 queue.stop_timer()
@@ -315,11 +304,11 @@ async def _drain_writes(queue: _WriteQueue, lock: _WriteLock) -> None:
                     queue.put_back([item for item, ran in zip(batch, done) if not ran])
                     batch = list(itertools.compress(batch, done))
                     outcomes = list(itertools.compress(outcomes, done))
-                _after_commit(file, dbapi)
+                _after_commit(file, writer)
                 if writer.shares_fsync:
                     # Committed, not yet durable: the callers hear back after the
                     # fsync, while this loop already commits the next group.
-                    _durability_ticket(file).add_done_callback(
+                    _durability_ticket(file, writer).add_done_callback(
                         functools.partial(_settle_when_durable, batch, outcomes)
                     )
                 else:

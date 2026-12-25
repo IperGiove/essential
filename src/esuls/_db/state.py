@@ -6,38 +6,38 @@ import contextvars
 import functools
 import threading
 import weakref
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from typing import TYPE_CHECKING
-
-from .threads import _wait_for_threads_of, _when_the_loop_ends
 
 if TYPE_CHECKING:
     from .files import _File, _InLoop
 
 
-# ─── the engines are synchronous ─────────────────────────────────────────
+# ─── the connections are synchronous ─────────────────────────────────────
 #
 # A point SELECT on a warm page cache takes 4 µs. Through an async driver it took 247: a
 # trip to a thread and back, and SQLAlchemy's greenlets, to keep the loop free during a
 # wait that does not exist.
 #
-# So the engines are SQLAlchemy's synchronous ones, and bounded work (by a primary key, an
-# index, a LIMIT) runs inline, on the loop. What can touch a whole table goes to a
-# thread: see `_Reading._bounded`.
+# So they are SQLAlchemy's synchronous ones, and bounded work (by a primary key, an index,
+# a LIMIT) runs inline, on the loop. What can touch a whole table goes to a thread: see
+# `_Reading._bounded`.
 #
-# The engines are the process's. An `asyncio.Lock` belongs to a loop, so the write locks
-# are one per loop.
+# The readers' engine is the process's. A connection that writes is an event loop's, and
+# so is its lock.
 
-_db_state_guard = threading.Lock()
+# Reentrant: under it the garbage collector may destroy a task left halfway through a
+# write, whose clean-up closes the connection it was using (`_Writer.close`).
+_db_state_guard = threading.RLock()
 
 
 class _Loop:
-    """What the process keeps of an event loop, until it ends (`_forget_loop`)."""
+    """What the process keeps of an event loop, until it ends (`_forget`)."""
     __slots__ = ("files", "end")
 
     def __init__(self) -> None:
         self.files: dict[_File, _InLoop] = {}         # `_File.here`
-        self.end: AsyncGenerator | None = None       # runs when the loop ends
+        self.end: AsyncGenerator | None = None       # `_when_the_generators_end`
 
 
 _loops: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _Loop] = (
@@ -53,33 +53,54 @@ def _this_loop() -> _Loop:
         if this is not None:
             return this
         this = _loops[loop] = _Loop()
-        # Loops closed without `shutdown_asyncgens()` (`run_until_complete`
-        # then `close()`) never ran `_forget_loop`: 200 of them kept 600
-        # descriptors.
-        closed = [old for old in _loops if old is not loop and old.is_closed()]
-    for old in closed:
-        _forget_loop(weakref.ref(old))
+    _forget_closed_loops()
     # Outside the guard: starting the generator calls the loop's hook.
-    this.end = _when_the_loop_ends(functools.partial(_forget_loop, weakref.ref(loop)))
+    this.end = _when_the_generators_end(functools.partial(_rest, weakref.ref(loop)))
     with contextlib.suppress(StopIteration):
         this.end.asend(None).send(None)         # up to its `yield`
     return this
 
 
-def _forget_loop(ref: weakref.ref) -> None:
-    """When a loop ends: give back what it keeps of each file, its shared read
-    connection above all. What is kept refers to the loop, through its locks and
-    futures: the weak key alone never lets go of it.
+async def _when_the_generators_end(call: Callable[[], None]) -> AsyncGenerator[None]:
+    """Started once and left there: `loop.shutdown_asyncgens()` closes the async
+    generators still open, in `asyncio.run()` after the last of its tasks."""
+    try:
+        yield
+    finally:
+        call()
 
-    It waits for what a loop closed at once left at work in a thread: a checkpoint, a
-    batch."""
+
+# A loop has ended when it is closed, not before: after `shutdown_asyncgens()` its tasks
+# may still run, in `asyncio.run()` those that another's clean-up has started. Taken for
+# the end, it closed the connection a thread was writing a batch on.
+
+def _rest(ref: weakref.ref) -> None:
+    """The loop is about to end: give back what it keeps of the files, if nobody uses it.
+    What is in use, `_forget_closed_loops` will find."""
     loop = ref()
     if loop is None:
         return
     with _db_state_guard:
+        this = _loops.get(loop)
+    if this is not None and not any(here.in_use() for here in this.files.values()):
+        _forget(loop)
+
+
+def _forget_closed_loops() -> None:
+    """Give back what the loops closed since keep: 200 of them kept 600 descriptors, and
+    one closed in the middle of a write the file locked."""
+    with _db_state_guard:
+        closed = [loop for loop in _loops if loop.is_closed()]
+    for loop in closed:
+        _forget(loop)
+
+
+def _forget(loop: asyncio.AbstractEventLoop) -> None:
+    """What is kept refers to the loop, through its locks and futures: the weak key alone
+    never lets go of it."""
+    with _db_state_guard:
         this = _loops.pop(loop, None)
     if this is not None:
-        _wait_for_threads_of(loop)
         for here in list(this.files.values()):
             here.end()
 

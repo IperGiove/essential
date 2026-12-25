@@ -274,7 +274,7 @@ async def test_already_applied_migrations_are_skipped(tmp_path):
 
     db2 = AsyncDB(db_path, "items", _Row)
     try:
-        # Just opening + reading something forces _ensure_engines + migration
+        # Just opening + reading something forces _ensure_open + migration
         # check. The mutated v1 must NOT be re-executed.
         assert await db2.count() == 1
     finally:
@@ -308,7 +308,7 @@ async def test_failing_migration_rolls_back(tmp_path):
     db2 = AsyncDB(db_path, "items", _Row)
     try:
         with pytest.raises(RuntimeError, match="boom"):
-            await db2.count()  # forces _ensure_engines → migrations → failure
+            await db2.count()  # forces _ensure_open → migrations → failure
     finally:
         try:
             await db2.close()
