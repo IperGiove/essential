@@ -155,8 +155,9 @@ class _Writing(_Reading[SchemaType]):
 
     def _moves(self) -> _Moves:
         if self._last_moves.stale:
-            self._last_moves = _moves(self._shared_read_dbapi(_open_reader(self._file)),
-                                      self._file, self.table_name)
+            self._last_moves = self._on_hot(
+                _open_reader(self._file),
+                lambda dbapi: _moves(dbapi, self._file, self.table_name))
         return self._last_moves
 
     def _is_long_delete(self, record_id: Any, conn: ConnLike | None = None) -> bool:
@@ -166,12 +167,14 @@ class _Writing(_Reading[SchemaType]):
             return False
         if not moves.probes:
             return True
-        if conn is None:
-            dbapi = self._shared_read_dbapi(_open_reader(self._file))
-        else:                           # which sees what the block has written
-            dbapi = getattr(conn, "_dbapi", None) or _dbapi_of(_raw_conn(conn))
         stmt = self._fast_delete(self._dialect())
-        return moves.by_delete(dbapi, lambda: stmt.bind({_PK_BIND: record_id}))
+
+        def _probe(dbapi: sqlite3.Connection) -> bool:
+            return moves.by_delete(dbapi, lambda: stmt.bind({_PK_BIND: record_id}))
+        if conn is None:
+            return self._on_hot(_open_reader(self._file), _probe)
+        # On the block's own, which sees what it has written.
+        return _probe(getattr(conn, "_dbapi", None) or _dbapi_of(_raw_conn(conn)))
 
     def _is_long_update(self, values: Iterable[str]) -> bool:
         """Whether changing these columns may change many rows of other tables."""

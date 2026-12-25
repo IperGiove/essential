@@ -115,7 +115,8 @@ async def test_the_writer_s_marks_do_not_outlive_a_transaction(tmp_path):
 
 
 def test_a_loop_keeps_nothing_of_a_file_closed_in_another(tmp_path):
-    """Its lock and its read connection stayed, and with them the file."""
+    """Its connections go at once. What is left is the loop's own to drop: done from
+    another thread, a block found itself with another lock halfway through."""
     db = AsyncDB(tmp_path / "x.db", "rows", _Row)
     loop = asyncio.new_event_loop()
     thread = threading.Thread(target=loop.run_forever)
@@ -124,16 +125,25 @@ def test_a_loop_keeps_nothing_of_a_file_closed_in_another(tmp_path):
     def _there(coro):
         return asyncio.run_coroutine_threadsafe(coro, loop).result(10)
 
+    async def _kept_of():
+        return dict(db_cli._this_loop().files)
+
     async def _kept():
-        return list(db_cli._this_loop().files)
+        return list(await _kept_of())
 
     try:
         assert _there(db.save(_Row(id="1"), skip_errors=False))
         assert _there(db.get_by_id("1")) and _there(_kept()) == [db._file]
+        (here,) = _there(_kept_of()).values()
         asyncio.run(db.close())
-        assert _there(_kept()) == []
+        assert here.read_conn is None and here.lock._writer is None
+        assert here.lock.turn.fd is None
         assert _there(db.get_by_id("1")).id == "1"          # and it opens again
-        _there(db.close())
+        asyncio.run(db.close())
+        other = AsyncDB(tmp_path / "y.db", "rows", _Row)
+        assert _there(other.count()) == 0
+        assert _there(_kept()) == [other._file]
+        _there(other.close())
     finally:
         loop.call_soon_threadsafe(loop.stop)
         thread.join()

@@ -443,21 +443,22 @@ class _Turn:
         return True
 
     def _arrived(self, lock: _WriteLock, place: _Place) -> None:
-        with place.mutex:
-            place.answered.set()
-            fd = None
-            if place.got and not place.dropped and not self.held:
-                fd, place.fd = place.fd, None
-            else:
-                place.close()
-        if self.place is place:
-            self.place = None
-            self.missed = fd is None
-        if fd is not None:
-            self.held, self.holder, self.since = True, fd, monotonic()
-            self.passed = 0
-            self._free = place.gen.free_turn
-            self._let_go = weakref.finalize(self, _close_turn_fd, fd)
+        with lock.mutex:
+            with place.mutex:
+                place.answered.set()
+                fd = None
+                if place.got and not place.dropped and not self.held:
+                    fd, place.fd = place.fd, None
+                else:
+                    place.close()
+            if self.place is place:
+                self.place = None
+                self.missed = fd is None
+            if fd is not None:
+                self.held, self.holder, self.since = True, fd, monotonic()
+                self.passed = 0
+                self._free = place.gen.free_turn
+                self._let_go = weakref.finalize(self, _close_turn_fd, fd)
         _wake(place.future)
         lock.settle()                   # whoever wanted it may have given up
 

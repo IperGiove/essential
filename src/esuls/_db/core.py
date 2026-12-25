@@ -15,7 +15,7 @@ from .block import _READ_KEYWORDS
 from .common import _validate_identifier
 from .connections import _SYNCHRONOUS_MODES, _declare_synchronous
 from .decimals import _DecimalDecorator
-from .files import _file_at
+from .files import _file_at, _HotRead
 from .models import SchemaType
 from .moves import _UNKNOWN_MOVES
 from .statements import _FastRead, _FastStmt
@@ -208,8 +208,7 @@ class _Core(Generic[SchemaType]):
         self._find_plans: dict[tuple, Any] = {}
         self._by_id: _FastRead | None = None
         self._pk_target: tuple[str, ...] | None = None
-        # (loop, connection, sqlite3 connection) of the loop's shared reader.
-        self._hot_read: tuple | None = None
+        self._hot_read: _HotRead | None = None
         # Enum columns, and how a value written to them is checked.
         self._enum_columns: dict[str, Callable[[Any], Any]] = {
             c.name: c.type.coerce for c in self._table.columns

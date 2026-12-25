@@ -98,7 +98,7 @@ class _WriteBlock(contextlib.AbstractAsyncContextManager[_AwaitableConn]):
         await here.lock.acquire_from_block()
         try:
             here.owner = asyncio.current_task()
-            writer, dbapi = await _open_write(file, deadline)
+            writer, dbapi = await _open_write(here.lock, deadline)
             self.conn = _TransactionConn(writer, dbapi, file.path, here.lock.thread)
         except BaseException as e:
             self._let_go(e)
@@ -139,6 +139,8 @@ class _WriteBlock(contextlib.AbstractAsyncContextManager[_AwaitableConn]):
         await _until_durable(ticket)
 
     async def _undo(self, error: BaseException) -> None:
+        if isinstance(error, GeneratorExit) and self.conn.busy:
+            return                      # destroyed with its loop: nothing to wait for
         if await self.conn.undo() and not isinstance(error, asyncio.CancelledError):
             raise asyncio.CancelledError() from error
 

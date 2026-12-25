@@ -47,19 +47,20 @@ def _try_inline_write(lock: _WriteLock, stmt: _FastStmt, params: tuple) -> Any:
     or waits for its turn, or the write is durable, and in the queue it shares its
     COMMIT with others.
     """
-    file, writer, turn = lock.file, lock.writer(), lock.turn
-    in_a_series = turn.held
-    if writer.durable or _commits_off_loop(file) or not turn.take():
-        return _NOT_NOW
-    t0 = monotonic()
-    try:
-        return _inline_write(file, writer, stmt, params)
-    finally:
-        if in_a_series:
-            lock.settle()               # others wait: not after each write
-        else:
-            turn.end()
-        _note_write_time(file, monotonic() - t0)
+    with lock.mutex:
+        file, writer, turn = lock.file, lock.writer(), lock.turn
+        in_a_series = turn.held
+        if writer.durable or _commits_off_loop(file) or not turn.take():
+            return _NOT_NOW
+        t0 = monotonic()
+        try:
+            return _inline_write(file, writer, stmt, params)
+        finally:
+            if in_a_series:
+                lock.settle()           # others wait: not after each write
+            else:
+                turn.end()
+            _note_write_time(file, monotonic() - t0)
 
 
 def _inline_write(file: _File, writer: _Writer, stmt: _FastStmt, params: tuple) -> Any:
@@ -289,7 +290,7 @@ async def _drain_writes(queue: _WriteQueue, lock: _WriteLock) -> None:
                     # Until the first deadline: with the last, the oldest write
                     # waited up to twice its 30 s.
                     writer, dbapi = await _open_write(
-                        file, min(item.deadline for item in batch)
+                        lock, min(item.deadline for item in batch)
                     )
                 except Exception as e:
                     _fail_group(queue, batch, e, loop.time())

@@ -145,7 +145,8 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
         migrations = _discover_migrations(self.migrations_dir)
         if not migrations:
             return False
-        dbapi = self._file.here().lock.writer().dbapi
+        lock = self._file.here().lock
+        dbapi = lock.writer().dbapi
         if dbapi.execute("PRAGMA user_version").fetchone()[0] >= migrations[-1].version:
             return False
         if dbapi.execute(
@@ -156,7 +157,7 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
         off = dbapi
         off.execute("PRAGMA foreign_keys=OFF")
         try:
-            async with _TransactionToTakeOver(self._file, deadline) as (writer, dbapi):
+            async with _TransactionToTakeOver(lock, deadline) as (writer, dbapi):
                 with _guarded(dbapi), writer.engine.begin() as conn:
                     if conn.execute(text("PRAGMA foreign_keys")).scalar():
                         raise RuntimeError("foreign keys still on: migrations not run")
@@ -223,7 +224,8 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
         return bool(applied)
 
     async def _init_schema_in_own_transaction(self, deadline: float) -> None:
-        async with _TransactionToTakeOver(self._file, deadline) as (writer, dbapi):
+        lock = self._file.here().lock
+        async with _TransactionToTakeOver(lock, deadline) as (writer, dbapi):
             with _guarded(dbapi), writer.connect() as own_conn:
                 trans = own_conn.begin()
                 try:

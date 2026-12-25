@@ -111,8 +111,6 @@ class _Writer:
             self.dbapi.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
         finally:
             proxied.close()             # StaticPool keeps the connection open
-        with _db_state_guard:
-            opened.writers.add(self)
 
     def connect(self) -> Connection:
         return self.engine.connect()
@@ -143,6 +141,21 @@ class _Writer:
             self.opened.writers.discard(self)
             if not self.opened.writers:
                 self.opened.no_writers.notify_all()
+
+
+def _writer_of(file: _File) -> _Writer:
+    """For an event loop that has none: one that an ended loop left, or a new one."""
+    while True:
+        opened = _open(file)
+        with _db_state_guard:
+            if opened.spare and not opened.shut:
+                return opened.spare.pop()
+        writer = _Writer(opened)
+        with _db_state_guard:
+            if not opened.shut:
+                opened.writers.add(writer)      # for its `close()` to wait for
+                return writer
+        writer.close()                  # closed by another loop meanwhile
 
 
 def _dbapi_of(conn: Connection) -> sqlite3.Connection:

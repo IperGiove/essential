@@ -134,7 +134,7 @@ class _Lifecycle(_Schema[SchemaType]):
             file.let_go()
         finally:
             lock.release()
-        if not here.in_use():
+        if here.holds_nothing():
             _this_loop().files.pop(file, None)
 
     async def _dispose(self, was: _Opened, reader: Engine) -> bool:
@@ -235,7 +235,7 @@ class _Lifecycle(_Schema[SchemaType]):
         try:
             if mode != "PASSIVE":
                 return await _own_thread_to_the_end(_run)
-            _, dbapi = await _open_write(self._file, deadline)
+            _, dbapi = await _open_write(lock, deadline)
             try:
                 return await _own_thread_to_the_end(_run)
             finally:

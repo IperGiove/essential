@@ -370,10 +370,13 @@ print(await db.list_migrations())
   clean fd release. Skipping it keeps the file's connections open until the
   process exits (a `ResourceWarning` then, with warnings enabled); the
   process never hangs on a missing close. What the process keeps for a
-  file goes once no AsyncDB object of it is left and it is closed. The connections belong to the FILE:
-  closing one AsyncDB while others on the same file are in use leaves them
-  open, and the last one to close waits for the writes in flight, then closes
-  them.
+  file goes once no AsyncDB object of it is left and it is closed. The
+  connections belong to the FILE: closing one AsyncDB while others on the same
+  file are in use leaves them open, and the last one to close waits for the
+  writes in flight, then closes them. Any event loop may close it: what the
+  others keep of the file is closed too, and a loop that is inside a write is
+  waited for, up to 30 s. A write that another loop starts, or has queued,
+  meanwhile opens the file again: close once more after it.
 
 ### HTTP Request Client
 

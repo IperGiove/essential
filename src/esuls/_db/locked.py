@@ -89,7 +89,7 @@ class _LockedWrites(_Core[SchemaType]):
         used: list = []
 
         async def _attempt() -> T:
-            async with _TransactionToTakeOver(self._file, deadline) as (writer, dbapi):
+            async with _TransactionToTakeOver(lock, deadline) as (writer, dbapi):
                 def _run() -> T:
                     with _guarded(dbapi), writer.connect() as conn:
                         trans = conn.begin()

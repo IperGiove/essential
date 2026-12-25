@@ -17,6 +17,7 @@ from sqlalchemy.types import NullType, TypeEngine
 
 from .connections import _dbapi_of
 from .decimals import _decimal_ordered, _DecimalDecorator
+from .files import _HotRead
 from .filters import _Filters
 from .models import SchemaType
 from .statements import _FastRead, _remember
@@ -165,19 +166,21 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
         # One connection per file and loop: a checkout from the pool costs more than
         # the query (76 µs against 44). Safe because a bounded read has no `await`
         # inside: nothing else of the loop can use the connection meanwhile.
-        conn = self._loop_read_conn(reader)
-        try:
-            result = fn(conn)
-        except BaseException:
-            # Whatever failed: the read transaction the query began may still be open,
-            # and later reads would see its snapshot for good.
-            self._file.here().drop_read_conn()
-            raise
-        # Ends the read transaction the `begin` listener opened, AUTOCOMMIT or not.
-        # Left open, every later read would see this snapshot, and no checkpoint could
-        # go past it.
-        conn.rollback()
-        return result
+        here = self._file.here()
+        with here.lock.mutex:
+            conn = self._loop_read_conn(reader)
+            try:
+                result = fn(conn)
+            except BaseException:
+                # Whatever failed: the read transaction the query began may still be open,
+                # and later reads would see its snapshot for good.
+                here.drop_read_conn()
+                raise
+            # Ends the read transaction the `begin` listener opened, AUTOCOMMIT or not.
+            # Left open, every later read would see this snapshot, and no checkpoint could
+            # go past it.
+            conn.rollback()
+            return result
 
     def _loop_read_conn(self, reader: Engine) -> Connection:
         """This loop's shared read connection, opened on first use."""
@@ -193,19 +196,26 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
             here.read_conn = conn
         return conn
 
-    def _shared_read_dbapi(self, reader: Engine) -> sqlite3.Connection:
-        """The sqlite3 connection of this loop's shared reader, without the
-        per-loop registry and SQLAlchemy's properties at every read."""
+    def _on_hot[T](self, reader: Engine, read: Callable[..., T], *args: Any) -> T:
+        """`read(connection, *args)` on this loop's shared connection, without the
+        per-loop registry at every read."""
         loop = asyncio.get_running_loop()
-        hot = self._hot_read
-        if (hot is not None and hot[0]() is loop and not hot[1].closed
-                and hot[1].engine is reader):
-            return hot[2]
-        conn = self._loop_read_conn(reader)
-        dbapi = _dbapi_of(conn)
-        # The loop by a weak reference: an ended loop must go.
-        self._hot_read = (weakref.ref(loop), conn, dbapi)
-        return dbapi
+        while True:
+            hot = self._hot_read
+            if hot is None or hot.loop() is not loop:
+                mutex = self._file.here().lock.mutex
+                with mutex:
+                    conn = self._loop_read_conn(reader)
+                    hot = self._hot_read = _HotRead(
+                        weakref.ref(loop), mutex, conn, _dbapi_of(conn))
+            with hot.mutex:
+                if hot.conn.engine is reader and not hot.conn.closed:
+                    try:
+                        return read(hot.dbapi, *args)
+                    except (sa_exc.SQLAlchemyError, sqlite3.Error):
+                        self._file.here().drop_read_conn()
+                        raise
+            self._hot_read = None       # another loop has closed the file since
 
     def _fast_read_rows[T](
         self, reader: Engine, query: _FastRead, values: dict[str, Any], make: Callable[..., T],
@@ -217,12 +227,7 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
             conn = self._pending_tx()
         if conn is not None:
             return query.rows(_dbapi_of(conn), values, make)
-        dbapi = self._shared_read_dbapi(reader)
-        try:
-            return query.rows(dbapi, values, make)
-        except sa_exc.SQLAlchemyError:
-            self._file.here().drop_read_conn()
-            raise
+        return self._on_hot(reader, query.rows, values, make)
 
     def _ready_reader(self) -> Engine | None:
         """The reader, when `_ensure_open` would have nothing to do but give it:

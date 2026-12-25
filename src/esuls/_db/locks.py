@@ -4,6 +4,7 @@ import asyncio
 import collections
 import contextvars
 import sqlite3
+import threading
 from collections.abc import Callable
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal
@@ -14,15 +15,15 @@ from .connections import (
     _BUSY_DELAYS,
     _WRITE_LOCK_TIMEOUT,
     _begin,
-    _open,
     _rollback_quietly,
     _Writer,
+    _writer_of,
     _WriterConnection,
 )
 from .errors import _in_transaction, _is_sqlite_busy, _is_stale_connection, _wrap_db_error
 from .fsync import _timed_fsync
-from .state import _db_state_guard, _forget_closed_loops, _migrating
-from .threads import _own_thread_to_the_end, _start_thread, _wait_for_threads_of, _WriterThread
+from .state import _forget_closed_loops, _migrating
+from .threads import _own_thread_to_the_end, _WriterThread
 from .turns import _AGAIN, _WAIT, _Turn
 
 if TYPE_CHECKING:
@@ -81,20 +82,25 @@ class _WriteLock(asyncio.Lock):
         self.pending: collections.deque = collections.deque()     # `_WriteQueue`'s
         self.thread = _WriterThread()
         self._writer: _Writer | None = None
+        # Held by the loop while it uses a connection without the lock, to read or for a
+        # point write, and by whoever closes them from another thread: the `close()` of
+        # another loop, while this one goes on or is stopped. A connection closed in the
+        # middle of a statement crashes the process. Reentrant: `settle()` is called
+        # under it.
+        self.mutex = threading.RLock()
+
+    @property
+    def connected(self) -> bool:
+        return self._writer is not None
 
     def writer(self) -> _Writer:
-        """The loop's connection for writing, opened if need be: one that an ended loop
-        left, if there is. For whoever holds the lock, or awaits nothing while it is
-        free."""
-        writer = self._writer
-        if writer is not None and writer.opened is self.file.opened:
-            return writer
-        self._let_go()                  # another loop has closed the file since
-        opened = _open(self.file)
-        with _db_state_guard:
-            spare = opened.spare.pop() if opened.spare else None
-        self._writer = spare or _Writer(opened)
-        return self._writer
+        """The loop's connection for writing, opened if need be. For whoever holds the
+        lock, or `mutex` while nobody does."""
+        with self.mutex:
+            if self._writer is None or self._writer.opened.shut:
+                self._let_go()
+                self._writer = _writer_of(self.file)
+            return self._writer
 
     def _let_go(self) -> None:
         self.turn.drop()
@@ -105,26 +111,26 @@ class _WriteLock(asyncio.Lock):
             writer.close()
 
     def close(self) -> None:
-        """Let go of the file; the next write opens it again. Under the lock, or while
-        nobody holds it."""
-        self.thread.stop()              # idle: its jobs run under the lock
-        self._let_go()
+        """Let go of the file; the next write opens it again. Under the lock, or once
+        the loop has ended."""
+        with self.mutex:
+            self.thread.stop()          # idle: its jobs run under the lock
+            self._let_go()
 
-    def end(self) -> None:
-        """The loop has ended, or is about to with nobody writing."""
-        if self.locked():
-            # A thread may still be at it, and is waited for in another: this one may be
-            # an event loop's.
-            _start_thread(self._end_halfway)
-            return
-        self.thread.stop()
-        if self._writer is not None and self._writer.leave_to_the_next():
-            self._writer = None
-        self._let_go()
+    def close_if_shut(self) -> None:
+        """From any thread, after another loop has closed the file. Whoever is writing
+        does it at the end (`release`)."""
+        with self.mutex:
+            if self._writer is not None and self._writer.opened.shut and not self.locked():
+                self.close()
 
-    def _end_halfway(self) -> None:
-        _wait_for_threads_of(self.loop)
-        self.close()
+    def leave_to_the_next(self) -> None:
+        """The loop has ended, or is about to, with nobody writing."""
+        with self.mutex:
+            self.thread.stop()
+            if self._writer is not None and self._writer.leave_to_the_next():
+                self._writer = None
+            self._let_go()
 
     async def acquire(self) -> Literal[True]:
         if self.locked() or monotonic() - self._released < _IN_A_ROW:
@@ -153,13 +159,10 @@ class _WriteLock(asyncio.Lock):
 
     def release(self) -> None:
         if self.loop.is_closed():
-            # The garbage collector has destroyed the task that was writing.
-            self.close()
-            return
+            return                      # a task destroyed after it: see `_InLoop.end`
         super().release()
         self._released = monotonic()
-        if self._writer is not None and self._writer.opened is not self.file.opened:
-            self._let_go()              # another loop has closed the file, and waits
+        self.close_if_shut()            # another loop has closed the file, and waits
         self.settle()
 
     def settle(self) -> None:
@@ -169,37 +172,38 @@ class _WriteLock(asyncio.Lock):
         enough for a task that yields with `sleep(0)`. Not where writes come one at
         a time: the loop may not run again for long, and the others would wait.
         """
-        if self.locked() or self.loop.is_closed():
-            return
-        if not self.turn.held:
-            if (self.turn.place is not None
-                    and not (self.waiting or self.pending or self._series)):
-                # Written without the turn (`got_past`), or given up. The place
-                # is for nobody, and the turn would come to a loop that may
-                # not be running.
-                self.turn.drop()
-            return
-        if self.turn.expired():
-            self.turn.end()
-        elif not (self.waiting or self.pending):
-            if not self._series:
-                self.turn.end()
+        with self.mutex:
+            if self.locked() or self.loop.is_closed():
                 return
-            self._idle_steps = 0
-            if not self._lingering:
-                self._lingering = True
-                asyncio.get_running_loop().call_soon(self._linger)
+            if not self.turn.held:
+                if (self.turn.place is not None
+                        and not (self.waiting or self.pending or self._series)):
+                    # Written without the turn (`got_past`), or given up. The place
+                    # is for nobody, and the turn would come to a loop that may
+                    # not be running.
+                    self.turn.drop()
+            elif self.turn.expired():
+                self.turn.end()
+            elif not (self.waiting or self.pending):
+                if not self._series:
+                    self.turn.end()
+                    return
+                self._idle_steps = 0
+                if not self._lingering:
+                    self._lingering = True
+                    self.loop.call_soon(self._linger)
 
     def _linger(self) -> None:
-        self._lingering = False
-        if self.locked() or self.waiting or self.pending:
-            return                      # their `release()` settles it
-        self._idle_steps += 1
-        if self._idle_steps < 2:
-            self._lingering = True
-            asyncio.get_running_loop().call_soon(self._linger)
-        else:
-            self.turn.end()
+        with self.mutex:
+            self._lingering = False
+            if self.locked() or self.waiting or self.pending:
+                return                  # their `release()` settles it
+            self._idle_steps += 1
+            if self._idle_steps < 2:
+                self._lingering = True
+                self.loop.call_soon(self._linger)
+            else:
+                self.turn.end()
 
 
 def _locked_out(where: str = "") -> sa_exc.OperationalError:
@@ -343,10 +347,11 @@ async def _ensure_wal(file: _File) -> None:
     opened.in_wal = True
 
 
-async def _open_write(file: _File, deadline: float) -> tuple[_Writer, _WriterConnection]:
+async def _open_write(
+    lock: _WriteLock, deadline: float,
+) -> tuple[_Writer, _WriterConnection]:
     """Take SQLite's write lock: this loop's writer, with its transaction open. The
-    caller holds the loop's own. Errors are SQLAlchemy's."""
-    lock = file.here().lock
+    caller holds `lock`. Errors are SQLAlchemy's."""
     for attempt in range(3):
         writer = lock.writer()
         try:
@@ -372,11 +377,11 @@ class _TransactionToTakeOver:
     generator under the task that is inside it, and rolled a batch back while a thread was
     writing it; the rows after that were committed one by one.
     """
-    def __init__(self, file: _File, deadline: float) -> None:
-        self.file, self.deadline = file, deadline
+    def __init__(self, lock: _WriteLock, deadline: float) -> None:
+        self.lock, self.deadline = lock, deadline
 
     async def __aenter__(self) -> tuple[_Writer, _WriterConnection]:
-        writer, self.dbapi = await _open_write(self.file, self.deadline)
+        writer, self.dbapi = await _open_write(self.lock, self.deadline)
         self.dbapi.begun = True
         return writer, self.dbapi
 

@@ -6,9 +6,11 @@ object: its `_File`. A connection that writes belongs to one event loop (`_Write
 import asyncio
 import contextlib
 import math
+import sqlite3
 import threading
 import weakref
-from typing import TYPE_CHECKING
+from time import monotonic
+from typing import TYPE_CHECKING, NamedTuple
 
 from loguru import logger
 from sqlalchemy import MetaData
@@ -18,7 +20,8 @@ from .checkpoints import _WalSync
 from .connections import _WRITE_LOCK_TIMEOUT
 from .fsync import _FsyncRounds, _WalFd
 from .locks import _WriteLock
-from .state import _db_state_guard, _forget_closed_loops, _Loop, _loops, _this_loop
+from .state import _db_state_guard, _forget_closed_loops, _loops, _this_loop
+from .threads import _start_thread, _wait_for_threads_of
 from .writes import _WriteQueue
 
 if TYPE_CHECKING:
@@ -105,17 +108,50 @@ class _InLoop:
         return (self.lock.locked() or self.lock.waiting > 0 or self.init_lock.locked()
                 or self.queue.task is not None or self.fsyncs.task is not None)
 
+    def holds_nothing(self) -> bool:
+        """Whether the loop can forget it: what it keeps open, only this one closes."""
+        return self.read_conn is None and not self.lock.connected and not self.in_use()
+
     def drop_read_conn(self) -> None:
-        conn, self.read_conn = self.read_conn, None
-        if conn is not None:
-            with contextlib.suppress(Exception):
-                conn.close()
+        with self.lock.mutex:
+            conn, self.read_conn = self.read_conn, None
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
+
+    def close_if_shut(self) -> None:
+        """From any thread, after another loop has closed the file."""
+        with self.lock.mutex:
+            conn = self.read_conn
+            if conn is not None and conn.engine is not self.lock.file.opened.reader:
+                self.drop_read_conn()
+            self.lock.close_if_shut()
 
     def end(self) -> None:
         """The loop has ended, or is about to with nobody using this."""
-        self.drop_read_conn()
         self.fsyncs.thread.stop(wait=self.fsyncs.task is None)      # not for the disk
-        self.lock.end()
+        if self.lock.locked():
+            # A thread may still be at it, and is waited for in another: this one may be
+            # an event loop's.
+            _start_thread(self._end_halfway)
+        else:
+            self.drop_read_conn()
+            self.lock.leave_to_the_next()
+
+    def _end_halfway(self) -> None:
+        """Until the connection is closed `self` refers to the task that was writing: the
+        garbage collector would destroy it, and its clean-up roll back under the thread."""
+        _wait_for_threads_of(self.lock.loop)
+        self.drop_read_conn()
+        self.lock.close()
+
+
+class _HotRead(NamedTuple):
+    """The connection of a loop's short reads, as an `AsyncDB` keeps it at hand."""
+    loop: weakref.ref[asyncio.AbstractEventLoop]    # weak: an ended loop must go
+    mutex: threading.RLock
+    conn: Connection
+    dbapi: sqlite3.Connection
 
 
 class _File:
@@ -157,38 +193,34 @@ class _File:
         files = _this_loop().files
         here = files.get(self)
         if here is None:
+            for file, there in list(files.items()):         # those closed by another loop
+                there.close_if_shut()
+                if file.opened.reader is None and there.holds_nothing():
+                    del files[file]
             here = files[self] = _InLoop(self)
         return here
 
     def let_go_in_other_loops(self, loop: asyncio.AbstractEventLoop, was: _Opened) -> None:
-        """In a thread, while `loop` closes the file: have the others close what they
-        keep of it, each in its own thread if it runs, and wait for their writes."""
-        with _db_state_guard:
-            others = [(other, kept) for other, kept in _loops.items()
-                      if other is not loop and self in kept.files]
-
-        def _let_go(kept: _Loop) -> None:
-            there = kept.files.get(self)
-            if there is None:
-                return
-            there.drop_read_conn()
-            if not there.in_use():
-                del kept.files[self]
-            if not there.lock.locked():
-                there.lock.close()              # else its `release()` does
-
-        for other, kept in others:
-            if other.is_running():
-                with contextlib.suppress(RuntimeError):         # closed meanwhile
-                    other.call_soon_threadsafe(_let_go, kept)
-            elif not other.is_closed():
-                _let_go(kept)
-        _forget_closed_loops()
-        with was.no_writers:
-            for writer in was.spare:
-                writer.close()
-            if not was.no_writers.wait_for(lambda: not was.writers, _WRITE_LOCK_TIMEOUT):
+        """In a thread, while `loop` closes the file: close what the others keep of it,
+        and wait for those that are writing."""
+        deadline = monotonic() + _WRITE_LOCK_TIMEOUT
+        while True:
+            _forget_closed_loops()
+            with _db_state_guard:
+                others = [
+                    kept.files.get(self) for other, kept in _loops.items() if other is not loop]
+            for there in others:
+                if there is not None:
+                    there.close_if_shut()
+            with was.no_writers:
+                while was.spare:
+                    was.spare.pop().close()
+                # A loop closed or stopped in the middle of a write wakes nobody.
+                if was.no_writers.wait_for(lambda: not was.writers, 0.1):
+                    return
+            if monotonic() > deadline:
                 logger.warning(f"{self.path} closed, but another event loop still writes to it")
+                return
 
     def keep(self) -> None:
         """Open: it stays, though no AsyncDB may be left to close it."""
