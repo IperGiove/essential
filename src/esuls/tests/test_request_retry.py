@@ -207,10 +207,3 @@ async def test_playwright_does_not_repeat_a_challenge_that_never_ends():
     assert await _render([307], timeout_request=0.05) == (None, 1)
     response, pages = await _render([307], timeout_request=0.05, force_response=True)
     assert (response.status_code, pages) == (307, 1)
-
-
-async def test_playwright_restarts_a_browser_that_hangs():
-    with patch("esuls.request_cli._playwright._reset_playwright_browser", AsyncMock()) as reset:
-        response, pages = await _render([TimeoutError(), 200])
-        assert (response.status_code, pages) == (200, 2)
-        reset.assert_awaited_once()

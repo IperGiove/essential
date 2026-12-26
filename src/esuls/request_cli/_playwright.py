@@ -10,6 +10,8 @@ from ._retry import _with_retry
 from ._state import _req_loop_state
 
 _REDIRECT_STATUS_RANGE = range(300, 400)
+# Seconds a browser has to show that it still answers.
+_ANSWER_SECONDS = 5
 
 
 async def _get_playwright_browser():
@@ -81,29 +83,44 @@ async def _get_playwright_browser():
         return state["playwright_browser"]
 
 
-async def _reset_playwright_browser() -> None:
-    """Force-discard the cached Chromium so the next _get_playwright_browser()
-    relaunches a fresh process.
+async def _browser_answers(browser) -> bool:
+    """Whether the browser still does what it is asked.
 
-    Used when a browser-level await hangs: a single page can wedge the shared
-    browser (the process stays alive, so is_connected() keeps returning True)
-    and then every new_page() on it blocks forever. The cache slot is cleared
-    under the lock first; the actual close() runs *outside* the lock and is
-    bounded, so a hung close() can't stop other callers from acquiring the
-    lock to launch a replacement.
+    A script in an endless loop blocks the process of its own page and not the
+    browser, where the pages of other callers go on.
+    """
+    try:
+        async with asyncio.timeout(_ANSWER_SECONDS):
+            context = await browser.new_context()
+            await context.close()
+        return True
+    except Exception:
+        return False
+
+
+async def _discard_playwright_browser(browser) -> None:
+    """Discard a browser that hangs, so the next _get_playwright_browser()
+    launches a fresh process; if it is still the cached one: a call that finds
+    out late must not close the browser that has already replaced it.
+
+    The process stays alive, so is_connected() keeps returning True and every
+    new_page() on it would block. The cache slot is cleared under the lock
+    first; the actual close() runs *outside* the lock and is bounded, so a hung
+    close() can't stop other callers from acquiring the lock to launch a
+    replacement.
     """
     state = _req_loop_state()
     async with state["playwright_lock"]:
-        browser = state["playwright_browser"]
+        if state["playwright_browser"] is not browser:
+            return
         instance = state["playwright_instance"]
         state["playwright_browser"] = None
         state["playwright_instance"] = None
-    if browser is not None:
-        try:
-            async with asyncio.timeout(5):
-                await browser.close()
-        except Exception:
-            pass
+    try:
+        async with asyncio.timeout(5):
+            await browser.close()
+    except Exception:
+        pass
     if instance is not None:
         try:
             async with asyncio.timeout(5):
@@ -177,7 +194,7 @@ async def make_request_playwright(
     attempt_budget = 2 * (timeout_request + wait_seconds) + 15
 
     async def send() -> Response:
-        page = None
+        browser = page = None
         try:
             browser = await _get_playwright_browser()
             async with asyncio.timeout(attempt_budget):
@@ -245,15 +262,14 @@ async def make_request_playwright(
             # Hard wall-clock budget exceeded. This is the builtin
             # TimeoutError from asyncio.timeout() — distinct from Playwright's
             # own TimeoutError (a separate class, retried as an ordinary slow
-            # page). Reaching here means an await with no inner
-            # bound hung (almost always new_page() on a wedged browser), so
-            # discard the shared browser; the next attempt relaunches a clean
-            # Chromium instead of hanging on the same dead process.
-            logger.debug(
-                f"playwright attempt exceeded {attempt_budget}s budget "
-                f"(browser likely wedged) - {url}"
-            )
-            await _reset_playwright_browser()
+            # page). Reaching here means an await with no inner bound hung:
+            # content() on a page whose script never ends, and then it is
+            # enough to close the page, or any on a wedged browser. That one
+            # is discarded, and the next attempt launches a clean Chromium.
+            # Without a browser it was the launch, that cleans up on its own.
+            if browser is not None and (page is None or not await _browser_answers(browser)):
+                logger.debug(f"playwright browser wedged, discarding it - {url}")
+                await _discard_playwright_browser(browser)
             raise
         finally:
             # page.close() can itself hang or fail when the browser is in a
