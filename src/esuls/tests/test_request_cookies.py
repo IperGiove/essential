@@ -11,7 +11,7 @@ from esuls.request_cli import AsyncRequest, close_shared_client, make_request, m
 
 def site(request):
     """`/set?a=1` sets a cookie; `/gate` sets one and redirects to itself, until
-    it gets it; `/busy` does so with a 503. The body is what was received."""
+    it gets it; `/busy?1` does so with a 503. The body is what was received."""
     path, query = urlsplit(request.target)[2:4]
     sent = request.headers.get("cookie", "")
     if path == "/set":
@@ -19,7 +19,7 @@ def site(request):
     if path == "/gate" and "gate=" not in sent:
         return 302, [f"Set-Cookie: gate={query}; Path=/", f"Location: {request.target}"], b""
     if path == "/busy" and "busy=" not in sent:
-        return 503, ["Set-Cookie: busy=1; Path=/"], b""
+        return 503, [f"Set-Cookie: busy={query}; Path=/"], b""
     return 200, [], sent.encode()
 
 
@@ -46,7 +46,7 @@ async def test_a_redirect_that_wants_its_cookie(web, client):
 
 @every
 async def test_a_retry_that_wants_the_cookie_of_the_failure(web, client):
-    response = await client(web.url + "busy", max_attempt=2, exception_sleep=0)
+    response = await client(web.url + "busy?1", max_attempt=2, exception_sleep=0)
     assert response.text == "busy=1"
 
 
@@ -58,9 +58,12 @@ async def test_the_next_call_starts_without_cookies(web, client):
 
 
 @both
-async def test_calls_at_the_same_time_do_not_mix(web, client):
-    responses = await asyncio.gather(*[client(f"{web.url}gate?{i}") for i in range(20)])
-    assert [r.text for r in responses] == [f"gate={i}" for i in range(20)]
+@pytest.mark.parametrize("path", ["gate", "busy"])
+async def test_calls_at_the_same_time_do_not_mix(web, client, path):
+    """After a 503 the others have the time to receive their cookies too."""
+    responses = await asyncio.gather(*[
+        client(f"{web.url}{path}?{i}", max_attempt=2, exception_sleep=0.1, jitter=0) for i in range(20)])
+    assert [r.text for r in responses] == [f"{path}={i}" for i in range(20)]
 
 
 @both

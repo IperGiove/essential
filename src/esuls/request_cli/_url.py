@@ -28,4 +28,6 @@ def _with_params(url: str, params: Optional[Dict[str, Any]]) -> str:
     parts = urlsplit(url)
     kept = [pair for pair in parts.query.split("&")
             if pair and unquote_plus(pair.partition("=")[0]) not in given]
-    return parts._replace(query="&".join([*kept, str(httpx.QueryParams(given))])).geturl()
+    if added := str(httpx.QueryParams(given)):  # "" for an empty list
+        kept.append(added)
+    return parts._replace(query="&".join(kept)).geturl()

@@ -66,8 +66,9 @@ async def test_a_call_in_progress_keeps_its_client(server, limits):
     limits(seconds=0, clients=1)
     server.reply = lambda request: (503 if request.target == "/slow" and server.seen.count("PUT") == 1 else 200, [], b"")
     slow = asyncio.create_task(make_request(server.url + "slow", method="PUT", exception_sleep=0.3, jitter=0))
-    while "PUT" not in server.seen:
-        await asyncio.sleep(0.01)
+    async with asyncio.timeout(5):
+        while "PUT" not in server.seen:
+            await asyncio.sleep(0.01)
     others = [await server.listen() for _ in range(3)]
     for url in others:
         await make_request(url)
