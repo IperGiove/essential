@@ -21,12 +21,9 @@ from esuls.db_cli import (
     _db_state_by_loop,
     _db_loop_state,
 )
-from esuls.request_cli import (
-    _get_domain_client,
-    _req_loop_state,
-    close_shared_client,
-    make_request,
-)
+from esuls.request_cli import close_shared_client, make_request
+from esuls.request_cli._httpx import _get_domain_client
+from esuls.request_cli._state import _req_loop_state
 
 
 @dataclass
@@ -178,7 +175,7 @@ def test_request_make_request_cross_loop():
 
     async def burst():
         with patch(
-            "esuls.request_cli._get_domain_client",
+            "esuls.request_cli._httpx._get_domain_client",
             return_value=make_mock(),
         ):
             results = await asyncio.gather(*[

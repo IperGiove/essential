@@ -13,12 +13,11 @@ from esuls.request_cli import (
     make_request_cffi,
     make_request_playwright,
     close_shared_client,
-    _get_user_agent,
-    _extract_domain,
-    _apply_jitter,
-    _get_playwright_browser,
-    _req_loop_state,
 )
+from esuls.request_cli._httpx import _extract_domain, _get_user_agent
+from esuls.request_cli._playwright import _get_playwright_browser
+from esuls.request_cli._retry import _apply_jitter
+from esuls.request_cli._state import _req_loop_state
 
 
 async def test_response_object():
@@ -74,7 +73,7 @@ async def test_apply_jitter():
 
 async def test_get_user_agent_fallback():
     """Test that _get_user_agent returns fallback on failure."""
-    with patch("esuls.request_cli._user_agent_cache", {"instance": None}):
+    with patch("esuls.request_cli._httpx._user_agent_cache", {"instance": None}):
         # UserAgent is imported function-local (fake_useragent is an optional
         # `scraping` dep), so patch it at its source module, not on request_cli.
         with patch(
@@ -168,7 +167,7 @@ async def test_make_request_success():
     )
 
     with patch(
-        "esuls.request_cli._get_domain_client",
+        "esuls.request_cli._httpx._get_domain_client",
         return_value=mock_client,
     ):
         resp = await make_request("https://example.com", method="GET")
@@ -184,7 +183,7 @@ async def test_make_request_retry_on_error():
     mock_client = _make_failing_mock_client(OSError("connection refused"))
 
     with patch(
-        "esuls.request_cli._get_domain_client",
+        "esuls.request_cli._httpx._get_domain_client",
         return_value=mock_client,
     ):
         resp = await make_request(
@@ -206,7 +205,7 @@ async def test_make_request_force_response():
     )
 
     with patch(
-        "esuls.request_cli._get_domain_client",
+        "esuls.request_cli._httpx._get_domain_client",
         return_value=mock_client,
     ):
         resp = await make_request(
@@ -229,7 +228,7 @@ async def test_make_request_no_retry_status():
     )
 
     with patch(
-        "esuls.request_cli._get_domain_client",
+        "esuls.request_cli._httpx._get_domain_client",
         return_value=mock_client,
     ):
         resp = await make_request(
@@ -277,7 +276,7 @@ async def test_make_request_cffi_mocked():
     mock_session.request = AsyncMock(return_value=mock_response)
 
     with patch(
-        "esuls.request_cli._get_session_cffi",
+        "esuls.request_cli._cffi._get_session_cffi",
         return_value=mock_session,
     ):
         result = await make_request_cffi("https://example.com")
@@ -294,7 +293,7 @@ async def test_make_request_cffi_error():
     mock_session.request = AsyncMock(side_effect=OSError("fail"))
 
     with patch(
-        "esuls.request_cli._get_session_cffi",
+        "esuls.request_cli._cffi._get_session_cffi",
         return_value=mock_session,
     ):
         result = await make_request_cffi(
@@ -329,7 +328,7 @@ async def test_async_request_per_call_headers_cookies():
     mock_client, captured = _make_mock_client()
 
     with patch(
-        "esuls.request_cli.httpx.AsyncClient",
+        "esuls.request_cli._httpx.httpx.AsyncClient",
         return_value=mock_client,
     ):
         async with AsyncRequest() as req:
@@ -369,7 +368,7 @@ async def test_async_request_proxy_uses_one_shot_client():
         return one_shot_client if "proxy" in kwargs else persistent_client
 
     with patch(
-        "esuls.request_cli.httpx.AsyncClient",
+        "esuls.request_cli._httpx.httpx.AsyncClient",
         side_effect=fake_constructor,
     ):
         req = AsyncRequest()
@@ -404,7 +403,7 @@ async def test_async_request_no_retry_status_codes():
     mock_client, _ = _make_mock_client(status_code=404, body=b"nf", text="nf")
 
     with patch(
-        "esuls.request_cli.httpx.AsyncClient",
+        "esuls.request_cli._httpx.httpx.AsyncClient",
         return_value=mock_client,
     ):
         async with AsyncRequest() as req:
@@ -433,10 +432,10 @@ async def test_async_request_jitter_applied():
     mock_client, _ = _make_mock_client(status_code=500, body=b"err", text="err")
 
     with patch(
-        "esuls.request_cli.httpx.AsyncClient",
+        "esuls.request_cli._httpx.httpx.AsyncClient",
         return_value=mock_client,
     ), patch(
-        "esuls.request_cli._apply_jitter",
+        "esuls.request_cli._httpx._apply_jitter",
         wraps=_apply_jitter,
     ) as jitter_spy:
         async with AsyncRequest() as req:
@@ -467,7 +466,7 @@ async def test_async_request_persistent_client_reused():
         return mock_client
 
     with patch(
-        "esuls.request_cli.httpx.AsyncClient",
+        "esuls.request_cli._httpx.httpx.AsyncClient",
         side_effect=constructor,
     ):
         async with AsyncRequest() as req:
@@ -560,7 +559,7 @@ async def test_playwright_networkidle_wait_used_and_timeout_tolerated():
     browser.new_page = AsyncMock(return_value=page)
 
     with patch(
-        "esuls.request_cli._get_playwright_browser",
+        "esuls.request_cli._playwright._get_playwright_browser",
         AsyncMock(return_value=browser),
     ):
         resp = await make_request_playwright(
@@ -605,7 +604,7 @@ async def test_playwright_skips_wait_when_wait_seconds_zero():
     browser.new_page = AsyncMock(return_value=page)
 
     with patch(
-        "esuls.request_cli._get_playwright_browser",
+        "esuls.request_cli._playwright._get_playwright_browser",
         AsyncMock(return_value=browser),
     ):
         resp = await make_request_playwright(
@@ -661,7 +660,7 @@ async def test_playwright_page_close_failure_does_not_abort_retry():
     browser.new_page = AsyncMock(side_effect=lambda **kw: next(pages))
 
     with patch(
-        "esuls.request_cli._get_playwright_browser",
+        "esuls.request_cli._playwright._get_playwright_browser",
         AsyncMock(return_value=browser),
     ):
         resp = await make_request_playwright(
@@ -706,7 +705,7 @@ async def test_playwright_stealth_applied_to_every_page():
     browser.new_page = AsyncMock(return_value=page)
 
     with patch(
-        "esuls.request_cli._get_playwright_browser",
+        "esuls.request_cli._playwright._get_playwright_browser",
         AsyncMock(return_value=browser),
     ):
         await make_request_playwright(

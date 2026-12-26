@@ -541,7 +541,7 @@ utils/
         ├── __init__.py
         ├── utils.py          # Parallel execution utilities
         ├── db_cli.py         # AsyncDB with dataclass schemas
-        └── request_cli.py    # Async HTTP client
+        └── request_cli/      # HTTP clients: httpx, curl_cffi, Playwright
 ```
 
 ### Local Development Installation
