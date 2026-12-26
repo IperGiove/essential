@@ -26,7 +26,7 @@ from .moves import _forget_moves
 from .old_json import _end_date_checks
 from .schema import _Schema
 from .state import _db_state_guard, _refuse_if_open_in_the_parent, _this_loop
-from .threads import _YIELD_EVERY, _own_thread_to_the_end, _wait_out, _yielded
+from .threads import _YIELD_EVERY, _in_own_thread, _own_thread_to_the_end, _wait_out, _yielded
 
 # How long `close()` waits for a reader that keeps the WAL from being emptied, when an
 # fsync has failed.
@@ -148,8 +148,9 @@ class _Lifecycle(_Schema[SchemaType]):
         if was.reader is None and file.disposed is not None and not file.disposed.is_set():
             # Another loop is closing it: until it has done, the rows may be in the -wal
             # alone, and the file open.
-            await self._off_loop(functools.partial(
-                file.disposed.wait, _WRITE_LOCK_TIMEOUT + _PATIENCE))
+            if not await self._off_loop(functools.partial(
+                    file.disposed.wait, _WRITE_LOCK_TIMEOUT + _PATIENCE)):
+                logger.warning(f"{key} closed, but another event loop is still closing it")
 
     async def _dispose(self, was: _Opened, reader: Engine) -> bool:
         """Whether the WAL was emptied into the file."""
@@ -219,8 +220,10 @@ class _Lifecycle(_Schema[SchemaType]):
 
     @staticmethod
     async def _off_loop(fn: Callable[[], bool]) -> bool:
+        """In a thread of its own: those of the loop's pool may all be waiting for this
+        very `close()`."""
         try:
-            fut = asyncio.get_running_loop().run_in_executor(None, fn)
+            fut = _in_own_thread(fn, outlives=True)
         except RuntimeError:
             return fn()                 # interpreter exiting (atexit): no new threads
         if await _wait_out(fut):

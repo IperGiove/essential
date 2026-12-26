@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import typing
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, make_dataclass
 
 import pytest
@@ -325,7 +326,7 @@ async def test_a_commit_of_a_file_closed_meanwhile_leaves_no_descriptor(tmp_path
 
     def _closed_by_another_loop(file, writer):
         real(file, writer)
-        file.shut()
+        file.shut().disposed.set()
     monkeypatch.setattr(db_cli, "_after_commit", _closed_by_another_loop)
     await db.save(_Row(id="a"), skip_errors=False)
     monkeypatch.undo()
@@ -535,6 +536,51 @@ async def test_close_waits_for_the_one_of_another_loop(tmp_path, monkeypatch):
     await other
     there.close()
     assert _rows_in(copy) == [1, 2]
+
+
+async def test_close_does_not_need_a_thread_of_the_pool(db):
+    """They may all be waiting for it: 35 s."""
+    await db.save(_Row(name="a"), skip_errors=False)
+    pool, go_on = ThreadPoolExecutor(1), threading.Event()
+    asyncio.get_running_loop().set_default_executor(pool)
+    pool.submit(go_on.wait, 3)
+    t0 = time.monotonic()
+    await db.close()
+    assert time.monotonic() - t0 < 2
+    go_on.set()
+
+
+@pytest.mark.parametrize("waiting", [False, True])
+async def test_whose_connections_are_closed_under_the_mutex_of_their_loop(db, monkeypatch, waiting):
+    """Not one that is idle: the last writer closed moves the WAL into the file, 100 ms for
+    19 MB, and its loop stood still meanwhile at its first use of any file. But that of a
+    loop stopped as it waits to begin, which may go on just then: the process crashed."""
+    there = asyncio.new_event_loop()
+    await asyncio.to_thread(there.run_until_complete, db.save(_Row(name="a")))
+    lock = db_cli._loops[there].files[db._file].lock
+    writer, real, held = lock.writer(), db_cli._Writer.close, {}
+
+    def close(closed):
+        def _try():
+            held[closed] = not lock.mutex.acquire(blocking=False)
+            if not held[closed]:
+                lock.mutex.release()
+        thread = threading.Thread(target=_try)
+        thread.start()
+        thread.join()
+        real(closed)
+    with contextlib.closing(sqlite3.connect(db._path_str, isolation_level=None)) as other:
+        if waiting:
+            other.execute("BEGIN IMMEDIATE")
+            save = there.create_task(db.save(_Row(name="b"), skip_errors=False))
+            await asyncio.to_thread(there.run_until_complete, asyncio.sleep(0.1))
+        monkeypatch.setattr(db_cli._Writer, "close", close)
+        await db.close()
+    assert held[writer] is waiting
+    if waiting:
+        assert await asyncio.to_thread(there.run_until_complete, save)
+        await asyncio.to_thread(there.run_until_complete, db.close())
+    there.close()
 
 
 async def test_a_migration_whose_connection_was_closed_as_it_waited(tmp_path):

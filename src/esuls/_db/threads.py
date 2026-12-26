@@ -181,10 +181,11 @@ class _WriterThread:
         return True
 
 
-def _in_own_thread[T](fn: Callable[..., T], *args: Any) -> asyncio.Future:
+def _in_own_thread[T](fn: Callable[..., T], *args: Any, outlives: bool = False) -> asyncio.Future:
     """Run `fn` in a thread that ends with it. In the loop's shared pool a checkpoint
     could wait, holding the write lock, for a long read to free a thread; a pool of
     its own would leave idle threads, which make a later `os.fork()` unsafe.
+    `outlives`: the clean-up of the loop, once ended, does not wait for it.
     """
     done: concurrent.futures.Future = concurrent.futures.Future()
 
@@ -197,7 +198,7 @@ def _in_own_thread[T](fn: Callable[..., T], *args: Any) -> asyncio.Future:
             done.set_exception(e)
 
     try:
-        _OwnThread(asyncio.get_running_loop(), _run).start()
+        _OwnThread(None if outlives else asyncio.get_running_loop(), _run).start()
     except BaseException:
         # A Ctrl-C, in `start()`: the thread may be there all the same, at work on a
         # connection that the caller now gives back.
@@ -208,9 +209,9 @@ def _in_own_thread[T](fn: Callable[..., T], *args: Any) -> asyncio.Future:
 
 
 class _OwnThread(threading.Thread):
-    """A thread of `_in_own_thread`, and the loop that started it."""
+    """A thread of `_in_own_thread`, and the loop that waits for it."""
 
-    def __init__(self, loop: asyncio.AbstractEventLoop, run: Callable[[], None]) -> None:
+    def __init__(self, loop: asyncio.AbstractEventLoop | None, run: Callable[[], None]) -> None:
         super().__init__(target=run, name="esuls-checkpoint")
         self.loop = loop
 

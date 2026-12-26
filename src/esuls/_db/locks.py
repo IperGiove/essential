@@ -125,23 +125,30 @@ class _WriteLock(asyncio.Lock):
             self.thread.stop()          # idle: its jobs run under the lock
             self._let_go()
 
-    def close_if_shut(self) -> None:
+    def let_go_if_shut(self) -> _Writer | None:
         """From any thread, after another loop has closed the file. Whoever is writing
         does it at the end (`release`). Not a loop that has stopped as it waited for its
         turn, perhaps for a checkpoint nobody asked for: it may never run again, and if it
-        does it opens the file anew (`_open_write`)."""
+        does it opens the file anew (`_open_write`).
+
+        An idle connection is for the caller to close, without `mutex`: the last one closed
+        moves the WAL into the file, and the loop would wait for it."""
         with self.mutex:
             writer = self._writer
             if not self.locked():
                 if writer is None:
                     self._let_go()      # what is left of the turn
                 elif writer.opened.shut:
+                    self._writer = None
                     self.close()
+                    return writer
             elif (self.waits and not self.loop.is_running() and writer is not None
                     and writer.opened.shut and not _in_transaction(writer.dbapi)):
-                # The turn is the loop's, which may be starting just now.
+                # The turn is the loop's, which may be starting just now. So may its BEGIN on
+                # this very connection, under the mutex: closed without it, a crash.
                 self._writer = None
                 writer.close()
+            return None
 
     def hand_over(self) -> None:
         """From the thread of a checkpoint, when it is over: the connection goes to
@@ -206,7 +213,9 @@ class _WriteLock(asyncio.Lock):
             return                      # a task destroyed after it: see `_InLoop.end`
         super().release()
         self._released = monotonic()
-        self.close_if_shut()            # another loop has closed the file, and waits
+        writer = self.let_go_if_shut()
+        if writer is not None:
+            writer.close()              # another loop has closed the file, and waits
         self.settle()
 
     def settle(self) -> None:
@@ -333,7 +342,7 @@ async def _begin_in_turn(lock: _WriteLock, dbapi: sqlite3.Connection, deadline: 
             if what is _WAIT or what is _AGAIN:
                 continue
             try:
-                with lock.mutex:        # `close_if_shut`
+                with lock.mutex:        # `let_go_if_shut`
                     _begin(dbapi)
             except sqlite3.OperationalError as e:
                 if not _is_sqlite_busy(e) or loop.time() >= deadline:
@@ -411,7 +420,7 @@ async def _open_write(
             return writer, writer.dbapi
         except sqlite3.Error as e:
             if isinstance(e, sqlite3.ProgrammingError) and _is_stale_connection(e):
-                # Closed with its file as it waited (`close_if_shut`), or by itself: that
+                # Closed with its file as it waited (`let_go_if_shut`), or by itself: that
                 # does not go on for ever.
                 broken += not writer.opened.shut
                 if broken < 3:

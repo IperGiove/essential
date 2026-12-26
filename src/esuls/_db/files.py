@@ -143,9 +143,11 @@ class _InLoop:
             return not self.lock.loop.is_running()
         try:
             self.drop_read_conn_if_shut()
-            self.lock.close_if_shut()
+            writer = self.lock.let_go_if_shut()
         finally:
             mutex.release()
+        if writer is not None:
+            writer.close()
         return True
 
     def end(self) -> None:
