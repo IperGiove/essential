@@ -74,6 +74,7 @@ class Session:
         self._own = client is None
         self.requests = 0
         self.failures = 0
+        self.timeouts = 0                    # the failures that cost the whole timeout
         self.errors: list[str] = []
         self._t0 = time.monotonic()
 
@@ -128,9 +129,16 @@ class Session:
                 return Resp(url, r.status_code, r.headers, body, size)
         except Exception as e:  # noqa: BLE001 - probing must never abort on one URL
             self.failures += 1
+            if isinstance(e, (TimeoutError, httpx.TimeoutException)):
+                self.timeouts += 1
             if len(self.errors) < 5:
                 self.errors.append(f"{method} {url}: {type(e).__name__}: {e}")
             return None
+
+    async def base_answers(self) -> bool:
+        """Whether the base URL answers. Not counted among this session's requests."""
+        async with Session(self.target, self.options, self._client) as other:
+            return await other.fetch("/", max_bytes=4096) is not None
 
     def finalize(self, report, check: str) -> None:
         """Record per-check stats; flag a fully unreachable target as an error."""

@@ -15,7 +15,7 @@ from ._http import host_of
 from .report import ProbeReport
 
 CHECK = "auth"
-UNREACHABLE_AFTER = 3          # attempts with no answer at all, then give up
+UNREACHABLE_AFTER = 3          # attempts timed out with no answer ever, then ask the base URL
 LOCKOUT_RE = re.compile(r"too many|locked|lockout|try again (later|in)|rate.?limit|temporarily|blocked|banned",
                         re.I)
 
@@ -47,6 +47,7 @@ async def check_auth(
         seen_normal = False
         statuses: list[int] = []
         fired = None
+        base_asked = False
         for i in range(1, max_attempts + 1):
             fields = {user_field: username, pass_field: f"wrong-{uuid.uuid4().hex[:10]}"}
             if content_type == "json":
@@ -56,10 +57,14 @@ async def check_auth(
             r = await s.fetch(path, method=method.upper(), data=body,
                               headers={"Content-Type": ct}, max_bytes=8192)
             if r is None:
-                # Each silent attempt costs the whole timeout. A target that did
-                # answer before is not given up on: silence may be its defense.
-                if not statuses and s.failures >= UNREACHABLE_AFTER:
-                    break
+                # Each attempt that times out costs the whole timeout. Give up only
+                # on a target that answers nothing: no attempt so far, nor its base
+                # URL (a login slow to start). One that did answer may be defending
+                # itself, and attempts refused at once cost nothing to go on with.
+                if not statuses and not base_asked and s.timeouts >= UNREACHABLE_AFTER:
+                    base_asked = True
+                    if not await s.base_answers():
+                        break
                 continue
             statuses.append(r.status)
             text = r.text + " " + r.headers.get("location", "")

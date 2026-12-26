@@ -100,27 +100,65 @@ def hang_up(h):
     h.close_connection = True                   # no response at all
 
 
+def say_nothing(h):
+    time.sleep(1)                               # past the timeout of these tests
+    h.close_connection = True
+
+
+QUICK = ProbeOptions(timeout=0.2)
+
+
 async def test_auth_gives_up_on_a_target_that_never_answers():
-    with serving(hang_up) as (url, seen):
-        rep = await check_auth(url)
-    assert len(seen) == 3
+    with serving(say_nothing) as (url, seen):
+        rep = await check_auth(url, QUICK)
+    assert [path for _, path, _ in seen] == ["/login"] * 3 + ["/"]
     assert rep.findings == []
     assert rep.errors and "auth: target unreachable" in rep.errors[0]
 
 
-async def test_auth_goes_on_when_only_the_first_attempts_fail():
+async def test_auth_goes_on_when_the_base_url_answers():
+    """A login that is slow to start: its first attempts time out."""
+    posts = []
+
+    def handle(h):
+        if h.path == "/login":
+            posts.append(1)
+            if len(posts) <= 4:
+                return say_nothing(h)
+        reply(h, 401, b"wrong credentials")
+
+    with serving(handle) as (url, _):
+        rep = await check_auth(url, QUICK, max_attempts=8)
+    assert rep.stats["auth"]["requests"] == 8 and rep.stats["auth"]["failures"] == 4
+    assert rep.findings[0].title.startswith("No login lockout")
+
+
+async def test_auth_still_says_unreachable_when_only_the_base_url_answers():
+    def handle(h):
+        if h.path == "/login":
+            return say_nothing(h)
+        reply(h, 200, b"home")
+
+    with serving(handle) as (url, seen):
+        rep = await check_auth(url, QUICK, max_attempts=5)
+    assert len(seen) == 6
+    assert "auth: target unreachable" in rep.errors[0]
+
+
+async def test_auth_goes_on_after_attempts_dropped_at_once():
+    """A ban that closes the connection costs no time, so nothing is given up."""
     count = []
 
     def handle(h):
         count.append(1)
-        if len(count) <= 2:
+        if len(count) <= 4:                     # the base URL would be dropped too
             return hang_up(h)
         reply(h, 401, b"wrong credentials")
 
-    with serving(handle) as (url, seen):
+    with serving(handle) as (url, _):
         rep = await check_auth(url, max_attempts=8)
     assert rep.stats["auth"]["requests"] == 8
-    assert [f.title for f in rep.findings][0].startswith("No login lockout")
+    assert rep.findings[0].title.startswith("No login lockout")
 
 
 # ── a response that never ends ────────────────────────────────────────────
