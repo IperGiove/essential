@@ -17,7 +17,7 @@ All are async and return a `Response`, or `None` when the request fails.
 |---|---|---|
 | `make_request` | Any request. Start here | `esuls[http]` |
 | `AsyncRequest` | Many requests that share cookies: a site with a login | `esuls[http]` |
-| `make_request_cffi` | A site that blocks `make_request` by its TLS fingerprint (Cloudflare, Akamai): it looks like Chrome | `esuls[scraping]` |
+| `make_request_cffi` | A site that refuses `make_request` for its TLS fingerprint, as some behind Cloudflare or Akamai do: this one connects with Chrome's. It may not be enough | `esuls[scraping]` |
 | `make_request_playwright` | A page that needs JavaScript. GET only | `esuls[scraping]`, then `playwright install chromium` |
 
 ```python
