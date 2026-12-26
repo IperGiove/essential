@@ -25,6 +25,9 @@ there, as any other. Tables without such a column were never touched by it.
 - **A table that could no longer be read**: a `datetime` or a `date` in a `time` field, or a
   `time` without a zone in a `datetime` field, was saved, and every read raised ValueError.
   Now writing it is a StatementError (`save` logs it and gives False).
+- `on_conflict` with columns that are not unique together, `("email", "phone")` with each
+  unique by itself, or one of a primary key of two, is a ValueError, as any other column that is
+  not unique: SQLite refused it, and `save` gave False as if the row were wrong.
 
 ### Docs
 

@@ -16,7 +16,11 @@ Rows proved elsewhere:
   test_none_for_a_column_named_conn_is_a_filter and
   test_none_for_a_column_named_conn_is_a_value;
 - a datetime in a `time`: test_db_after_split.py,
-  test_a_time_and_a_datetime_do_not_take_each_other;
+  test_a_time_and_a_datetime_do_not_take_each_other and
+  test_a_row_with_a_datetime_in_a_time_is_put_right_by_its_id;
+- `on_conflict` with columns not unique together: test_db_after_split.py,
+  test_columns_that_are_not_unique_together_are_no_on_conflict and
+  test_on_conflict_takes_what_is_unique;
 - two transactions, each writing to the other's file: test_db_after_split.py,
   test_two_transactions_that_wait_for_each_other_give_up;
 - the 10 s of `checkpoint()`: test_db_claims.py, test_the_limits and

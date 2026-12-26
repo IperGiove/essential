@@ -59,47 +59,24 @@ class _Writing(_Reading[SchemaType]):
         self,
         on_conflict: str | tuple[str, ...] | list[str] | None,
     ) -> tuple[str, ...]:
-        """`on_conflict` as a tuple of columns: the primary key if None; a column
-        that is unique or the primary key; several columns, each of them unique, or
-        together one of `__unique_together__`, in any order."""
+        """`on_conflict` as a tuple of columns: the primary key if None; else a column that
+        is unique, or the columns of one of `__unique_together__` or of the primary key, in
+        any order. SQLite refuses any other, two columns each unique by itself too."""
         if on_conflict is None:
             if self._pk_target is None:
                 self._pk_target = (self._pk_column().name,)
             return self._pk_target
         targets: tuple[str, ...] = (
             (on_conflict,) if isinstance(on_conflict, str) else tuple(on_conflict))
-
-        # Composite target: prefer matching a declared __unique_together__
-        # (order-insensitive via frozenset). Otherwise fall back to "every
-        # column is individually unique" — rare but harmless.
-        if len(targets) > 1:
-            if frozenset(targets) in self._composite_conflict_targets:
-                return targets
-            unknown = [c for c in targets if c not in self._conflict_targets]
-            if unknown:
-                composites = sorted(
-                    tuple(sorted(s)) for s in self._composite_conflict_targets
-                )
-                raise ValueError(
-                    f"on_conflict={on_conflict!r}: composite target not "
-                    f"declared on {self.schema_class.__name__}. Add "
-                    f"`__unique_together__ = [{tuple(targets)!r}]` to the schema, "
-                    f"or use columns that are individually primary_key=True / "
-                    f"unique=True. Available composite targets: {composites}. "
-                    f"Individually-eligible columns: {sorted(self._conflict_targets)}."
-                )
+        if len(set(targets)) == len(targets) and frozenset(targets) in self._conflict_targets:
             return targets
-
-        # Single target: must be individually unique/PK.
-        unknown = [c for c in targets if c not in self._conflict_targets]
-        if unknown:
-            raise ValueError(
-                f"on_conflict={on_conflict!r}: column(s) {unknown} are not "
-                f"declared primary_key=True or unique=True on "
-                f"{self.schema_class.__name__}. "
-                f"Available conflict targets: {sorted(self._conflict_targets)}"
-            )
-        return targets
+        raise ValueError(
+            f"on_conflict={on_conflict!r}: "
+            f"{'composite target' if len(targets) > 1 else 'column'} not declared on "
+            f"{self.schema_class.__name__} as unique, as the primary key or in "
+            f"`__unique_together__`. "
+            f"Available: {sorted(tuple(sorted(t)) for t in self._conflict_targets)}"
+        )
 
     def _item_to_row(self, item: SchemaType, *, null_id: bool = False) -> dict:
         """The values of an upsert.

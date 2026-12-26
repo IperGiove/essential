@@ -369,8 +369,9 @@ When one returns, it is in the file: other processes see it.
 **`save` writes the whole object.** If the row is there it replaces every column but
 `created_at`, also with the defaults of the fields you did not give. To change some,
 `update_fields`. The row it replaces is the one with the same `id`, or with
-`on_conflict="email"` the one with that email, which keeps its `id`: the column has to
-be unique, or a tuple of columns in `__unique_together__`. The object you pass is not
+`on_conflict="email"` the one with that email, which keeps its `id`. It takes a column
+with `unique`, or a tuple of columns: one of `__unique_together__`, or a primary key of two
+columns. The object you pass is not
 changed: with an `int` id given by the file it stays `None`.
 
 `update_fields` and `update_many` take `db.col("n") + 1` as a value: read and written
@@ -800,6 +801,7 @@ have `to_dict()`, with values that JSON takes, and the class `from_dict(data)`, 
 | A field declared `bool`, `int` or `float` whose column in the file is TEXT (it was a `str`, or an alias up to 0.28) came back as text; a `bool` always `True` | It is what the class declares, also in filters and order | Declare it `str` |
 | On a table with a column named `conn`, `conn=None` was left out: `delete_many(conn=None, n=1)` deleted every row with `n=1`, `update_fields(id, conn=None)` changed nothing | A filter, or a value, as the others | Leave it out |
 | A `datetime` or a `date` in a `time` field, and a `time` in a `datetime` field, were saved, and every read of the table raised `ValueError` | StatementError; `save` logs it and gives False. A row already there still raises: `update_fields(id, …)` or `delete(id)` | Nothing |
+| `on_conflict` with two columns each unique by itself, or with half of a primary key of two: `save` gave False, `save_batch` raised OperationalError | `ValueError` | Nothing |
 
 ### From 0.32
 

@@ -156,18 +156,13 @@ class _Core(Generic[SchemaType]):
         self._valid_columns: frozenset[str] = frozenset(
             f.name for f in fields(schema_class)
         )
-        # Columns individually eligible as upsert conflict targets.
-        self._conflict_targets: set[str] = {
-            f.name for f in fields(schema_class)
-            if f.metadata.get("primary_key") or f.metadata.get("unique")
-        }
-        # Composite conflict targets declared via `__unique_together__`.
-        # Stored as frozensets so the caller can pass the columns in any
-        # order: `on_conflict=("a", "b")` matches `[("b", "a")]`.
-        unique_together = getattr(schema_class, "__unique_together__", ()) or ()
-        self._composite_conflict_targets: set[frozenset[str]] = {
-            frozenset(cols) for cols in unique_together
-        }
+        # What `on_conflict` may name: a unique column, the primary key, one of
+        # `__unique_together__`. Sets, so that the caller gives the columns in any order.
+        self._conflict_targets: set[frozenset[str]] = {
+            frozenset([f.name]) for f in fields(schema_class) if f.metadata.get("unique")
+        } | {frozenset(cols) for cols in getattr(schema_class, "__unique_together__", ()) or ()}
+        if pk := frozenset(f.name for f in fields(schema_class) if f.metadata.get("primary_key")):
+            self._conflict_targets.add(pk)
         # Of the class, not of its name: another `Order`, from another module, is to
         # be checked against the table too, and so is the same one with strict_schema.
         self._db_key = (self.table_name, _class_number(schema_class), strict_schema)

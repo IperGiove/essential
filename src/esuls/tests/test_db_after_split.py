@@ -2050,3 +2050,48 @@ async def test_a_row_with_a_datetime_in_a_time_is_put_right_by_its_id(tmp_path):
             await db.fetch_all()
         assert await db.update_fields("1", clock=dtime(10)) and await db.delete("2")
         assert await db.fetch_all() == [_When("1", clock=dtime(10))]
+
+
+@dataclass
+class _Contact(IdModel):
+    email: str | None = field(default=None, metadata={"unique": True})
+    phone: str | None = field(default=None, metadata={"unique": True})
+    room: str | None = None
+    place: int | None = None
+
+    __unique_together__ = [("room", "place")]
+
+
+@dataclass
+class _TwoKeys:
+    a: str = field(metadata={"primary_key": True})
+    b: str = field(metadata={"primary_key": True})
+    n: int = 0
+
+
+@pytest.mark.parametrize("target", [
+    ("email", "phone"), ("id", "email"), ("email", "email"), ("room", "place", "room"), (), "room"])
+async def test_columns_that_are_not_unique_together_are_no_on_conflict(tmp_path, target):
+    """Two columns each unique by itself passed, and SQLite refused them: `save` gave
+    False, as if the row were wrong."""
+    async with AsyncDB(tmp_path / "a.db", "t", _Contact) as db:
+        for write in (db.save(_Contact("1"), on_conflict=target),
+                      db.save_batch([_Contact("1")], on_conflict=target),
+                      db.save_each([_Contact("1")], on_conflict=target)):
+            with pytest.raises(ValueError, match="on_conflict="):
+                await write
+
+
+async def test_on_conflict_takes_what_is_unique(tmp_path):
+    async with AsyncDB(tmp_path / "a.db", "t", _Contact) as db:
+        await db.save(_Contact("1", "e", "p", "r", 1))
+        for target in ("email", ("phone",), ["id"], ("room", "place"), ["place", "room"]):
+            assert await db.save(_Contact("1", "e", "p", "r", 1), on_conflict=target), target
+        assert await db.count() == 1
+    async with AsyncDB(tmp_path / "a.db", "two", _TwoKeys) as db:
+        for n, target in enumerate([("a", "b"), ["b", "a"]]):
+            assert await db.save(_TwoKeys("x", "y", n), on_conflict=target)
+        assert await db.fetch_all() == [_TwoKeys("x", "y", 1)]
+        for half in ("a", ("b",)):
+            with pytest.raises(ValueError, match="on_conflict="):
+                await db.save(_TwoKeys("x", "z"), on_conflict=half)
