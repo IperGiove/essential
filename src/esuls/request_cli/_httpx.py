@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import lru_cache, partial
 from http.cookiejar import Cookie, CookieJar
 from typing import TYPE_CHECKING, Union, Optional, Dict, Any, AsyncContextManager
 from urllib.parse import unquote
@@ -177,11 +177,15 @@ def _httpx_proxy(proxy: Union[str, httpx.URL, httpx.Proxy, None]) -> Union[httpx
     if not isinstance(proxy, str):
         return proxy
     server, user, password = _split_proxy(proxy)
-    error: type[Exception]
+    error: Callable[[str], Exception]
     try:
-        return httpx.Proxy(server, auth=(unquote(user), unquote(password)) if user or password else None)
+        made = httpx.Proxy(server, auth=(unquote(user), unquote(password)) if user or password else None)
+        f"{user}{password}".encode()  # as in `_check_proxy`
+        return made
     except httpx.InvalidURL:
         error = httpx.InvalidURL
+    except UnicodeEncodeError:
+        error = partial(UnicodeEncodeError, "utf-8", "?", 0, 1)
     except ValueError:
         error = ValueError
     raise error("proxy must be a URL as http://host:port or http://user:password@host:port")

@@ -64,6 +64,7 @@ def _check_proxy(proxy: str, schemes: Collection[str]) -> None:
         raise TypeError(f"proxy must be a str, not {type(proxy).__name__}")
     server, _, _ = _split_proxy(proxy)
     try:
+        proxy.encode()  # not possible with a lone surrogate, as os.environ gives for a byte that is not UTF-8
         parts = urlsplit(server)
         httpx.URL(server)  # refuses "http://host:80\n", as in a line of a file
         good = parts.scheme in schemes and parts.hostname and parts.port != 0

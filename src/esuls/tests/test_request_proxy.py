@@ -144,9 +144,26 @@ async def test_the_kinds_of_socks(who, scheme, version):
     "me:SECRET@host:80",
     "me:SEC://RET@host:80",
     "ftp://me:SECRET@host:80",
+    "http://me:SEC\udce9RET@127.0.0.1:1",
+    "http://m\udce9:SECRET@127.0.0.1:1",
+    "http://me:SECRET@h\udce9st:80",
 ])
 async def test_an_error_does_not_show_the_password(who, proxy, caplog):
     await check_nothing_shows_it(who, proxy, caplog)
+
+
+@every
+async def test_a_password_that_cannot_be_sent_is_refused(server, who):
+    """os.environ gives a lone surrogate for a byte that is not UTF-8. The types
+    are those of 0.34."""
+    proxy = server.url.replace("//", f"//me:{b'p\xe9ss'.decode('utf-8', 'surrogateescape')}@")
+    with pytest.raises(ValueError, match="proxy must be a URL") as caught:
+        if who in ("make_request", "AsyncRequest"):
+            await ask(who, proxy)
+        else:
+            Client(who, proxy=proxy)
+    assert caught.type is (UnicodeEncodeError if who in ("make_request", "AsyncRequest") else ValueError)
+    assert not server.requests
 
 
 @every
