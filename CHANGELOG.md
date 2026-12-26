@@ -55,7 +55,7 @@ says how to get the old behaviour back.
   Those in progress are repeated: `make_request` raised RuntimeError, and a
   `make_request_cffi` that waited for its turn never ended.
 - Closing gets to the end if it is cancelled: connections and Chromium stayed
-  open.
+  open. `close_domain_client` left open the one that a call was making.
 - `make_request` and `AsyncRequest` end when `total_timeout` says, or when they
   are cancelled, also if that is while they connect: some went on for ever, some
   left the connection open. The `http` extra now needs anyio 4.16.0, where the

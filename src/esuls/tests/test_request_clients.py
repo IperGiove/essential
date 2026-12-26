@@ -57,6 +57,19 @@ async def test_close_domain_client_of_one_protocol(server):
     await until(lambda: server.connections == 1)
 
 
+async def test_close_domain_client_during_a_call(server):
+    """After each step of the event loop: the attempt ends as if its connection
+    was lost, also if it was being made, and nothing is left open."""
+    for steps in range(40):
+        call = asyncio.create_task(make_request(server.url, max_attempt=2, exception_sleep=0))
+        for _ in range(steps):
+            await asyncio.sleep(0)
+        await close_domain_client(server.url)
+        assert (await call).status_code == 200, steps
+        await close_domain_client(server.url)
+        await until(lambda: not server.connections)
+
+
 async def test_close_domain_client_keeps_the_cookies(server):
     server.reply = lambda request: (200, ["Set-Cookie: user=A; Path=/"], request.headers.get("cookie", "").encode())
     await make_request(server.url, keep_cookies=True)

@@ -447,9 +447,9 @@ closes by itself those not used for 30 s or beyond the last 100. Call
 `await close_shared_client()` (from `esuls.request_cli`) before your event loop
 ends: it closes the clients, the sessions and the browser of that loop, and
 forgets the cookies of `keep_cookies=True`. `AsyncRequest` closes itself.
-`close_domain_client(url)` closes the pooled client of one domain. A call in
-progress when everything is closed loses its connection, and is repeated like
-after a network error.
+`close_domain_client(url)` closes the pooled client of one domain. With either,
+an attempt in progress ends as if its connection was lost, and is repeated like
+after a network error; a call that waits between two attempts goes on.
 
 ## Parameters
 

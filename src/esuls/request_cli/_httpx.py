@@ -150,6 +150,10 @@ def _with_cookies(client: httpx.AsyncClient, jar: CookieJar) -> httpx.AsyncClien
     return client
 
 
+def _client_key(domain: str, http2: bool, verify_ssl: bool) -> str:
+    return f"{domain}:{'h2' if http2 else 'h1'}:{'v' if verify_ssl else 'nv'}"
+
+
 @contextmanager
 def _domain_client(
     owner: _Owner,
@@ -169,7 +173,7 @@ def _domain_client(
     `_create_insecure_ssl_context` for the security trade-off.
     """
     pool = owner.domain_clients
-    key = f"{domain}:{'h2' if http2 else 'h1'}:{'v' if verify_ssl else 'nv'}"
+    key = _client_key(domain, http2, verify_ssl)
     pooled = pool.get(key)
     if pooled is None:
         owner.check_open()
@@ -234,12 +238,14 @@ async def close_domain_client(url: str, http2: Optional[bool] = None) -> None:
 
     Closes every cached variant (verify on/off) for the requested protocol(s);
     if http2 is None, both h1 and h2 variants are closed. The cookies kept with
-    `keep_cookies=True` stay until `close_shared_client`.
+    `keep_cookies=True` stay until `close_shared_client`. An attempt in progress
+    ends as it does there: httpx would forget a connection that is being made.
     """
     owner = _req_loop_state()
     pool = owner.domain_clients
     protocols = ("h1", "h2") if http2 is None else ("h2" if http2 else "h1",)
     prefixes = tuple(f"{_extract_domain(url)}:{protocol}:" for protocol in protocols)
+    owner.end([limit for limit, key in owner.limits.items() if key.startswith(prefixes)])
     closings = [owner.in_background(pool.pop(key).client.aclose()) for key in list(pool) if key.startswith(prefixes)]
     if closings:
         await asyncio.wait(closings)
@@ -352,8 +358,9 @@ async def _request_httpx(
         "cookies": cookies,
         "follow_redirects": follow_redirects,
     }
-    with _domain_client(owner, _extract_domain(url) if domain is None else domain,
-                        jar, http2, verify_ssl) as client:
+    if domain is None:
+        domain = _extract_domain(url)
+    with _domain_client(owner, domain, jar, http2, verify_ssl) as client:
         return await _with_retry(
             owner,
             lambda: _stream_with_body_cap(client, method, url, params, request_kwargs, max_body_bytes),
@@ -363,6 +370,7 @@ async def _request_httpx(
             is_permanent=lambda e: isinstance(e, _PERMANENT_ERRORS),
             retry=retry,
             total_timeout=total_timeout,
+            client=_client_key(domain, http2, verify_ssl),
         )
 
 

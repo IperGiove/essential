@@ -74,11 +74,13 @@ async def _with_retry(
     is_permanent: Callable[[Exception], bool],
     retry: Retry,
     total_timeout: Optional[float],
+    client: str = "",
 ) -> Response:
     """The response of the last attempt, whatever its status; a RequestError if
     it had none.
 
-    `send` makes one attempt, with what belongs to `owner`.
+    `send` makes one attempt, with what belongs to `owner`, and `client` is the
+    key of the one it uses, if it is of a domain.
 
     - Repeated: `errors`, those of the network, except the ones no attempt can
       solve, that `is_permanent` recognizes; the statuses in
@@ -96,7 +98,7 @@ async def _with_retry(
       not started. The timeouts of the clients are not enough: that of httpx is
       for each read, and a server that sends a byte at a time never ends. The
       response is then the last there was, even if an attempt after it had none.
-    - If `owner` is closed, the attempt in progress ends like one that lost its
+    - If `owner`, or that client, is closed, the attempt in progress ends like one that lost its
       connection; if it is for good, it all ends with a ClientClosedError.
     """
     clock = asyncio.get_running_loop().time
@@ -127,7 +129,7 @@ async def _with_retry(
         limit = asyncio.timeout_at(deadline)
         try:
             async with limit:
-                owner.limits.add(limit)
+                owner.limits[limit] = client
                 response = await send()
         except Exception as e:
             if limit.expired() and limit in owner.limits:
@@ -159,7 +161,7 @@ async def _with_retry(
                 delay = min(120.0, delay * (2 ** attempt))
                 logger.debug(f"Rate limited (429), backing off for {delay:.1f}s")
         finally:
-            owner.limits.discard(limit)
+            owner.limits.pop(limit, None)
 
         wait = _apply_jitter(delay, retry.jitter)
         if deadline is not None and clock() + wait >= deadline:

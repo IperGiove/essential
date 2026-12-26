@@ -1,7 +1,7 @@
 """Who owns the clients, the browser and the cookies that calls share, and closes them."""
 from __future__ import annotations
 
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Iterable
 from typing import TYPE_CHECKING, Any, Optional
 import asyncio
 import threading
@@ -37,7 +37,9 @@ class _Owner:
         # The cookies kept, by client and verify_ssl: one that came over an
         # unverified connection is not sent on the others.
         self.cookies: dict[tuple[str, bool], Any] = {}
-        self.limits: set[asyncio.Timeout] = set()   # of the attempts in progress: `close` ends them
+        # Of the attempts in progress, that a closing ends, with the key of the
+        # client in `domain_clients`, "" if it is not one of those.
+        self.limits: dict[asyncio.Timeout, str] = {}
         self.pauses: set[asyncio.Timeout] = set()   # between two attempts: only closing for good does
         self.background: set[asyncio.Task] = set()
         self.closed = False
@@ -45,6 +47,12 @@ class _Owner:
     def check_open(self) -> None:
         if self.closed:
             raise ClientClosedError("The client is closed")
+
+    def end(self, limits: Iterable[asyncio.Timeout]) -> None:
+        for limit in list(limits):
+            self.limits.pop(limit, None)  # not there: `_with_retry` knows it was not the time
+            if not limit.expired():
+                limit.reschedule(asyncio.get_running_loop().time())
 
     def in_background(self, work: Coroutine) -> asyncio.Task:
         """Run what has to be finished even if the caller leaves: is cancelled,
@@ -69,10 +77,9 @@ class _Owner:
         self.domain_clients.clear()
         self.cffi_sessions.clear()
         self.cookies = {}  # the old ones may still be in use: see `_through`
-        for limit in self.limits | self.pauses if for_good else self.limits:
-            if not limit.expired():
-                limit.reschedule(asyncio.get_running_loop().time())
-        self.limits.clear()
+        self.end(self.limits)
+        if for_good:
+            self.end(self.pauses)
         if self.chromium is not None:
             self.chromium.discard()
         for closing in closings:
