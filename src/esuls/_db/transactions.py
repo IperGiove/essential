@@ -139,8 +139,9 @@ class _WriteBlock(contextlib.AbstractAsyncContextManager[_AwaitableConn]):
         await _until_durable(ticket)
 
     async def _undo(self, error: BaseException) -> None:
-        if await self.conn.undo() and not isinstance(error, asyncio.CancelledError):
-            raise asyncio.CancelledError() from error
+        cancelled = await self.conn.undo()
+        if cancelled is not None and not isinstance(error, asyncio.CancelledError):
+            raise asyncio.CancelledError(*cancelled.args) from error
 
     def _let_go(self, error: BaseException | None) -> None:
         self.here.owner = None

@@ -259,8 +259,9 @@ class _Lifecycle(_Schema[SchemaType]):
             fut = _in_own_thread(fn, outlives=True)
         except RuntimeError:
             return fn()                 # interpreter exiting (atexit): no new threads
-        if await _wait_out(fut):
-            raise asyncio.CancelledError()
+        cancelled = await _wait_out(fut)
+        if cancelled is not None:
+            raise asyncio.CancelledError(*cancelled.args)
         return fut.result()
 
     async def checkpoint(self, mode: str = "PASSIVE") -> tuple[int, int, int]:

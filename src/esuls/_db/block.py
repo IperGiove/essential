@@ -19,6 +19,7 @@ from sqlalchemy.engine.cursor import (
 
 from .connections import _changes, _dbapi_of, _rollback_quietly, _Writer, _WriterConnection
 from .errors import _LOST, _in_transaction, _wrap_db_error
+from .threads import _cancelled_again
 
 if TYPE_CHECKING:
     from .threads import _WriterThread
@@ -204,9 +205,9 @@ class _TransactionConn(_AwaitableConn):
         except sqlite3.Error as e:
             raise _wrap_db_error(e, "COMMIT", None, self.writer.dialect) from e
 
-    async def undo(self) -> bool:
-        """ROLLBACK, once nobody uses the connection any more; whether a cancellation
-        came meanwhile."""
+    async def undo(self) -> asyncio.CancelledError | None:
+        """ROLLBACK, once nobody uses the connection any more; the cancellation that came
+        meanwhile, if one did."""
         self.done = True
         cancelled = await self.settled()
         self._dbapi = None
@@ -240,14 +241,14 @@ class _TransactionConn(_AwaitableConn):
             async with self._keeping:
                 pass
 
-    async def settled(self) -> bool:
-        """`free()` to its end: True if a cancellation came meanwhile."""
-        cancelled = False
+    async def settled(self) -> asyncio.CancelledError | None:
+        """`free()` to its end: the cancellation that came meanwhile, if one did."""
+        cancelled = None
         while self.busy:
             try:
                 await self.free()
-            except asyncio.CancelledError:
-                cancelled = True
+            except asyncio.CancelledError as e:
+                cancelled = _cancelled_again(cancelled, e)
         return cancelled
 
     def alone(self) -> _Alone:

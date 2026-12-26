@@ -13,7 +13,7 @@ from .connections import _CHECKPOINT_FRAMES, _WRITE_LOCK_TIMEOUT, _rollback_quie
 from .errors import _io_error
 from .fsync import _SLOW_DISK, _fsync_wal, _FsyncFailed, _mend_wal, _note_fsync_time
 from .locks import _begin_immediate, _WriteLock
-from .threads import _in_own_thread, _wait_out
+from .threads import _CTRL_C, _in_own_thread, _wait_for_threads_of, _wait_out
 
 if TYPE_CHECKING:
     from .files import _File, _Opened
@@ -266,13 +266,16 @@ async def _run_checkpoint(file: _File) -> None:
             if _wal_salts_at(key, _CHECKPOINT_FRAMES) is None:
                 _rollback_quietly(dbapi)
                 return                  # another event loop or process has done it
+            fut = None
             try:
                 fut = _in_own_thread(_checkpoint_and_end, opened, dbapi, lock)
-            except BaseException:
-                if lock.connected:      # no thread has ended the transaction
+                cancelled = await _wait_out(fut) is not None
+            except BaseException as e:
+                if isinstance(e, _CTRL_C):
+                    _wait_for_threads_of(loop)
+                if fut is None and lock.connected:      # no thread has ended the transaction
                     _rollback_quietly(dbapi)
                 raise
-            cancelled = await _wait_out(fut)
             opened.checkpointed = fut.result()
     except Exception as e:
         if _io_error(e) or isinstance(e, _FsyncFailed):

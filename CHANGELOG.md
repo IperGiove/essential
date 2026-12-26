@@ -145,6 +145,13 @@ On such a column `find(order_by="c", limit=10)` sorted the table on the event lo
 - Under `synchronous="FULL"` writes were confirmed with no fsync once another program had
   deleted the `-wal` of the open file. They are refused now, until `close()`, which moves
   into the file what they had written.
+- **A `save_batch()` or a `transaction()` could be saved in part after two Ctrl-C** close
+  together under `asyncio.run()`: the second came as the task waited for its thread, and
+  the ROLLBACK ran under the INSERTs, which went on by themselves: 36,361 rows of 60,000.
+- **Under anyio (Starlette, FastAPI, httpx) a timeout or a client gone could hold the event
+  loop for seconds**, and end more than its own scope. anyio cancels again at each step of
+  the loop until the task ends, and esuls, waiting for its thread, left no step without
+  one; then it raised a cancellation that anyio did not know for its own.
 - A Ctrl-C at the first use of a file could crash the process, now and then.
 - **A child forked while another thread was using SQLite could wait for ever** at its first
   use of an AsyncDB: 7 of 34, beside three threads that opened, wrote and closed other

@@ -22,7 +22,7 @@ import sqlalchemy.exc as sa_exc
 from sqlalchemy import text
 
 import esuls.db_cli as db_cli
-from esuls._db import checkpoints
+from esuls._db import checkpoints, lifecycle, threads
 from esuls.db_cli import AsyncDB, IdModel
 
 
@@ -1025,6 +1025,118 @@ async def test_a_delete_that_takes_others_with_it_keeps_its_place(tmp_path):
             db.delete("p", conn=conn), db.save(_Row(id="p", n=2), conn=conn))
     assert (await db.get_by_id("p")).n == 2
     assert await children.count() == 0
+    await db.close()
+
+
+# ─── a thread at work, and who waits for it interrupted ──────────────────
+
+@pytest.mark.parametrize("how", ["batch", "block"])
+def test_two_ctrl_c_do_not_leave_a_write_in_part(tmp_path, monkeypatch, how):
+    """The second came as the task waited for the thread: the ROLLBACK ran under the
+    INSERTs, and those that followed were committed one by one."""
+    path, rows = tmp_path / "a.db", [_Row(id=str(i), n=i) for i in range(20_000)]
+    interrupted = []
+
+    async def _wait_out(fut):
+        while not _a_thread_is_in("do_executemany"):
+            time.sleep(0.0005)
+        time.sleep(0.003)
+        interrupted.append(not fut.done())
+        raise KeyboardInterrupt
+
+    async def _write():
+        db = AsyncDB(path, "rows", _Row)
+        await db.count()
+        monkeypatch.setattr(db_cli, "_wait_out", _wait_out)
+        asyncio.get_running_loop().call_later(0, asyncio.current_task().cancel)
+        if how == "batch":
+            await db.save_batch(rows)
+        async with db.transaction() as conn:
+            await db.save_batch(rows, conn=conn)
+    with pytest.raises(KeyboardInterrupt):
+        asyncio.run(_write())
+    assert interrupted == [True]
+    time.sleep(0.2)                         # what the thread still writes, if it does
+    assert len(_rows_in(path)) in (0, 20_000)
+
+
+def _a_thread_is_in(function: str) -> bool:
+    return any(f.f_code.co_name == function for f in sys._current_frames().values())
+
+
+def test_a_ctrl_c_does_not_roll_back_under_a_group_of_saves(tmp_path, monkeypatch):
+    path, under = tmp_path / "a.db", []
+    run_group, rollback = db_cli._run_group, db_cli._rollback_quietly
+
+    def _slow_group(*args):
+        time.sleep(0.1)
+        return run_group(*args)
+
+    def _rollback(dbapi):
+        under.append(_a_thread_is_in("_slow_group"))
+        rollback(dbapi)
+
+    async def _wait_out(fut):
+        while not _a_thread_is_in("_slow_group"):
+            time.sleep(0.0005)
+        raise KeyboardInterrupt
+
+    async def _write():
+        db = AsyncDB(path, "rows", _Row)
+        await db.count()
+        for name, new in (("_run_group", _slow_group), ("_rollback_quietly", _rollback),
+                          ("_wait_out", _wait_out), ("_commits_off_loop", lambda file: True)):
+            monkeypatch.setattr(db_cli, name, new)
+        await asyncio.gather(*(db.save(_Row(id=str(i), n=i)) for i in range(20)))
+    with pytest.raises(KeyboardInterrupt):
+        asyncio.run(_write())
+    assert under and not any(under)
+
+
+async def test_a_cancellation_at_every_step_of_the_loop_leaves_the_thread_its_time(db):
+    """As anyio does, until the task ends: the loop spun, and the thread had no time."""
+    await db.count()
+    loop, steps = asyncio.get_running_loop(), 0
+
+    def _again():
+        nonlocal steps
+        if not task.done():
+            steps += 1
+            task.cancel("of the scope")
+            loop.call_soon(_again)
+    task = asyncio.create_task(db.save_batch([_Row(name=str(i)) for i in range(20_000)]))
+    await asyncio.sleep(0.005)
+    start = time.monotonic()
+    _again()
+    with pytest.raises(asyncio.CancelledError) as e:
+        await task
+    assert e.value.args == ("of the scope",)        # by which it knows its own
+    assert steps < 1500 * (time.monotonic() - start) + 20
+
+
+@pytest.mark.parametrize("what", ["stream", "close", "first use"])
+async def test_the_cancellation_raised_is_the_one_that_came(tmp_path, monkeypatch, what):
+    db = AsyncDB(tmp_path / "a.db", "rows", _Row)
+    if what != "first use":
+        await db.save_batch([_Row(name=str(i)) for i in range(3000)])
+    real = threads._wait_out
+
+    async def _slowly(fut):
+        asyncio.get_running_loop().call_soon(task.cancel, "of the scope")
+        return await real(fut)
+    for part in threads, lifecycle:
+        monkeypatch.setattr(part, "_wait_out", _slowly)
+
+    async def _use():
+        if what == "stream":
+            async for _ in db.stream():
+                pass
+        await (db.close() if what == "close" else db.count())
+    task = asyncio.create_task(_use())
+    with pytest.raises(asyncio.CancelledError) as e:
+        await task
+    assert e.value.args == ("of the scope",)
+    monkeypatch.undo()
     await db.close()
 
 

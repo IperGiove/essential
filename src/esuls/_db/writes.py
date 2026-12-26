@@ -15,7 +15,7 @@ from .errors import _in_transaction, _is_sqlite_busy, _is_stale_connection, _wra
 from .fsync import _commits_off_loop, _durability_ticket, _note_write_time, _timed
 from .locks import _locked_out, _open_write, _WriteLock
 from .statements import _FastStmt
-from .threads import _wait_out
+from .threads import _CTRL_C, _wait_out
 
 if TYPE_CHECKING:
     from .files import _File
@@ -252,7 +252,7 @@ async def _commit_group(
     try:
         if writer.durable or _commits_off_loop(file) or any(item.long for item in batch):
             fut = lock.thread.submit(functools.partial(_timed, file, _run_group, dbapi, batch))
-            cancelled = await _wait_out(fut)
+            cancelled = await _wait_out(fut) is not None
             return fut.result(), cancelled
         t0 = monotonic()
         outcomes = _run_group(dbapi, batch)
@@ -262,7 +262,9 @@ async def _commit_group(
         _rollback_quietly(dbapi)
         error = _wrap_db_error(e, None, None, writer.dialect)
         return [(None, error)] * len(batch), cancelled
-    except BaseException:               # Ctrl-C
+    except BaseException as e:
+        if isinstance(e, _CTRL_C):
+            lock.thread.settle()
         _rollback_quietly(dbapi)
         raise
 
