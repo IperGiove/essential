@@ -1,0 +1,827 @@
+# Database
+
+`AsyncDB` keeps the objects of a dataclass as rows of a table, in an SQLite file.
+Its methods are async. It is in `pip install esuls`, with no extra.
+
+- [First example](#first-example)
+- [Declaring a table](#declaring-a-table)
+- [Reading](#reading)
+- [Writing](#writing)
+- [Transactions](#transactions)
+- [Loops, threads, processes](#loops-threads-processes)
+- [How long a call can wait](#how-long-a-call-can-wait)
+- [What a cancellation, a crash or a power cut leaves](#what-a-cancellation-a-crash-or-a-power-cut-leaves)
+- [Files, `close()` and checkpoints](#files-close-and-checkpoints)
+- [When the dataclass changes](#when-the-dataclass-changes)
+- [Parameters](#parameters)
+- [Known limits](#known-limits)
+- [Upgrading](#upgrading)
+
+## First example
+
+```python
+import asyncio
+from dataclasses import dataclass, field
+from esuls import AsyncDB, BaseModel
+
+@dataclass
+class User(BaseModel):              # id, created_at, updated_at
+    name: str = ""
+    email: str = field(default="", metadata={"unique": True})
+    age: int = field(default=0, metadata={"index": True})
+
+async def main():
+    async with AsyncDB("app.db", "users", User) as db:
+        alice = User(name="Alice", email="alice@example.com", age=30)
+        assert await db.save(alice)
+        assert (await db.get_by_id(alice.id)).name == "Alice"
+
+        await db.save_batch([User(name="Bob", email="bob@example.com", age=25),
+                             User(name="Carol", email="carol@example.com", age=41)])
+        adults = await db.find(age__gte=30, order_by="-age")
+        assert [user.name for user in adults] == ["Carol", "Alice"]
+
+        async with db.transaction() as conn:        # all of it, or nothing
+            await db.update_fields(alice.id, age=31, conn=conn)
+            await db.delete_many(name="Bob", conn=conn)
+        assert await db.count() == 2
+
+asyncio.run(main())
+```
+
+`AsyncDB(file, table, dataclass)` makes the folder of the file; the file and the
+table are made by the first call that uses them. Make one object per table and
+keep it for as long as the program runs: several on one file share its
+connections. Close it at the end, with `async with` or `await db.close()`.
+
+## Declaring a table
+
+A `@dataclass` that inherits from one of these:
+
+| Base | `id` | `created_at`, `updated_at` |
+|---|---|---|
+| `BaseModel`, the same as `TimestampedModel` | `str`, a new UUID | yes |
+| `IdModel` | `str`, a new UUID | no |
+| `TimestampedIntModel` | `int`, given by the file | yes |
+| `IntIdModel` | `int`, given by the file | no |
+
+They are in `esuls` and in `esuls.db_cli`. `created_at` is when the object was
+made, and saving the row again does not change it. `updated_at` is set by every
+write. `utcnow()` is the time they use.
+
+Options of a field go in `field(metadata={...})`:
+
+| Key | |
+|---|---|
+| `"unique": True` | No two rows with the same value, `None` apart |
+| `"index": True` | Faster filters and order on this field |
+| `"foreign_key": "users.id"` | The value must be there, in that table of the same file |
+| `"on_delete": "CASCADE"` | With `foreign_key`: deleting the other row deletes this one. Also `"SET NULL"`, `"SET DEFAULT"`, `"RESTRICT"`. Without it the other row cannot be deleted |
+| `"primary_key": True` | Your own key, in a class without the bases above |
+| `"required": False` | Takes None though there is no default, below |
+
+A field is NOT NULL when it has no default and its type does not admit `None`. A
+field with a default is not: it takes `None`.
+
+For more than one field, in the class: `__unique_together__ = [("user_id", "day")]`
+and `__table_constraints__ = ["CHECK (hours > 0)"]`.
+
+```python
+import asyncio
+import enum
+from dataclasses import dataclass, field
+from datetime import date
+from decimal import Decimal
+from esuls import AsyncDB, BaseModel, IntIdModel
+
+class State(enum.Enum):
+    OPEN = "open"
+    PAID = "paid"
+
+@dataclass
+class User(BaseModel):
+    email: str = field(default="", metadata={"unique": True})
+
+@dataclass
+class Work(IntIdModel):
+    user_id: str | None = field(default=None, metadata={
+        "index": True, "foreign_key": "users.id", "on_delete": "CASCADE"})
+    day: date | None = None
+    hours: Decimal = Decimal(1)
+    state: State = State.OPEN
+    tags: list[str] = field(default_factory=list)
+
+    __unique_together__ = [("user_id", "day")]
+    __table_constraints__ = ["CHECK (hours > 0)"]
+
+async def main():
+    users, work = AsyncDB("app.db", "users", User), AsyncDB("app.db", "work", Work)
+    alice = User(email="alice@example.com")
+    await users.save(alice)
+    assert await work.save(Work(user_id=alice.id, day=date(2026, 1, 2), hours=Decimal("7.50"),
+                                tags=["night"]))
+    row = await work.find_one(user_id=alice.id)
+    assert (row.id, row.hours, row.state, row.tags) == (1, Decimal("7.50"), State.OPEN, ["night"])
+
+    assert not await work.save(Work(user_id="nobody"))                            # foreign key
+    assert not await work.save(Work(user_id=alice.id, day=date(2026, 1, 2)))      # not unique
+    assert not await work.save(Work(hours=Decimal(0)))                            # the CHECK
+
+    await users.delete(alice.id)
+    assert await work.count() == 0                                                # CASCADE
+    await work.close()
+    await users.close()
+
+asyncio.run(main())
+```
+
+### Types
+
+| Field | In the file | Filters and order | Comes back |
+|---|---|---|---|
+| `str` | TEXT | By character: `"Z"` before `"a"` | |
+| `int`, `float`, `bool` | INTEGER, FLOAT, BOOLEAN | As numbers | A `float` NaN is stored as NULL, comes back as `None`. Infinity is kept |
+| `int \| float` | NUMERIC | As numbers | `1.0` as the int `1` |
+| `Decimal` | TEXT, every digit | As numbers: 9.5 equals 9.50. Sums are exact | With the same digits |
+| `datetime` | TEXT, in UTC | As instants, whatever the zone | In UTC. One without a zone is taken as UTC |
+| `date` | DATE | | |
+| `time` | TEXT, with its offset | By what the clock shows, the offset apart | |
+| `UUID` | TEXT | As it is written | A `UUID` |
+| `Enum` | Its value | As the value: ints as numbers, floats as text | The member |
+| `bytes` | BLOB | | |
+| `list`, `dict`, `tuple`, `set`, a dataclass, `Literal["a", "b"]`, other unions, `Any` | TEXT, as JSON | As the text of the JSON | As the annotation says: `list[Decimal]` as Decimals, a dataclass as itself. A tuple and a set as a list |
+
+An alias, `NewType("Money", Decimal)` or `type Money = Decimal`, is stored as the
+type it stands for. `X | None` as `X`.
+
+The values are not checked against the annotation: a `str` in an `int` field is
+saved, and comes back as a `str`. What the file cannot hold is an error when you
+save it: a value that the `Enum` does not have or text that is not a `UUID`
+(`ValueError`), text for a `Decimal` that is no number, text for a `date` or a
+`datetime`, an `int` beyond 64 bits, an object that is not JSON in a JSON field.
+
+## Reading
+
+| Method | Gives |
+|---|---|
+| `get_by_id(record_id)` | The row, or `None` |
+| `find(order_by=None, limit=None, offset=None, **filters)` | A list of rows |
+| `find_one(order_by=None, **filters)` | The first row, or `None` |
+| `fetch_all()` | Every row |
+| `find_columns(columns, *, order_by=None, limit=None, offset=None, **filters)` | A list of dicts with these columns |
+| `stream(order_by=None, batch_size=1000, **filters)` | The rows one at a time, in `async for` |
+| `count(**filters)` | How many |
+| `exists(**filters)` | Whether there is one |
+| `aggregate(*, group_by=None, count=False, count_distinct=None, sum=None, avg=None, min=None, max=None, having=None, order_by=None, limit=None, **filters)` | A list of dicts, [below](#sums-and-groups) |
+
+A row is a new object of the dataclass: changing it changes nothing in the file
+until you save it.
+
+### Filters
+
+`column=value`, or `column__operator=value`. With more than one, all have to be
+true.
+
+| Operator | |
+|---|---|
+| `eq`, or none | Equal. `None` finds the rows without a value |
+| `neq` | Different. A row without a value is not found, but `neq=None` finds those that have one |
+| `gt`, `gte`, `lt`, `lte` | |
+| `between=(low, high)` | Both included |
+| `in`, `not_in` | Any number of values, in anything but a `str`. `None` among them matches no row, and makes `not_in` find nothing at all |
+| `like` | `%` is any text, `_` any character. A to Z in capitals or not are the same, other letters are not |
+| `is_null`, `not_null` | `True` or `False` |
+
+A name or an operator that is not there raises `ValueError`. A column called like a
+parameter, `limit` say, takes `limit__eq=`. To compare with another column use
+`db.col("name")`. For an `OR`, or anything else, there is
+[SQL](#sql-of-your-own).
+
+`order_by` is `"name"`, `"-name"` for the greatest first, or a list of them. Rows
+without a value come first, and last with `-`. Without `order_by` the order is
+whatever SQLite finds first.
+
+```python
+import asyncio
+from dataclasses import dataclass
+from esuls import AsyncDB, IdModel
+
+@dataclass
+class Task(IdModel):
+    name: str = ""
+    spent: int = 0
+    budget: int = 10
+    owner: str | None = None
+
+async def main():
+    async with AsyncDB("app.db", "tasks", Task) as db:
+        await db.save_batch([Task("1", "Paint", 12), Task("2", "print", 3, owner="Bob"),
+                             Task("3", "Sand", 7, owner="Alice")])
+
+        async def names(**query):
+            return [task.name for task in await db.find(**query)]
+
+        assert await names(name__like="p%", order_by="name") == ["Paint", "print"]
+        assert await names(spent__between=(3, 7), order_by="-spent") == ["Sand", "print"]
+        assert await names(spent__gt=db.col("budget")) == ["Paint"]
+        assert await names(owner=None) == ["Paint"]
+        assert await names(owner__neq="Bob") == ["Sand"]                # not Paint
+        assert await names(order_by=["owner", "name"], limit=2) == ["Paint", "Sand"]
+        assert await names(id__in=["1", "2", "9"], order_by="id") == ["Paint", "print"]
+        assert await db.find_columns(["id", "spent"], name="Sand") == [{"id": "3", "spent": 7}]
+        assert await db.exists(owner="Alice") and await db.find_one(owner="Zoe") is None
+
+asyncio.run(main())
+```
+
+### Sums and groups
+
+`aggregate` takes `count=True`, and one column or a list of them for
+`count_distinct`, `sum`, `avg`, `min`, `max`. The keys of the result are the columns
+of `group_by`, `count`, and `sum_<column>` and so on. `having` filters the groups, with
+the operators of the filters on those keys; `order_by` takes the keys too. It wants
+at least one aggregate, and gives no group when no row matches; without
+`group_by`, always one dict, with `None` for the sum of nothing.
+
+```python
+import asyncio
+from dataclasses import dataclass
+from decimal import Decimal
+from esuls import AsyncDB, IdModel
+
+@dataclass
+class Sale(IdModel):
+    city: str = ""
+    amount: Decimal = Decimal(0)
+
+async def main():
+    async with AsyncDB("app.db", "sales", Sale) as db:
+        await db.save_batch([Sale(city="Rome", amount=Decimal("0.10")),
+                             Sale(city="Rome", amount=Decimal("0.20")),
+                             Sale(city="Oslo", amount=Decimal(5))])
+        groups = await db.aggregate(group_by="city", count=True, sum="amount",
+                                    having={"count__gte": 2}, order_by="-sum_amount")
+        assert groups == [{"city": "Rome", "count": 2, "sum_amount": Decimal("0.30")}]
+        assert await db.aggregate(sum="amount", city="Paris") == [{"sum_amount": None}]
+
+asyncio.run(main())
+```
+
+### Many rows
+
+`stream()` reads `batch_size` rows at a time, for a table too large for the memory.
+It gives the rows of when it began, whatever is written meanwhile. If you leave its
+loop before the end, close it, or it keeps the file open:
+
+```python
+import asyncio
+from contextlib import aclosing
+from dataclasses import dataclass
+from esuls import AsyncDB, IntIdModel
+
+@dataclass
+class Event(IntIdModel):
+    size: int = 0
+
+async def main():
+    async with AsyncDB("app.db", "events", Event) as db:
+        await db.save_batch(Event(size=n) for n in range(5000))
+        total = 0
+        async for event in db.stream(order_by="id"):
+            total += event.size
+        assert total == sum(range(5000))
+
+        async with aclosing(db.stream(batch_size=100, size__gte=1000)) as events:
+            async for event in events:
+                if event.size == 1500:
+                    break
+
+asyncio.run(main())
+```
+
+### SQL of your own
+
+`transaction(read_only=True)` gives a connection that reads: everything in the block
+sees the file as it was when it began, and a write raises `OperationalError`.
+`await conn.execute(...)` takes `text("...")` with `:name` parameters, or the
+statements of SQLAlchemy, and gives an SQLAlchemy result. The values are those in
+the file: a `Decimal` or a `datetime` is text.
+
+```python
+import asyncio
+from dataclasses import dataclass
+from sqlalchemy import text
+from esuls import AsyncDB, IdModel
+
+@dataclass
+class Task(IdModel):
+    name: str = ""
+    spent: int = 0
+
+async def main():
+    async with AsyncDB("app.db", "tasks", Task) as db:
+        await db.save_batch([Task("1", "Paint", 12), Task("2", "Print", 3), Task("3", "Sand", 7)])
+        async with db.transaction(read_only=True) as conn:
+            result = await conn.execute(
+                text("SELECT name FROM tasks WHERE spent > :most OR name = :name ORDER BY name"),
+                {"most": 10, "name": "Sand"})
+            assert [row.name for row in result] == ["Paint", "Sand"]
+
+asyncio.run(main())
+```
+
+### What holds the event loop
+
+A short read runs on the event loop, which does nothing else meanwhile; what may read
+many rows runs in a thread. The library decides from the call, not from the data. On
+the loop:
+
+- one filter, equal or `in` with up to 1000 values, on `id` or on a unique column.
+  Other filters may go with it;
+- `find`, `find_one`, `find_columns` with one such filter on another indexed column,
+  no `order_by`, and `limit` plus `offset` up to 1000; `count` and `exists` with that
+  filter only;
+- no filter, `limit` plus `offset` up to 1000, and at most one `order_by` column,
+  indexed; `exists()`;
+- `save`, `update_fields`, `delete`, and `update_many` or `delete_many` on such an `id`
+  or unique column. Not a `delete` that takes many rows with it, by `CASCADE`, nor one on a
+  table with a foreign key to it that has no index;
+- **`await conn.execute(...)`, whatever it reads.** For a long one use `find`,
+  `stream` or `update_many`.
+
+An index on a `Decimal` does not count: those filters read the table. A loop of short
+calls, `for x in items: await db.save(x)`, lets the other tasks run every 10 ms or so.
+
+## Writing
+
+| Method | Gives | An error of the database |
+|---|---|---|
+| `save(item, skip_errors=None, *, on_conflict=None, max_retries=3, conn=None)` | `True`, saved | **`False`, and a warning in the log.** With `skip_errors=False`, or with `conn=`, it raises |
+| `save_batch(items, *, on_conflict=None, max_retries=3, conn=None, **deprecated_kwargs)` | How many | Raises, and saves none |
+| `save_each(items, *, on_conflict=None, max_retries=3, conn=None)` | How many it saved | Skips that item, with a warning, and saves the others |
+| `update_fields(record_id, /, *, max_retries=…, conn=None, **values)` | Whether the row is there | Raises |
+| `update_many(values, /, *, max_retries=…, conn=None, **filters)` | How many rows matched | Raises, and changes none |
+| `delete(record_id, *, max_retries=3, conn=None)` | Whether the row was there | Raises |
+| `delete_many(*, max_retries=…, conn=None, **filters)` | How many | Raises, and deletes none |
+
+When one returns, it is in the file: other processes see it.
+
+**`save` writes the whole object.** If the row is there it replaces every column but
+`created_at`, also with the defaults of the fields you did not give. To change some,
+`update_fields`. The row it replaces is the one with the same `id`, or with
+`on_conflict="email"` the one with that email, which keeps its `id`: the column has to
+be unique, or a tuple of columns in `__unique_together__`. The object you pass is not
+changed: with an `int` id given by the file it stays `None`.
+
+`update_fields` and `update_many` take `db.col("n") + 1` as a value: read and written
+in one step, so that no update is lost. `update_many` and `delete_many` want at least
+one filter: for all the rows write `id__neq=None`.
+
+```python
+import asyncio
+from dataclasses import dataclass, field
+from sqlalchemy.exc import IntegrityError
+from esuls import AsyncDB, BaseModel
+
+@dataclass
+class User(BaseModel):
+    email: str = field(default="", metadata={"unique": True})
+    name: str = ""
+    visits: int = 0
+
+async def main():
+    async with AsyncDB("app.db", "users", User) as db:
+        first = User(email="alice@example.com", name="Alice", visits=3)
+        await db.save(first)
+
+        # Same email, another id
+        again = User(email="alice@example.com", name="Alice B.")
+        assert await db.save(again) is False
+        try:
+            await db.save(again, skip_errors=False)
+        except IntegrityError as error:
+            assert "UNIQUE constraint failed: users.email" in str(error)
+        assert await db.save(again, on_conflict="email")
+        row = await db.find_one(email="alice@example.com")
+        assert (row.id, row.name, row.visits) == (first.id, "Alice B.", 0)
+
+        assert await db.update_fields(first.id, visits=db.col("visits") + 1)
+        assert not await db.update_fields("nobody", visits=1)
+        assert await db.update_many({"name": "?"}, visits__lt=10) == 1
+
+        good, bad = User(email="bob@example.com"), User(email="alice@example.com")
+        try:
+            await db.save_batch([good, bad])
+        except IntegrityError:
+            assert await db.count() == 1            # none of the two
+        assert await db.save_each([good, bad]) == 1
+        assert await db.delete_many(id__neq=None) == 2
+
+asyncio.run(main())
+```
+
+### Errors
+
+They are those of `sqlalchemy.exc`:
+
+| Exception | Why |
+|---|---|
+| `IntegrityError` | A UNIQUE, a foreign key, a CHECK, a NOT NULL |
+| `OperationalError` | `database is locked`: the wait [was too long](#how-long-a-call-can-wait). A full disk. SQL that is wrong |
+| `StatementError` | A value that its column cannot store. The two above are ones too. An `int` beyond 64 bits is the `OverflowError` of Python in `save_batch`, `update_many` and in a filter |
+
+What `save` does not turn into `False`:
+
+- a mistake in the call: a name that is not there, an `on_conflict` that is not unique,
+  a value that the `Enum` or the `UUID` does not take (`ValueError`);
+- a table that cannot be prepared at its first use: a migration that fails,
+  `strict_schema`, a file locked for too long.
+
+An object of another class is one it does: `save` gives `False`, `save_each` skips it,
+`save_batch` raises `TypeError`.
+
+## Transactions
+
+`async with db.transaction() as conn:` makes the writes of the block one: at the end
+all of them are in the file, and if an exception leaves the block, none. Pass
+`conn=conn` to each write, also to those of other `AsyncDB` on the same file.
+
+```python
+import asyncio
+from dataclasses import dataclass
+from sqlalchemy import text
+from esuls import AsyncDB, IdModel
+
+@dataclass
+class Account(IdModel):
+    balance: int = 0
+    __table_constraints__ = ["CHECK (balance >= 0)"]
+
+@dataclass
+class Move(IdModel):
+    account: str = ""
+    amount: int = 0
+
+async def main():
+    accounts, moves = AsyncDB("app.db", "accounts", Account), AsyncDB("app.db", "moves", Move)
+    await accounts.save_batch([Account("a", 100), Account("b", 0)])
+
+    async def pay(amount):
+        async with accounts.transaction() as conn:
+            for id, change in (("b", amount), ("a", -amount)):
+                await accounts.update_fields(id, balance=accounts.col("balance") + change, conn=conn)
+                await moves.save(Move(account=id, amount=change), conn=conn)
+            row = await conn.execute(text("SELECT balance FROM accounts WHERE id = 'a'"))
+            return row.scalar_one()
+
+    assert await pay(30) == 70
+    try:
+        await pay(500)                                  # the CHECK: nothing of it is left
+    except Exception as error:
+        assert "CHECK constraint failed" in str(error)
+    assert (await accounts.get_by_id("b")).balance == 30
+    assert await moves.count() == 2
+    await accounts.close()
+    await moves.close()
+
+asyncio.run(main())
+```
+
+In the block:
+
+- `save(conn=conn)` raises on an error. With `skip_errors=True` it gives `False` and the
+  block goes on, without that row. An exception of any write that you catch inside the
+  block leaves the others in place, `save_batch` undoes itself only.
+- `find` and the other reads do not see what the block has written: they take no `conn=`.
+  `conn.execute()` sees it.
+- A write without `conn=`, another `transaction()` on the same file, or `close()` of its
+  last `AsyncDB`, raises `RuntimeError` at once: it would wait for the block for ever. Also
+  in a task that the block started. `transaction(read_only=True)` can be opened there, and
+  reads the file without the block's writes.
+- Tasks started with `gather` may write with the same `conn`: a statement at a time, in
+  order. A task still writing when the block ends is refused: `ResourceClosedError`.
+- `conn.commit()` and `conn.rollback()`, without `await`, end the transaction early; a
+  write after it raises. `COMMIT` or `ROLLBACK` in SQL is refused.
+- `conn.begin_nested()` is a savepoint: `rollback()` on it undoes what was written since,
+  by any task.
+- The rows of `conn.execute()` are read at once, so that what the block does next does not
+  change them, and can be used after the block. `execution_options={"yield_per": 1000}` reads
+  them little by little with a `select()` of SQLAlchemy, not with `text()`.
+- `save` on an `int` id: `SELECT last_insert_rowid()` right after it gives the new id.
+
+While the block is open the other writes of the file wait for its end, those of this
+program and of others; reads do not wait, and see the file without it. Keep it short: no
+network inside.
+
+Two files are two transactions: one can be saved and the other not.
+
+## Loops, threads, processes
+
+- **Tasks** of an event loop write one at a time, in order. `save`s that wait together are
+  written together; one that breaks a constraint fails alone.
+- **Reads** wait for nobody and go on together.
+- **Event loops**: the same `AsyncDB` works in several `asyncio.run()`, one after the
+  other or at once in several threads. Each loop that writes has a connection of its own, and
+  its open files, until it ends: with a hundred loops mind `ulimit -n`.
+  A loop closed in the middle of a transaction leaves the file locked until the
+  process uses esuls from another loop: end your loops with `asyncio.run()`.
+- **Processes**: several can write to a file, and queue for it.
+- **Fork**: `close()` every `AsyncDB` before a fork (`multiprocessing` with `"fork"`, gunicorn
+  `--preload`), or start the processes with `"spawn"`. In a child, a file that the parent had open
+  raises `RuntimeError`. A read given up halfway keeps it open after `close()`, until it ends. If
+  another thread was using SQLite at the fork, any file may raise it, the first time after 30 s.
+
+```python
+import asyncio
+import threading
+from dataclasses import dataclass
+from esuls import AsyncDB, IntIdModel
+
+@dataclass
+class Hit(IntIdModel):
+    page: str = ""
+
+hits = AsyncDB("app.db", "hits", Hit)
+
+async def record(page):
+    await asyncio.gather(*[hits.save(Hit(page=page), skip_errors=False) for _ in range(100)])
+
+threads = [threading.Thread(target=lambda page=page: asyncio.run(record(page))) for page in "abc"]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+assert asyncio.run(hits.count()) == 300
+asyncio.run(hits.close())
+```
+
+## How long a call can wait
+
+| Who waits | For what | How long |
+|---|---|---|
+| A read | | It does not |
+| `save`, `update_fields`, `delete` | The writes before it, of anyone | 30 s |
+| The other writes, `transaction()` | Those of the same event loop | No limit. 30 s from inside a `transaction()` on another file |
+| | Another event loop, process or program | 30 s |
+| The first use of a table, reads too | Another program that writes | 30 s |
+| `checkpoint()` | The writes, as above. Any mode but `"PASSIVE"`: the reads too | 10 s for the reads: then `busy` is 1 |
+| `close()` | The writes in progress of the other event loops | 30 s, then a warning: the file is still open |
+
+After the 30 s it is `OperationalError`, `database is locked`: `save` gives `False`, and
+nothing has been written. The event loop is free meanwhile. For a shorter limit use
+`asyncio.timeout()`.
+
+## What a cancellation, a crash or a power cut leaves
+
+A write, a batch or a `transaction()` is in the file whole, or not at all.
+
+| What happens | What is in the file |
+|---|---|
+| A cancellation or `asyncio.timeout()` while the call waits for its turn | Nothing of it |
+| The same inside a `transaction()` | Nothing of the block |
+| The same while a write, or the end of a block, is being saved | **Perhaps all of it**, though the call raised `CancelledError` or `TimeoutError` |
+| Ctrl-C under `asyncio.run()` | It cancels the task: as above |
+| The process dies, also `kill -9` | Every write that had returned |
+| A power cut, with `synchronous="NORMAL"`, the default | The last writes may be gone, though they had returned |
+| A power cut, with `synchronous="FULL"` | Every write that had returned |
+
+After a write that was cancelled only the file tells: look, or make the write one that can be
+repeated, with an `id` or an `on_conflict` of your own.
+
+With `"NORMAL"` a power cut undoes what was written after the last fsync, and nothing before
+it: the file is good, as it was some moments before. esuls does one in the background each
+time the log of writes has grown by 1000 pages (4 MB). With `"FULL"` each write returns after
+an fsync, and writes that wait together share one.
+
+`synchronous` belongs to the file: give the same to all its `AsyncDB`, or to the first and
+leave it out in the others. Two different values raise `ValueError`.
+
+If an fsync fails, with `"FULL"` the writes that waited for it raise, or `save` gives `False`, and
+so do all the later ones until the file is closed and opened again. They may be in the file.
+
+## Files, `close()` and checkpoints
+
+SQLite writes in a log beside the file: while it is open there are `app.db`, `app.db-wal`
+and `app.db-shm`. **What was written last is in the `-wal`**: never delete it, and copy the three
+together, or after `close()`, or with the `backup()` of `sqlite3`.
+
+`close()` waits for the writes in progress, puts the log into the file and closes it: only
+`app.db` is left. It is the last `AsyncDB` of a file that does it. Closing twice is fine,
+and an `AsyncDB` used again opens the file again. Without `close()` nothing is lost, but
+the files stay open until the program ends, with a `ResourceWarning` if Python shows them.
+
+A checkpoint puts the log into the file so that it does not grow. One runs by itself, in a
+thread, each time the log reaches 4000 pages (16 MB); a read left open, as a `stream()`
+abandoned halfway, keeps the log growing. `checkpoint(mode="PASSIVE")` runs one now and gives
+`(busy, pages in the log, pages put into the file)`. `"FULL"`, `"RESTART"` and `"TRUNCATE"` wait
+for the reads too, and `"TRUNCATE"` empties the log.
+
+```python
+import asyncio
+import os
+import sqlite3
+from dataclasses import dataclass
+from esuls import AsyncDB, IdModel
+
+@dataclass
+class Note(IdModel):
+    text: str = ""
+
+async def main():
+    db = AsyncDB("app.db", "notes", Note, synchronous="FULL")
+    await db.save(Note(text="on the disk when save() returns"))
+    assert sorted(os.listdir()) == ["app.db", "app.db-shm", "app.db-wal"]
+
+    source, copy = sqlite3.connect("app.db"), sqlite3.connect("copy.db")
+    source.backup(copy)
+    source.close()
+    copy.close()
+
+    assert await db.checkpoint("TRUNCATE") == (0, 0, 0)
+    assert os.path.getsize("app.db-wal") == 0
+    await db.close()
+    assert sorted(os.listdir()) == ["app.db", "copy.db"]
+
+asyncio.run(main())
+```
+
+## When the dataclass changes
+
+The first use of a table compares it with the dataclass. What can be done without
+rebuilding the table is done; the rest is a warning in the log, and everything goes on.
+
+| In the dataclass | In the table |
+|---|---|
+| A new field | The column is added. The rows there get the default when it is a value, `list` or `dict`; `None` when it is another function, or there is none |
+| A new index, `unique` or `__unique_together__` | Made. Not if there are duplicates: an error in the log |
+| A new CHECK | Added, if no row breaks it: otherwise a warning |
+| A field removed | The column stays, with a warning. If it is NOT NULL without a default, saving a new row fails |
+| A field renamed | It is one removed and one new, without the values |
+| Another type, foreign key, primary key, NOT NULL | A warning. The rows stay as they are |
+| An index, `unique` or CHECK removed | **It stays, and nothing says so**: drop it in a migration |
+
+`strict_schema=True` raises `RuntimeError` in place of the warnings, at the first use of
+the table; what could be done has been done.
+
+### Migrations
+
+For what only you can say, put files in a folder `migrations` beside the database file:
+`001_name.py`, `002_name.py`... with no number missing. Each has `version`, `description` and
+`async def upgrade(conn)`.
+
+```python
+import asyncio
+from dataclasses import dataclass
+from pathlib import Path
+from esuls import AsyncDB, IdModel, discover_migrations
+
+@dataclass
+class User(IdModel):
+    fullname: str = ""
+
+@dataclass
+class NewUser(IdModel):
+    name: str = ""
+
+async def main():
+    async with AsyncDB("app.db", "users", User) as db:
+        await db.save(User("1", "Alice"))
+
+    Path("migrations").mkdir()
+    Path("migrations/001_rename_fullname.py").write_text('''
+from sqlalchemy import text
+
+version = 1
+description = "users.fullname becomes name"
+
+async def upgrade(conn):
+    await conn.execute(text("ALTER TABLE users RENAME COLUMN fullname TO name"))
+''')
+    assert [step["version"] for step in discover_migrations(Path("migrations"))] == [1]
+
+    async with AsyncDB("app.db", "users", NewUser) as db:
+        assert (await db.get_by_id("1")).name == "Alice"
+        steps = await db.list_migrations()
+        assert [(step["version"], step["applied"]) for step in steps] == [(1, True)]
+
+asyncio.run(main())
+```
+
+- They run at the first use of the file, before the table is compared, each once, all in one
+  transaction: if one fails nothing of any is left, and every call on the file raises its
+  error, `save` too.
+- A new file starts from the dataclasses: it takes them all as done, and runs none.
+- A migration may not commit, roll back or begin a transaction. Foreign keys are off while it
+  runs, so that a table can be rebuilt, and are checked at the end.
+- A `.py` file in the folder that begins with a digit and is not named so raises `ValueError`.
+- There is no way back but another migration.
+- `discover_migrations(folder)` lists them without opening the file; `list_migrations()` says
+  which are applied.
+
+## Parameters
+
+`AsyncDB(db_path, table_name, schema_class, *, strict_schema=False, synchronous=None)`
+
+| Parameter | |
+|---|---|
+| `db_path` | The file, `str` or `Path`. `~` is your home. `":memory:"` raises `ValueError` |
+| `table_name` | Letters, digits and `_`, no digit first |
+| `schema_class` | The dataclass |
+| `strict_schema` | Raise if the table is not as the dataclass says, see [above](#when-the-dataclass-changes) |
+| `synchronous` | `"NORMAL"` or `"FULL"`, see [above](#what-a-cancellation-a-crash-or-a-power-cut-leaves). `None`: what the file already has, `"NORMAL"` if nothing |
+
+The methods that are not in the tables of [Reading](#reading) and [Writing](#writing):
+`transaction(read_only=False)`, `checkpoint(mode="PASSIVE")`, `close()`,
+`list_migrations()`, `col(name)`.
+
+| Parameter | Of | |
+|---|---|---|
+| `record_id` | `get_by_id`, `update_fields`, `delete` | The primary key |
+| `**filters` | Reading, `update_many`, `delete_many` | See [Filters](#filters) |
+| `order_by` | Reading | Column, `"-column"` or a list. In `aggregate` the keys of the result |
+| `limit`, `offset` | `find`, `find_columns`; `aggregate` has `limit` | `None` is no limit, `0` no rows |
+| `columns` | `find_columns` | A list of names |
+| `batch_size` | `stream` | Rows read at a time, at least 1 |
+| `group_by`, `count`, `count_distinct`, `sum`, `avg`, `min`, `max`, `having` | `aggregate` | See [Sums and groups](#sums-and-groups) |
+| `item`, `items` | `save`; `save_batch`, `save_each` | An object of the dataclass; any iterable of them |
+| `on_conflict` | `save`, `save_batch`, `save_each` | The unique column, or tuple of them, that says which row to replace. The primary key by default |
+| `skip_errors` | `save` | `True`: an error gives `False`. `False`: it raises. By default `True` without `conn=`, `False` with it |
+| `conn` | Writing | The connection of the `transaction()` to write in |
+| `values` | `update_fields`, by name; `update_many`, a dict | The columns to change. Not `updated_at` in `update_fields`: it is always now |
+| `max_retries` | Writing | For old callers. The wait has [its limits](#how-long-a-call-can-wait) whatever you give |
+| `deprecated_kwargs` | `save_batch` | `skip_errors=True`, deprecated: it is `save_each`, with a `DeprecationWarning`. Any other name raises `TypeError` |
+| `read_only` | `transaction` | See [SQL of your own](#sql-of-your-own) |
+| `mode` | `checkpoint` | See [Files](#files-close-and-checkpoints) |
+| `name` | `col` | A column, for a filter or a value |
+
+A column called `conn` or `max_retries` can be a filter or a value like any other. The objects
+have `to_dict()`, with values that JSON takes, and the class `from_dict(data)`, its contrary.
+
+## Known limits
+
+- A write cancelled while it is being saved may be in the file: see
+  [above](#what-a-cancellation-a-crash-or-a-power-cut-leaves).
+- In a `transaction()`, a cancellation that comes as a write ends is raised at the next
+  write, at the end of the block or where the task waits next. An `asyncio.timeout()`
+  entered in between, and that ends there, takes it for its own: the block goes on, and is saved.
+- `save_batch` and `save_each` take the list as it is when you call them, but the values of the
+  objects as they are when it writes: do not change them before it returns.
+- A `Decimal` as primary key: `get_by_id`, `update_fields` and `delete` raise
+  `ProgrammingError`, and `1.5` and `1.50` are two keys. Use `find` and `update_many`.
+- A `UUID` is compared as text: one written in capitals, or without dashes, is not found with
+  the `UUID`. Give `UUID` objects, not text.
+- A `date` field compared with a `datetime` finds nothing: pass `value.date()`.
+- `Decimal | float`, `date | datetime` and other unions are JSON: a `Decimal` or a `date` comes back
+  as text.
+- An `Enum` of floats is compared as text: 10.5 is less than 2.5.
+- A field declared `bool`, `int` or `float` whose column in the file is TEXT (it was a `str`, or an alias
+  up to 0.28; the log says so) is compared as a number, but for `=` and `in`: they look for the
+  text, and a `10` that something else wrote in a `float` is not found by `x=10`, which looks for
+  `10.0`. Rebuild the column.
+- `sum` and `avg` of a `float` column with both infinities are `None`.
+- `update_many({"n_1": ...}, n=3)` raises `CompileError`: a column with the name of another
+  and `_1`. Write the filter as `n__in=[3]`.
+- `checkpoint()` in any mode but `"PASSIVE"`, called inside your own `transaction()`, waits 10 s for
+  it.
+- With `strict_schema=True`, a new field without a default passes the first time, and raises at the
+  next start: the table has it nullable. Give it a default, or rebuild the table in a
+  migration.
+
+## Upgrading
+
+### From 0.34.0
+
+| Before | Now | For the old behaviour |
+|---|---|---|
+| A field declared `bool`, `int` or `float` whose column in the file is TEXT (it was a `str`, or an alias up to 0.28) came back as text; a `bool` always `True` | It is what the class declares, also in filters and order | Declare it `str` |
+
+### From 0.32
+
+Those above, and these. 0.33.0 and 0.34.0 are alike.
+
+| Before | Now | For the old behaviour |
+|---|---|---|
+| In 0.32 only: `await conn.execute()` ran in a thread and let the other tasks go on | On the event loop, which it holds | No option: `find`, `stream` and `update_many` use a thread |
+| Two tasks, each in a `transaction()` on one file and writing to the other's, waited for ever | `database is locked` after 30 s | No option |
+| `checkpoint("TRUNCATE")`, `"FULL"`, `"RESTART"` waited 30 s for the reads | 10 s, then `busy` is 1 | Call it again |
+| A child process used a file that its parent had open with `sqlite3`, or in a read after `close()` | `RuntimeError` | Close it before the fork, or use `"spawn"` |
+| The log lines came from `esuls.db_cli` | From `esuls._db`: a loguru filter on the old name misses them | Filter on `"esuls"` |
+| `mock.patch("esuls.db_cli.utcnow")` | It changes nothing | `mock.patch("esuls._db.writing.utcnow")` |
+| `from esuls.db_cli import *` gave more than 100 names, `timezone` and `logger` too | The ten public ones | Import the others from where they are |
+| `aiosqlite` and `greenlet` were installed with esuls | They are not | Install them, if you use them |
+
+### From 0.28
+
+Or from 0.29, 0.30, 0.31, which had some of these already. Those above, and these. Stop every
+process that uses the file before you start the new version: the old one goes on writing the
+values its way.
+
+| Before | Now | For the old behaviour |
+|---|---|---|
+| A `NewType` or `type X = ...` over anything but a number was JSON in the file (`"9.50"` with its quotes), compared as text; a sum gave 0 | As the type it stands for. The first use of the table rewrites the old rows, and the other writes wait for it. The table `_esuls_old_json` in the file remembers what is done | No option. In your own SQL drop the quotes |
+| An `Enum` of ints was compared as text: 10 before 2 | As numbers | No option |
+| `tuple[Decimal, date]` came back as a list of strings | A list of a `Decimal` and a `date` | Declare it `tuple` |
+| A CHECK added to the class of a table that is there was ignored | It is added, and refuses what breaks it | Remove it from the class |
+| Text that is not a UUID was saved in a `UUID` field, and then every `find` raised | `ValueError` when saving | Declare it `str` |
+| `strict_schema=True` said nothing of a missing primary key | It raises | Leave it out, or rebuild the table |
+| A `SELECT` in a block saw the rows that the block added while going through it | Its rows are read at once | No option |

@@ -13,6 +13,16 @@ strings. They are written, read, compared and ordered now as what the class decl
 compares text there: '10' that something else wrote in a `float` is not found by `x=10`,
 which looks for '10.0'. Rebuild the column to be rid of it.
 
+### Docs
+
+- [docs/db.md](https://github.com/IperGiove/essential/blob/main/docs/db.md) says how the
+  database works now; its examples are run by the tests, and each statement has one. The README
+  keeps an example. What changed for who comes from 0.34.0, 0.32 or 0.28, and how to get the old
+  behaviour back: [Upgrading](https://github.com/IperGiove/essential/blob/main/docs/db.md#upgrading).
+- `execution_options={"yield_per": n}` reads the rows of `conn.execute()` little by little with a
+  `select()` of SQLAlchemy only: the README said it of `text()` too, which reads them all.
+- The links of the README lead to the guides of its own version, no longer to `main`.
+
 ## 0.34.0 — 2026-12-26
 
 ### Requests: what a caller has to check
