@@ -550,6 +550,31 @@ async def test_close_does_not_need_a_thread_of_the_pool(db):
     go_on.set()
 
 
+def test_a_ctrl_c_as_close_begins_does_not_stop_it(tmp_path, monkeypatch):
+    """It came as the thread that closes the connections started: they stayed open, and the
+    next `close()` waited 35 s for it."""
+    loop, go_on = asyncio.new_event_loop(), threading.Event()
+    db = loop.run_until_complete(_save(tmp_path / "a.db", 1))
+    was, start, run = db._file.opened, db_cli._OwnThread.start, db_cli._OwnThread.run
+
+    def _interrupted(thread):
+        start(thread)
+        raise KeyboardInterrupt
+
+    def _late(thread):
+        go_on.wait(5)
+        run(thread)
+    with monkeypatch.context() as patch:
+        patch.setattr(db_cli._OwnThread, "start", _interrupted)
+        patch.setattr(db_cli._OwnThread, "run", _late)
+        with pytest.raises(KeyboardInterrupt):
+            loop.run_until_complete(db.close())
+        go_on.set()
+        assert was.disposed.wait(5)
+    loop.close()
+    assert not was.writers and os.listdir(tmp_path) == ["a.db"]
+
+
 @pytest.mark.parametrize("waiting", [False, True])
 async def test_whose_connections_are_closed_under_the_mutex_of_their_loop(db, monkeypatch, waiting):
     """Not one that is idle: the last writer closed moves the WAL into the file, 100 ms for

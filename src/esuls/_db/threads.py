@@ -201,8 +201,9 @@ def _in_own_thread[T](fn: Callable[..., T], *args: Any, outlives: bool = False) 
         _OwnThread(None if outlives else asyncio.get_running_loop(), _run).start()
     except BaseException:
         # A Ctrl-C, in `start()`: the thread may be there all the same, at work on a
-        # connection that the caller now gives back.
-        if not done.cancel():
+        # connection that the caller now gives back. One that outlives the loop goes on: it
+        # is the one that closes the connections, and nobody else would.
+        if not outlives and not done.cancel():
             concurrent.futures.wait((done,))
         raise
     return asyncio.wrap_future(done)
