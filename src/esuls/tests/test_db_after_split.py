@@ -1493,7 +1493,8 @@ async def test_the_cancellation_raised_is_the_one_that_came(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("message, together, left", [
-    ((), True, ()), ((), False, ()), (("of a scope around",), False, ("of the scope",))])
+    ((), True, ()), ((), False, ()), (("of a scope around",), False, ("of the scope",)),
+    (("of a scope around",), True, ("of the scope",))])
 @pytest.mark.parametrize("what", ["thread", "own thread", "block"])
 async def test_a_cancel_after_that_of_a_scope_is_not_taken_for_the_scopes(
         db, what, message, together, left):
@@ -1520,8 +1521,6 @@ async def test_a_cancel_after_that_of_a_scope_is_not_taken_for_the_scopes(
         await asyncio.sleep(0)
         await asyncio.sleep(0)
     task.cancel(*message)
-    if together:
-        task.cancel("of the scope")
     loop.call_later(0.01, go.set)
     with pytest.raises(asyncio.CancelledError) as e:
         await task

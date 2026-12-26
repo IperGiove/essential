@@ -141,8 +141,8 @@ class _Cancellations:
     An anyio scope knows its own by the message, and cancels again at every step of the
     loop. Without a pause those steps left no time to the thread: 600 requests took 20-90 s,
     for 1. A `cancel()` of somebody else's among them, a timeout or a server that stops, has
-    no message, or comes in the same step: raised with none, the scope lets it go on. A
-    message that differs is of another scope, around the first or inside.
+    no message: raised with none, the scope lets it go on. A message that differs is of
+    another scope, around the first or inside.
     """
     __slots__ = ("task", "count", "error")
 
@@ -158,7 +158,9 @@ class _Cancellations:
         first, before, self.count = self.error, self.count, self._asked()
         if first is not None:
             sleep(0.001)
-        if self.count - before > 1 or not e.args:
+        # Of two in one step of the loop, the exception is the first; the task has the second.
+        both = self.count - before > 1
+        if not e.args or both and self.task._cancel_message is None:    # type: ignore
             self.error = asyncio.CancelledError()
         elif first is None:             # not `e`: its traceback refers here
             self.error = asyncio.CancelledError(*e.args)
