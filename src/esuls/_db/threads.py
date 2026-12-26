@@ -47,9 +47,25 @@ class _Guard(_thread.RLock):            # type: ignore[misc]    # it can be
 async def _a_step() -> None:
     """For the loop, after a write in a block: 10,000 save(conn=) held it 185 ms. Before
     it, the write went behind those that other tasks began meanwhile, or in the savepoint
-    of one."""
+    of one.
+
+    A cancellation that comes in it is for what the task does next (`_cancel_due`): the
+    write is done, and told cancelled it was in the file all the same."""
     _yielded.t = monotonic()
-    await asyncio.sleep(0)
+    try:
+        await asyncio.sleep(0)
+    except asyncio.CancelledError as e:
+        task = asyncio.current_task()
+        assert task is not None
+        task.uncancel()
+        task.cancel(*e.args)
+
+
+def _cancel_due() -> bool:
+    """Whether the task's next `await` that waits raises a cancellation. The writes of a
+    block do not wait: put off by `_a_step`, it would be so for ever."""
+    task = asyncio.current_task()
+    return task is not None and task._must_cancel       # type: ignore[attr-defined]
 
 
 # How long inline work may keep the event loop before giving it a step

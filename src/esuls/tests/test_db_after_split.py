@@ -1575,6 +1575,59 @@ async def test_a_block_goes_on_after_a_ctrl_c_in_a_task_of_it(db):
     assert await db.count() == 1
 
 
+_IN_BLOCK = {
+    "save": lambda db, conn, i: db.save(_Row(id=str(i), n=1), conn=conn),
+    "update": lambda db, conn, i: db.update_fields(str(i), conn=conn, n=1),
+    "delete": lambda db, conn, i: db.delete(str(i), conn=conn),
+    "update_many": lambda db, conn, i: db.update_many({"n": 1}, conn=conn, id=str(i)),
+    "save_batch": lambda db, conn, i: db.save_batch([_Row(id=str(i), n=1)], conn=conn),
+}
+
+
+@pytest.mark.parametrize("what", _IN_BLOCK)
+async def test_a_write_in_a_block_told_cancelled_is_not_in_the_file(db, what):
+    """The loop had its step after the write, and the cancellation that came in it was told
+    of the write: tried again, an id=None made two rows."""
+    exists = what in ("update", "delete", "update_many")
+    if exists:
+        await db.save_batch([_Row(id=str(i)) for i in range(4000)])
+    done = 0
+
+    async def _series(conn):
+        nonlocal done
+        for i in range(4000):
+            time.sleep(0.00002)
+            await _IN_BLOCK[what](db, conn, i)
+            done += 1
+    async with db.transaction() as conn:
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.03):
+                await _series(conn)
+    assert 0 < done < 4000                      # it came, and not after all of them
+    there = await db.count() if not exists else (
+        4000 - await db.count() if what == "delete" else await db.count(n=1))
+    assert there == done
+
+
+@pytest.mark.parametrize("mode", ["NORMAL", "FULL"])
+async def test_a_cancellation_put_off_by_the_last_write_comes_before_the_commit(tmp_path, mode):
+    db = AsyncDB(tmp_path / "a.db", "rows", _Row, synchronous=mode)
+    await db.count()
+    told = []
+
+    async def _block():
+        async with db.transaction() as conn:
+            await asyncio.sleep(0.012)          # the loop is due a step
+            asyncio.get_running_loop().call_soon(task.cancel)
+            told.append(await db.save(_Row(id="1"), conn=conn))
+    task = asyncio.create_task(_block())
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert told == [True]
+    assert await db.count() == 0
+    await db.close()
+
+
 async def test_a_close_that_is_cancelled_leaves_nothing_of_the_file(tmp_path, monkeypatch):
     from esuls._db.files import _kept
     db = await _save(tmp_path / "a.db", 1)

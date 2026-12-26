@@ -25,7 +25,7 @@ from .old_json import _OLD_JSON, _aliases_of, _has_old_json_list, _list_old_json
 from .state import _db_state_guard, _migrating
 from .stored import _StoredValues
 from .tables import _unclash_index_names
-from .threads import _own_thread_to_the_end
+from .threads import _cancel_due, _own_thread_to_the_end
 
 
 class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
@@ -362,12 +362,18 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
 
         With `turn`, nobody else uses the connection until the caller's next `await`;
         without, it is for `_on_conn` to wait."""
+        if _cancel_due():
+            return self._stopped_before(conn)
         if (self._schema_ready and conn.__class__ is _TransactionConn
                 and conn.path == self._path_str):
             if not turn:
                 return _DONE
             return conn.free() if conn.awaited else _DONE
         return self._ensure_schema_initialized(conn)
+
+    async def _stopped_before(self, conn: ConnLike) -> None:
+        await asyncio.sleep(0)          # raises it
+        await self._ensure_schema_initialized(conn)
 
     def _check_same_file(self, conn: ConnLike) -> None:
         """`conn=` must be a connection to this AsyncDB's file. One of another
