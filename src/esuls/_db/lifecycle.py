@@ -3,6 +3,7 @@
 import asyncio
 import atexit
 import contextlib
+import ctypes
 import functools
 import os
 import sqlite3
@@ -34,7 +35,7 @@ from .models import SchemaType
 from .moves import _forget_moves
 from .old_json import _end_date_checks
 from .schema import _Schema
-from .state import _db_state_guard, _readers, _refuse_if_open_in_the_parent, _this_loop
+from .state import _db_state_guard, _refuse_if_open_in_the_parent, _this_loop
 from .threads import _YIELD_EVERY, _in_own_thread, _own_thread_to_the_end, _wait_out, _yielded
 
 # How long `close()` waits for a reader that keeps the WAL from being emptied, when an
@@ -170,8 +171,11 @@ class _Lifecycle(_Schema[SchemaType]):
                 was.wal_sync.wait()             # it has the -wal open
                 self._file.let_go_in_other_loops(loop, was)
                 _learn_of_a_failure(was)
-                if was.holed is not None:
+                if (hole := was.holed) is not None:
+                    self._file.tell_of_hole(hole)
                     first = _mend_apart(was, _PATIENCE)
+                    if was.holed is None:
+                        self._file.mended(hole)
                 # The last connection closed moves the WAL into the file; here no loop
                 # waits for it. There are no new ones: the file is shut.
                 while was.spare:
@@ -353,14 +357,18 @@ class _Lifecycle(_Schema[SchemaType]):
 @atexit.register
 def _mend_at_exit() -> None:
     """The interpreter closes the connections that `close()` has not, and the last one of
-    a file moves the WAL into it."""
+    a file moves the WAL into it.
+
+    If it cannot be written again, one of ours stays open for good, and no other is the
+    last. The others cannot be told not to move it: `setconfig()` waits for a statement
+    of another thread without letting go of the GIL, which that may need to end."""
     for opened in [file.opened for file in list(_kept)]:
         if opened.holed is None:
             continue
         mine = _mend_apart(opened, 1.0)
-        for conn in (mine, *(w.dbapi for w in list(opened.writers)), *list(_readers)):
-            if opened.holed is not None and conn is not None:
-                with contextlib.suppress(sqlite3.Error):
-                    conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
-        if mine is not None:
+        if mine is None:
+            continue
+        if opened.holed is None:
             mine.close()
+        else:
+            ctypes.pythonapi.Py_IncRef(ctypes.py_object(mine))

@@ -272,6 +272,16 @@ class _File:
             self.distrust(was, error)
             self.opened.holed = self.opened.holed or error
 
+    def tell_of_hole(self, hole: BaseException) -> None:
+        """To an event loop that opens the file while `close()` is at work on it."""
+        with _db_state_guard:
+            self.opened.holed = self.opened.holed or hole
+
+    def mended(self, hole: BaseException) -> None:
+        with _db_state_guard:
+            if self.opened.holed is hole:       # no other fsync has failed since
+                self.opened.holed = None
+
     def trust(self, was: _Opened) -> None:
         """`close()` has emptied the WAL."""
         with _db_state_guard:
@@ -281,7 +291,7 @@ class _File:
         """What was open, for `close()` to dispose of."""
         with _db_state_guard:
             was, self.opened = self.opened, _Opened(self.path)
-            was.shut = True
+            was.shut, self.opened.holed = True, was.holed
             if was.reader is not None:
                 self.disposed = was.disposed
         return was

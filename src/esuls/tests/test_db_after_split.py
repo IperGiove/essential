@@ -798,6 +798,81 @@ def test_a_program_that_ends_without_close_does_not_move_a_wal_with_a_hole(tmp_p
     assert _rows_in(path) == [1, 2]
 
 
+def test_a_program_that_ends_with_a_hole_does_not_wait_for_a_thread_that_reads(tmp_path):
+    """At its end it set an option on the connections of the others, which waits for their
+    statement with the GIL held: one that sorts Decimals needs it."""
+    code = """if True:
+        import asyncio, errno, sys, threading, time
+        from dataclasses import dataclass, field
+        from decimal import Decimal
+        from esuls._db import fsync
+        from esuls.db_cli import AsyncDB
+        @dataclass
+        class Row:
+            n: int = field(metadata={"primary_key": True})
+            d: Decimal = Decimal(0)
+        def fails(fd):
+            raise OSError(errno.EIO, "Input/output error")
+        async def main():
+            db = AsyncDB(sys.argv[1], "rows", Row)
+            await db.save_batch([Row(n, Decimal(n) / 7) for n in range(3000)])
+            fsync._sync_fd = fails
+            try:
+                fsync._fsync_wal(db._file.opened, False)
+            except OSError:
+                pass
+        async def read():
+            db = AsyncDB(sys.argv[1], "rows", Row)
+            while True:
+                await db.find(n__in=list(range(900)), order_by="d", limit=1)
+                begun.set()
+                await asyncio.sleep(0)
+        asyncio.run(main())
+        begun = threading.Event()
+        threading.Thread(target=lambda: asyncio.run(read()), daemon=True).start()
+        begun.wait()
+        time.sleep(0.1)
+    """
+    path = tmp_path / "a.db"
+    subprocess.run([sys.executable, "-W", "ignore", "-c", code, str(path)],
+                   timeout=15, stderr=subprocess.DEVNULL)
+    assert os.path.getsize(f"{path}-wal") > 0       # left for the next who opens it
+    assert _rows_in(path) == list(range(3000))
+
+
+@pytest.mark.parametrize("known", ["before", "as it closes"])
+async def test_who_opens_a_file_as_it_is_closed_knows_of_the_hole(
+        tmp_path, disk, monkeypatch, known):
+    db = await _save(tmp_path / "a.db", 1)
+    file, seen = db._file, []
+    if known == "before":
+        await _fsync_fails(db, disk)
+    else:
+        disk.fails = 1                              # another process's
+    mend = lifecycle._mend_apart
+
+    def _mend_apart(*args):
+        seen.append(file.opened.holed)
+        return mend(*args)
+    monkeypatch.setattr(lifecycle, "_mend_apart", _mend_apart)
+    await db.close()
+    assert len(seen) == 1 and seen[0] is not None
+    assert file.opened.holed is None                # written again since
+
+
+def test_a_writer_closed_off_the_loop_does_not_move_a_wal_with_a_hole(tmp_path):
+    path = str(tmp_path / "a.db")
+    first = sqlite3.connect(path)
+    first.execute("PRAGMA journal_mode=WAL")
+    opened = db_cli._Opened(path)
+    writer = db_cli._Writer(opened)
+    writer.dbapi.execute("CREATE TABLE t (n)")
+    first.close()
+    opened.holed = OSError(errno.EIO, "Input/output error")
+    writer.close()
+    assert os.path.getsize(f"{path}-wal") > 0
+
+
 # ─── a file closed by two loops, or as it is opened ──────────────────────
 
 async def test_close_waits_for_the_one_of_another_loop(tmp_path, monkeypatch):

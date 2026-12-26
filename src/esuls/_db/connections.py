@@ -146,7 +146,8 @@ class _Writer:
             # The last connection to a file moves its WAL into it as it is closed, and an
             # event loop would stand still meanwhile. Set here, not when it is opened: a
             # program that ends without `close()` would leave its rows in the -wal.
-            if _on_a_loop():
+            # Nor may it move a WAL with a hole (`_mend_wal`).
+            if _on_a_loop() or self.opened.holed is not None:
                 self.dbapi.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
             self.dbapi.close()
         with _db_state_guard:
