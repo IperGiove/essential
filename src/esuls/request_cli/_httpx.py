@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from http.cookiejar import CookieJar
 from typing import Union, Optional, Dict, Any, AsyncContextManager
+import copy
 import json
 import ssl
 import threading
@@ -134,11 +136,24 @@ async def _get_domain_client(
         return clients[cache_key]
 
 
+def _with_cookies(client: httpx.AsyncClient, jar: CookieJar) -> httpx.AsyncClient:
+    """The same client, connections and proxies included, with `jar` for cookies.
+
+    httpx keeps in the client the cookies it receives, and needs to: a site can
+    set one and redirect to the page that wants it. But the pooled client is of
+    every call to that domain, and one would be sent the cookies of another.
+    """
+    client = copy.copy(client)
+    client.cookies = jar
+    return client
+
+
 async def close_domain_client(url: str, http2: Optional[bool] = None) -> None:
     """Close pooled HTTP client(s) for a specific domain in the current loop.
 
     Closes every cached variant (verify on/off) for the requested protocol(s);
-    if http2 is None, both h1 and h2 variants are closed.
+    if http2 is None, both h1 and h2 variants are closed. The cookies kept with
+    `keep_cookies=True` stay until `close_shared_client`.
     """
     state = _req_loop_state()
     domain = _extract_domain(url)
@@ -328,9 +343,13 @@ class AsyncRequest(AsyncContextManager['AsyncRequest']):
     Per-call values for headers, cookies, proxy, etc. are honoured: pass
     them to `.request()` and they apply to that call only.
 
+    The cookies received are kept for the next calls, as in a browser: it is
+    the client for a site with a login.
+
     Client-level config (verify_ssl, http2) is set at construction time.
     Passing `proxy` to a per-request call creates a one-shot client for
-    that call; the persistent instance client is unaffected.
+    that call; the persistent instance client is unaffected, but the cookies
+    are the same.
     """
 
     def __init__(
@@ -348,6 +367,7 @@ class AsyncRequest(AsyncContextManager['AsyncRequest']):
         )
         self._http2 = http2
         self._client: Optional[httpx.AsyncClient] = None
+        self._cookies = CookieJar()
 
     async def _ensure_client(self) -> httpx.AsyncClient:
         """Lazily create the persistent client on first use."""
@@ -355,6 +375,7 @@ class AsyncRequest(AsyncContextManager['AsyncRequest']):
             self._client = httpx.AsyncClient(
                 verify=self._verify,
                 http2=self._http2,
+                cookies=self._cookies,
                 follow_redirects=True,
                 limits=httpx.Limits(
                     max_connections=20,
@@ -417,6 +438,7 @@ class AsyncRequest(AsyncContextManager['AsyncRequest']):
                     follow_redirects=follow_redirects,
                     proxy=proxy,
                     http2=self._http2,
+                    cookies=self._cookies,
                     limits=httpx.Limits(
                         max_connections=20,
                         max_keepalive_connections=10,
@@ -472,6 +494,7 @@ class AsyncRequest(AsyncContextManager['AsyncRequest']):
         if self._client:
             await self._client.aclose()
             self._client = None
+        self._cookies.clear()
 
 
 async def make_request(
@@ -501,6 +524,7 @@ async def make_request(
     max_body_bytes: Optional[int] = _DEFAULT_MAX_BODY_BYTES,
     retry_status_codes: Optional[list[int]] = None,
     retry_post: bool = False,
+    keep_cookies: bool = False,
 ) -> Optional[Response]:
     """Execute an HTTP request via a per-domain pooled client (or a one-shot
     client when `proxy` is set). Retry/backoff/skip-pattern semantics are
@@ -513,12 +537,18 @@ async def make_request(
 
     `params` are added to the query of `url`, except the None ones.
 
+    The cookies received are sent again within the call, after a redirect or a
+    retry, and then forgotten: calls for different users do not mix. With
+    `keep_cookies=True` they are kept, and shared by all the calls that pass it,
+    until `close_shared_client`. For one login among many, use an AsyncRequest.
+
     `max_body_bytes` caps the response body (default 100 MB) to protect
     against accidentally OOM-ing on multi-GB responses from attacker-
     controlled URLs. Pass None to disable, or a larger value when
     legitimately downloading big files.
     """
     own_client: Optional[httpx.AsyncClient] = None
+    jar = _req_loop_state()["cookies"][verify_ssl] if keep_cookies else CookieJar()
     try:
         if proxy:
             ssl_context: ssl.SSLContext = (
@@ -531,6 +561,7 @@ async def make_request(
                 follow_redirects=follow_redirects,
                 proxy=proxy,
                 http2=http2,
+                cookies=jar,
                 limits=httpx.Limits(
                     max_connections=20,
                     max_keepalive_connections=10,
@@ -539,7 +570,8 @@ async def make_request(
             )
             client = own_client
         else:
-            client = await _get_domain_client(url, http2=http2, verify_ssl=verify_ssl)
+            client = _with_cookies(
+                await _get_domain_client(url, http2=http2, verify_ssl=verify_ssl), jar)
 
         request_headers = headers.copy() if headers else {}
         if add_user_agent:

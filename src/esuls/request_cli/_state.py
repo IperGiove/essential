@@ -1,6 +1,7 @@
 """Resources bound to an event loop (clients, sessions, browser), and their closing."""
 from __future__ import annotations
 
+from http.cookiejar import CookieJar
 import asyncio
 import threading
 import weakref
@@ -29,8 +30,12 @@ def _req_loop_state() -> dict:
             state = {
                 "client_lock": asyncio.Lock(),
                 "domain_clients": {},                 # cache_key -> httpx.AsyncClient
+                # What `keep_cookies=True` keeps, by verify_ssl: a cookie that
+                # came over an unverified connection is not sent on the others.
+                "cookies": {True: CookieJar(), False: CookieJar()},
                 "cffi_lock": asyncio.Lock(),
                 "cffi_sessions": {True: None, False: None},
+                "cffi_cookies": {},                   # verify_ssl -> curl_cffi Cookies
                 "playwright_lock": asyncio.Lock(),
                 "playwright_browser": None,
                 "playwright_instance": None,
@@ -41,7 +46,8 @@ def _req_loop_state() -> dict:
 
 async def close_shared_client() -> None:
     """Close all per-loop resources (HTTP clients, cffi sessions, playwright browser)
-    bound to the *current* event loop. Resources owned by other loops (if any) are
+    bound to the *current* event loop, and forget the cookies kept with
+    `keep_cookies=True`. Resources owned by other loops (if any) are
     untouched and will be GC'd with the loop they belong to.
     """
     state = _req_loop_state()
@@ -50,11 +56,14 @@ async def close_shared_client() -> None:
             if not client.is_closed:
                 await client.aclose()
         state["domain_clients"].clear()
+        for jar in state["cookies"].values():
+            jar.clear()
     async with state["cffi_lock"]:
         for verify_flag, session in list(state["cffi_sessions"].items()):
             if session is not None:
                 await session.close()
                 state["cffi_sessions"][verify_flag] = None
+        state["cffi_cookies"].clear()
     async with state["playwright_lock"]:
         if state["playwright_browser"] is not None:
             await state["playwright_browser"].close()

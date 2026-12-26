@@ -22,12 +22,15 @@ async def _get_session_cffi(verify_ssl: bool = True) -> AsyncSession:
 
     Two sessions are cached per loop (verify on/off) so callers that opt
     out of TLS verification get a separate session from the secure default.
+    A session keeps no cookies, as it is of every call: with each response it
+    gives all those curl holds, and `make_request_cffi` decides.
     """
     state = _req_loop_state()
     async with state["cffi_lock"]:
         sessions: Dict[bool, Optional[AsyncSession]] = state["cffi_sessions"]
         if sessions[verify_ssl] is None:
             try:
+                from curl_cffi import CurlInfo
                 from curl_cffi.requests import AsyncSession
             except ImportError:
                 raise _missing("curl_cffi", "scraping")
@@ -35,6 +38,8 @@ async def _get_session_cffi(verify_ssl: bool = True) -> AsyncSession:
                 impersonate="chrome",
                 timeout=30,
                 verify=verify_ssl,
+                discard_cookies=True,
+                curl_infos=[CurlInfo.COOKIELIST],
             )
         return sessions[verify_ssl]
 
@@ -57,6 +62,7 @@ async def make_request_cffi(
     max_body_bytes: Optional[int] = _DEFAULT_MAX_BODY_BYTES,
     retry_status_codes: Optional[list[int]] = None,
     retry_post: bool = False,
+    keep_cookies: bool = False,
 ) -> Optional[Response]:
     """HTTP client using curl_cffi for browser TLS impersonation.
 
@@ -68,6 +74,10 @@ async def make_request_cffi(
     `retry_status_codes`; POST and PATCH only with `retry_post=True`. `params`
     are added to the query of `url` in the same way too.
 
+    The cookies received are forgotten at the end of the call, as in
+    `make_request`. With `keep_cookies=True` they are kept, and so are those
+    passed in `cookies`, for the next calls to this function that pass it.
+
     `max_body_bytes` caps the response body. Unlike `make_request`, this
     path cannot abort mid-download (curl_cffi buffers the whole response
     before returning), so the cap is enforced post-read: oversize bodies
@@ -75,16 +85,26 @@ async def make_request_cffi(
     """
     session = await _get_session_cffi(verify_ssl=verify_ssl)
 
+    from curl_cffi import CurlInfo
+    from curl_cffi.requests.cookies import Cookies, CurlMorsel
+    jar = Cookies()
+    if keep_cookies:
+        jar = _req_loop_state()["cffi_cookies"].setdefault(verify_ssl, jar)
+
     async def send() -> Optional[Response]:
+        sent = Cookies(jar)
+        sent.update(cookies)
         cffi_resp = await session.request(
             method=method,
             url=_with_params(url, params),
             headers=headers,
-            cookies=cookies,
+            cookies=sent,
             json=json_data,
             data=data,
             timeout=timeout_request,
         )
+        jar.update_cookies_from_curl(
+            [CurlMorsel.from_curl_format(line) for line in cffi_resp.infos[CurlInfo.COOKIELIST]])
 
         content = cffi_resp.content
         if max_body_bytes is not None and len(content) > max_body_bytes:

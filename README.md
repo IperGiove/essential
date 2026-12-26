@@ -412,6 +412,7 @@ asyncio.run(example1())
 - `method` - HTTP method (GET, POST, PUT, DELETE, etc.)
 - `headers` - Request headers
 - `cookies` - Cookies dict
+- `keep_cookies` - Keep the cookies received for the next calls that pass it too (default: False: they last for the call, redirects and retries included). `AsyncRequest` always keeps its own: use it for a login
 - `params` - URL parameters, added to the query already in `url`. Only `None` values are left out
 - `json_data` - JSON body
 - `files` - Multipart file upload
