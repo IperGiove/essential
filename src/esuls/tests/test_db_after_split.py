@@ -1670,8 +1670,13 @@ def test_a_ctrl_c_as_a_block_writes_stops_it(tmp_path, how):
                         signal.raise_signal(signal.SIGINT)
                 await db.save(_Row(id=str(i)), conn=conn)
                 done.append(i)
-    with pytest.raises(asyncio.CancelledError if how == "cancel" else KeyboardInterrupt):
-        asyncio.run(_block())
+    # Python's own handler: a shell starts what it runs in the background with none.
+    handler = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        with pytest.raises(asyncio.CancelledError if how == "cancel" else KeyboardInterrupt):
+            asyncio.run(_block())
+    finally:
+        signal.signal(signal.SIGINT, handler)
     assert 300 <= len(done) < 20_000
     assert asyncio.run(db.count()) == 0
     asyncio.run(db.close())
