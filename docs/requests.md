@@ -160,7 +160,7 @@ win over those of the client.
 
 | Parameter | Default | One request | |
 |---|---|---|---|
-| `proxy` | | | URL of the proxy for every request, `http://user:password@host:port`. The user and the password can be written as they are: only a `%` followed by two hexadecimal digits has to be `%25`. No error shows the password. A wrong port, no host or a scheme that the kind does not have raises `ValueError` here |
+| `proxy` | | | URL of the proxy for every request, `http://user:password@host:port`. The user and the password can be written as they are: only a `%` followed by two hexadecimal digits has to be `%25`. No error shows the password written here; one in a proxy of the environment, as `HTTP_PROXY`, can be shown if that is not a valid URL. A wrong port, no host or a scheme that the kind does not have raises `ValueError` here |
 | `verify_ssl` | `True` | | `False`: no certificate check, never with secrets |
 | `http2` | `True` | | `"httpx"` only |
 | `retry` | `Retry()` | x | What is repeated, below |
@@ -537,12 +537,15 @@ asyncio.run(main())
 
 ## Upgrading from 0.34
 
-Every client but Playwright:
-
 | Before | Now | For the old behaviour |
 |---|---|---|
+| An error could show the password of `proxy`: in `Client("cffi")`, and in `make_request` and `AsyncRequest` for one that is not a valid URL | None does. The exceptions have the same types, with another text | |
+| Some passwords did not work as they are: with `/`, `?` or `#` anywhere, with `[` or `]` in `Client`, with a space or an `@` in `Client("cffi")` | They do. Percent-encoded, they work as before | |
+| `Client` refused a `socks://` proxy | `"cffi"` takes it as SOCKS 4, `"playwright"` as SOCKS 5 | |
+| `Client("cffi")` with an old curl_cffi sent an empty user and password to `http://@host:port` | It sends none | |
+| `Client("cffi")` and `make_request_cffi(keep_cookies=True)` could go on sending a cookie that the site had deleted | They do not | Pass it in `cookies=` |
 | `close_shared_client`, `close_domain_client` and the end of an `AsyncRequest` left open, until the end of its call, a connection through a proxy that had failed, or opened after an earlier closing | They close them all | |
-| Through a proxy whose TLS handshakes failed, calls beyond the 20 connections waited `timeout_request` for one that never came | They go on with a new client, and it does not count as an attempt | |
+| With httpx, through a proxy whose TLS handshakes failed, calls beyond the 20 connections waited `timeout_request` for one that never came | They go on with a new client, and it does not count as an attempt | |
 | One such failure closed, at the end of the calls in progress, the good connections of that client too | Ten do | |
 
 `make_request_playwright` and `Client("playwright")`: tf-playwright-stealth is

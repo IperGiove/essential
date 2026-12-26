@@ -18,7 +18,8 @@
   cannot be one, as `host:port:user:password`. Such passwords work now, with no
   need to percent-encode them.
 - `Client(proxy=)` refused proxies that work: with `[`, `]`, `/`, `?` or `#` in
-  the password, and `socks://` with `"cffi"` and `"playwright"`.
+  the password, and `socks://` with `"cffi"` and `"playwright"`. `/`, `?` and `#`
+  did not work in `make_request` and `AsyncRequest` either.
 - `Client("cffi")` and `make_request_cffi(keep_cookies=True)` kept sending a
   cookie that the site had deleted: always with curl_cffi 0.16 or later, that a
   new install gets, and with the others if it was in a redirect. A request in
