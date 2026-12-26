@@ -30,11 +30,15 @@ Some checks do more than read pages:
 
 - `auth` sends wrong passwords. It can ban your IP (fail2ban, a WAF), and with
   `--username` of a real account it can lock that account.
-- `ratelimit` sends a burst, `paths` and `exposed` hundreds of requests.
+- `ratelimit` sends a burst, `paths` hundreds of requests, `exposed` about 50.
 - `ports` connects to the ports of the host; `dns` asks its nameservers for a
   zone transfer.
-- `--check-open-relay` and `--check-plaintext-auth` talk to its mail and FTP
-  servers. Both are off unless you ask.
+- `--check-open-relay` asks the MX hosts to take a message for an outside
+  address. It never sends `DATA`, so no mail is sent. It is off unless you ask,
+  and never part of `full`.
+- `--check-plaintext-auth` sends one login step to the FTP and mail servers that
+  offer TLS, to see whether they insist on it. It never sends a password. It is
+  off unless you ask, and `full` does not use it.
 
 `full` runs `auth`, `ratelimit`, `ports` and `dns` too: leave one out with
 `--skip auth`, one `--skip` for each check.
@@ -53,32 +57,36 @@ assumed. Redirects are not followed. Counts are of one run with the defaults.
 | `methods` | PUT, DELETE, CONNECT, PATCH, TRACE advertised; TRACE answered | 1 OPTIONS and 1 TRACE. Nothing is written |
 | `ratelimit` | Whether a burst is ever refused (429, 403, 503) | `-n` requests, 60 |
 | `auth` | Whether wrong logins are ever refused | Up to `--max-attempts` (25) POSTs, one at a time |
-| `ports` | Open ports; databases and admin APIs reachable; Redis without a password; FTP and mail without TLS | A TCP connection to 39 ports and the one in the URL; a second to the known services that are open; one `PING` to Redis |
+| `ports` | Open ports; databases and admin APIs reachable; Redis without a password; FTP and mail without TLS | A TCP connection to 39 ports, and to the one the URL names; a second to the open FTP, SSH and mail ports; one `PING` to an open Redis |
 | `tls` | Certificate expiry, names and trust; TLS 1.0 and 1.1 | Up to 4 handshakes |
 | `email` | MX, SPF, DMARC, DKIM | 3 DNS queries, and 1 for each `--selector` |
-| `dns` | Open resolver, zone transfer, DNSSEC | DNS queries; to each nameserver 1 recursive query and 1 zone transfer attempt; 1 recursive query to the host itself when it is not the domain |
+| `dns` | Open resolver, zone transfer, DNSSEC | DNS queries; to each nameserver address 1 recursive query and 1 zone transfer attempt; 1 recursive query to the host itself when it is not the domain |
 
 Details that change how a result reads:
 
 - `exposed` reports a path only when it answers 200 and its content is what the
-  name says, so a site that answers 200 to everything gives no finding. Secret
-  values are not printed.
+  name calls for, so an ordinary page served with 200 for every path is not
+  reported. The evidence gives key names, sizes and first bytes, not the values.
 - `paths` counts 200, 201, 202, 204, 301, 302, 303, 307, 308, 401 and 403 as
   "exists", and drops an answer that looks like the one for a path that does not
   exist. With `-e php,bak` the words with `%EXT%` are tried too. With
   `--recursive` it goes into the found paths that have no dot in the last part,
-  `--depth` levels (2). If the 3 first requests fail, nothing else is sent.
+  `--depth` levels (2). If all the 3 first requests fail, no word is tried.
 - `auth` stops at the first defence: a 429, or, after a normal answer, a 403,
   503, 423 or a message such as "too many attempts". If 3 attempts time out and
   none was ever answered, it asks for the base URL once (not counted in the
   report): if that is silent too, it stops.
-- `ratelimit` and `auth` report "could not be assessed" when no request was
-  answered normally: check `--path`, `--method` and the data sent.
+- `ratelimit` and `auth` report "could not be assessed" when requests are
+  answered but none normally: check the path, the method and the data sent. When
+  none is answered there is no finding, only the error.
 - On a loopback target (`127.0.0.1`, `localhost`) a limit that never fires is
   only information, as servers often exempt local traffic. Add
   `-H 'X-Forwarded-For: 203.0.113.7'` to be seen as a remote client.
-- `tls`, `email` and `dns` do not use HTTP. `email` and `dns` are skipped for an
-  IP address or `localhost`.
+- `ports` connects to TCP ports; on 465, 993 and 995, if open, it makes a TLS
+  connection and adds an `info` finding. `--no-banner` leaves out this and the
+  reading of the service banners.
+- `ports`, `tls`, `email` and `dns` do not use HTTP. `email` and `dns` are skipped
+  for an IP address, `localhost` or a name without a dot.
 
 ## Options
 
@@ -86,9 +94,9 @@ Every command takes these. A check that does not use one ignores it.
 
 | Option | Default | |
 |---|---|---|
-| `-c`, `--concurrency` | 10 | Requests at the same time, in one check. `headers`, `cors`, `methods` and `auth` send one at a time |
+| `-c`, `--concurrency` | 10 | Requests at the same time, in one check. `headers`, `cors`, `methods`, `auth`, `tls` and `email` send one at a time |
 | `--timeout` | 10 | Seconds, see [Times](#times) |
-| `--delay` | 0 | Seconds waited before each HTTP request and port connection |
+| `--delay` | 0 | Seconds waited before each HTTP request and each connection of the port scan. The connections for the banners and the Redis `PING` are not delayed |
 | `-H 'Name: value'` | | One more request header; can be repeated |
 | `--cookie` | | The `Cookie` header, as `sid=abc` |
 | `--user-agent` | `esuls-probe/1 (self-assessment)` | |
@@ -104,9 +112,9 @@ and `--ports`, `--no-banner`, `--selector`):
 | `paths` | `-w FILE` (built-in list), `-e` (none), `--recursive` (off), `--depth` (2) |
 | `ratelimit` | `--path` (`/`), `--method` (`GET`), `--data`, `-n` (60) |
 | `auth` | `--auth-path` (`/login`), `--auth-method` (`POST`), `--user-field` (`username`), `--pass-field` (`password`), `--username` (`esuls-probe@invalid.example`), `--content-type` `form` or `json` (`form`), `--max-attempts` (25) |
-| `ports` | `--ports 22,80,8000-8010`, `--no-banner`, `--check-plaintext-auth` |
+| `ports` | `--ports 22,80,8000-8010`, `--no-banner`, `--check-plaintext-auth` (never sends a password, not used by `full`) |
 | `tls` | `--port` (the one in the URL, else 443) |
-| `email` | `--selector` (none is guessed), `--check-open-relay`, `--mx-port` (25) |
+| `email` | `--selector` (none is guessed), `--check-open-relay` (never sends `DATA`, never in `full`), `--mx-port` (25) |
 | `full` | `--skip CHECK` |
 
 ## Times
@@ -136,17 +144,21 @@ The exit code of the command, and `report.exit_code`:
 |---|---|
 | 0 | Nothing above `info` |
 | 1 | A finding `low` or higher |
-| 3 | An error. The findings there are still hold |
+| 3 | An error. The findings reported with it still hold |
+
+A wrong option on the command line exits with 2.
 
 No finding does not mean that all is well: look at the errors and the counts
-first. For each check the report has `requests`, `failures` and `duration_s`.
+first. For each check that ran, the report has `requests`, `failures` and
+`duration_s`; a skipped check has none.
 
 - A failure is a request with no usable response: refused, timed out, a
   certificate not verified, a body that cannot be decoded.
 - `<check>: target unreachable (...)` in the errors means that every request of
-  that check failed: it assessed nothing. The first failure is in the brackets.
-- With some failures and not all, there is no error: the check saw less than it
-  should have.
+  an HTTP check failed: it assessed nothing. The first failure is in the
+  brackets.
+- When some of its requests fail and not all, an HTTP check adds no error: it saw
+  less than it should have. `email` adds an error for each query that fails.
 - Other errors: `tls` that cannot connect, a DNS query of `email` that fails, a
   host `ports` cannot resolve, and a check that raised in a `full` run.
 
@@ -160,7 +172,8 @@ Each HTTP check runs under its own simulated client address, sent in
 `X-Forwarded-For` (203.0.113.11, .12, ...), so that a limit reached by one check
 is not counted against the next. A server that does not trust that header counts
 them all together. With your own `-H 'X-Forwarded-For: A.B.C.D'` the first HTTP
-check uses it and the others vary its last number. As the header is there, a
+check uses A.B.C.D, the second A.B.C.12, the third A.B.C.13 and so on, so one of
+them can be A.B.C.D again. As the header is there, a
 loopback target gets no exemption in a full run.
 
 `headers`, `exposed`, `cors`, `methods` and `paths` share their connections,
@@ -220,7 +233,7 @@ asyncio.run(main())
 
 The functions are `check_` and the name of the command. Each takes the target,
 `ProbeOptions` (the fields are `concurrency`, `timeout`, `delay`, `headers`,
-`cookie`, `user_agent`, `insecure`) and keyword arguments:
+`cookie`, `user_agent`, `insecure`) and these keyword arguments:
 
 | Function | Keyword arguments |
 |---|---|
@@ -235,15 +248,18 @@ The functions are `check_` and the name of the command. Each takes the target,
 | `check_dns` | |
 
 The HTTP checks also take `client`, an `httpx.AsyncClient` to use instead of
-their own. `run_full_probe` takes `checks`, `client`, the arguments above with a
-prefix (`ratelimit_path`, `auth_max_attempts`, ...), `wordlist`, `extensions`,
-`recursive`, `depth`, `ports`, `banner`, `tls_port` and `selectors`.
+their own. `run_full_probe` takes `checks`, `client`, the arguments of
+`check_ratelimit` with the prefix `ratelimit_` and those of `check_auth` with
+`auth_` (`ratelimit_path`, `auth_max_attempts`, `auth_user_field`, ...),
+`wordlist`, `extensions`, `recursive`, `depth`, `ports`, `banner`, `selectors`
+and `tls_port` (the `port` of `check_tls`). It does not take the `path` of
+`check_cors`, `plaintext_auth`, `check_open_relay` or `mx_port`.
 
 ## Upgrading from 0.34
 
 | Before | Now | For the old behaviour |
 |---|---|---|
 | A response that kept arriving had no time limit | It ends after 3 times `--timeout` and is a failure | No switch: raise `--timeout` |
-| `auth` on a target that never answered sent all its attempts | 3, and one request for the base URL | No switch. The report said "target unreachable" then too |
+| `auth` sent all its attempts to a target that answered none | If they time out and the base URL is silent too: 3, and one request for the base URL. Attempts refused or closed at once are all still sent | No switch. The report said "target unreachable" then too |
 | Each check of `full` opened its own connections | `headers`, `exposed`, `cors`, `methods`, `paths` share them | Run each check with its own command |
 | `br` and `zstd` were asked for when their packages were installed | `gzip` and `deflate` | `-H 'Accept-Encoding: gzip, deflate, zstd'` for zstd. A `br` body is no longer decoded |
