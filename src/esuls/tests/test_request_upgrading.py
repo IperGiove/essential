@@ -12,9 +12,12 @@ Rows proved elsewhere:
 - AsyncRequest and `proxy`: test_request_cookies.py,
   test_async_request_keeps_its_cookies_with_a_proxy_too (they are shared) and
   test_cookies_kept_by_a_proxied_call (make_request shares none by default);
-- the growing wait of Playwright after a 429: test_request_playwright_timing.py.
+- the growing wait of Playwright after a 429: test_request_playwright_timing.py;
+- redirect loops, URLs that cannot be requested, mistakes in the call and what
+  `json_response_check` accepts: test_request_failures.py.
 """
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -108,6 +111,30 @@ async def test_a_wrong_json_is_asked_again_by_the_caller(server, client):
     assert len(server.seen) == 3  # one request for each call
 
 
+@httpx_only
+@pytest.mark.parametrize("body", [b'["data"]', b'"the data"'])
+async def test_the_key_checked_by_the_caller(server, client, body):
+    server.body = body
+    response = await client(server.url, json_response=True)
+    assert "data" in response.json()
+
+
+# ─── NaN, that make_request_cffi sent ─────────────────────────────────────
+
+
+async def test_nan_sent_with_data(server):
+    bodies = []
+    server.reply = lambda request: (bodies.append(request.headers["content-length"]) or (200, [], b""))
+    body = json.dumps({"a": float("nan")})
+    response = await make_request_cffi(
+        server.url, method="PUT", data=body, headers={"Content-Type": "application/json"})
+    assert response.status_code == 200 and bodies == [str(len(body))]
+
+
+def test_the_old_reset_of_the_browser_is_gone():
+    assert not hasattr(_playwright, "_reset_playwright_browser")
+
+
 # ─── attempts and time ────────────────────────────────────────────────────
 
 
@@ -178,7 +205,6 @@ async def test_cffi_keeps_the_cookies_passed_again(server):
 
 @pytest.mark.parametrize("module, name", [
     (_httpx, "_domain_client"),
-    (_playwright, "_discard_playwright_browser"),
     (_playwright, "_get_playwright_browser"),
     (_retry, "_apply_jitter"),
 ])

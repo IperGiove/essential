@@ -1,7 +1,8 @@
 # Requests
 
 `make_request`, `AsyncRequest`, `make_request_cffi` and `make_request_playwright`.
-All are async and return a `Response`, or `None` when the request fails.
+All are async and return a `Response`, or `None` when the request fails. They
+take `http://` and `https://` URLs.
 
 - [Which client](#which-client)
 - [When a request is repeated](#when-a-request-is-repeated)
@@ -94,14 +95,14 @@ asyncio.run(main())
 
 | What happens | Repeated |
 |---|---|
-| Network error or timeout | yes |
+| Network error or timeout; a browser that crashes or hangs | yes |
 | 408, 429, any 5xx | yes |
 | Any other status: 404, 403, a redirect not followed | no, unless in `retry_status_codes` |
 | A status in `no_retry_status_codes` | no, even if it is 5xx |
 | A failed status whose body contains `skip_response` | no |
 | A 2xx without the JSON asked with `json_response` | no |
 | A body larger than `max_body_bytes` | no |
-| Unsupported scheme (`ftp://`), redirect loop | `make_request`, `AsyncRequest`: no. The other two: yes |
+| A URL that cannot be requested, a redirect loop | no |
 
 **POST and PATCH are sent once**, whatever happens: after a 500 or a lost
 connection nobody knows whether the server did it, and a second one could do it
@@ -138,6 +139,11 @@ A failed request does not raise: the call returns `None`. The reason is only in
 the log (loguru, mostly at DEBUG, with the start of the body of a failed
 status).
 
+A URL that cannot be requested gives `None` at once, with a warning in the log:
+not `http://` or `https://` (`file://`, `data:`, `example.com` with no scheme),
+no host, or not a URL. So a URL taken from a page needs no check first for
+these.
+
 `force_response=True` returns the `Response` of a failed status instead of
 `None`. Check `status_code`: a `Response` is always true, a 404 too. You still
 get `None` when there is no such response to give:
@@ -148,17 +154,17 @@ get `None` when there is no such response to give:
 - it was a 2xx without the JSON asked for.
 
 `json_response=True` (`make_request`, `AsyncRequest`) returns `None` for a 2xx
-whose body is not JSON. `json_response_check="key"` also wants that key at the
-top of the object; it works only with `json_response=True`. Use it only where
-the body is a JSON object: a bare number raises `TypeError`.
+whose body is not JSON. `json_response_check="key"` also wants a JSON object
+with that key: a list, a string, a number or `null` give `None`. It works only
+with `json_response=True`.
 
 `skip_response` (a string or a list, `make_request` and `AsyncRequest`) is for a
 failed status that will not change: if the body contains one of the strings, it
 is not repeated. It does not look at a 2xx.
 
-What does raise: a missing extra (`ModuleNotFoundError`), and mistakes in the
-call, such as `json_data` that cannot be made into JSON (`make_request_cffi`
-returns `None` for this one).
+What does raise, in every client: a missing extra (`ModuleNotFoundError`), and
+mistakes in the call, such as a `url` that is not a `str` (`TypeError`) or
+`json_data` that cannot be JSON (`TypeError`; `ValueError` for NaN).
 
 ```python
 import asyncio
@@ -186,7 +192,8 @@ asyncio.run(main())
 
 **Within a call**, the cookies a site sets are sent back after a redirect or a
 retry. When the call ends they are forgotten: two calls never share a session by
-accident.
+accident. `make_request` and `AsyncRequest` ignore a cookie whose name or value
+is not ASCII.
 
 **Across calls** there are two ways:
 
@@ -253,6 +260,13 @@ asyncio.run(main())
   - `make_request_cffi` (30 s): the whole attempt.
   - `make_request_playwright` (15 s): each step of the browser. An attempt that
     hangs is cut after `2 × (timeout_request + wait_seconds) + 15` s.
+
+After a Playwright call that hung, the next one can wait up to 5 s while the
+browser is checked, and replaced if it no longer answers.
+
+Where Playwright is installed but Chromium is not (`playwright install
+chromium`), its calls are repeated and give `None`: the reason is only in the
+debug log.
 
 **Size**: `max_body_bytes` (100 MB, `None` for no limit). A larger body gives
 `None`. `make_request` and `AsyncRequest` stop the download;
@@ -331,7 +345,8 @@ Pass `url` first and everything else by name. **R** `make_request`,
 ### How `params` are sent
 
 - Only `None` values are left out. `0`, `False` (as `false`) and `""` are sent.
-- A list repeats the key (`tag=a&tag=b`); a dict is sent as JSON.
+- A list repeats the key (`tag=a&tag=b`), an empty one adds nothing; a dict is
+  sent as JSON.
 - The query already in `url` stays as written, so a signed URL stays valid. A
   key given again in `params` replaces it; `None` does not remove it.
 - `make_request_cffi` may rewrite percent-encoding that is not needed (`%41`
@@ -369,6 +384,11 @@ asyncio.run(main())
 | Every status that was not 2xx was repeated | Only 408, 429 and 5xx (and network errors) | `retry_status_codes=list(range(300, 600))` |
 | With `json_response=True`, a 2xx without the expected JSON was repeated | `None` at once | Call again yourself |
 | Playwright repeated a page left on a 3xx | It waits for the cookie challenge, up to `timeout_request` more, and does not repeat | `retry_status_codes=[301, 302, 303, 307, 308]` |
+| A redirect loop, or `ftp://`, was repeated | `None` at once | No option |
+| An invalid URL raised in `make_request` and `AsyncRequest`; `make_request_cffi` and Playwright repeated it | `None` at once, with a warning | No option: check for `None` |
+| `make_request_cffi` took `example.com` as `http://example.com`; it and Playwright read `file://`; Playwright opened `data:` and `example.com` too | `None`: only `http://` and `https://` | Write the scheme. Read files with `open` |
+| `make_request_cffi` and Playwright gave `None` for a mistake in the call, such as a `url` that is `None`; cffi sent NaN in `json_data` | It raises | Catch the exception. For NaN, send the body with `data=` |
+| `json_response_check` accepted a list or a string that contained the key; a number raised | Only an object with the key: otherwise `None` | Leave it out, and check `response.json()` yourself |
 | Playwright waited the same after a 429 | The wait grows | No option |
 | `make_request`, `AsyncRequest`: `max_attempt` 10 | 3 | `max_attempt=10` |
 | No limit for the whole call | `total_timeout` 300 s | `total_timeout=None` |
@@ -377,4 +397,4 @@ asyncio.run(main())
 | With `params`, the query already in `url` was lost or rewritten | Kept | Remove it from `url` |
 | Cookies passed to the next calls, with `make_request_cffi` also those in `cookies=` | Forgotten at the end of the call | `keep_cookies=True`, or `AsyncRequest` |
 | `AsyncRequest` calls with `proxy` did not share cookies | They do | Use `make_request` for those calls |
-| Private names (`_...`) could be imported or patched on `esuls.request_cli` | They are in its modules: `_httpx`, `_cffi`, `_playwright`, `_retry`, `_state`, `_url`, `_response` | Import or patch them there. `_get_domain_client` is now `_domain_client`, `_reset_playwright_browser` is `_discard_playwright_browser` |
+| Private names (`_...`) could be imported or patched on `esuls.request_cli` | They are in its modules: `_httpx`, `_cffi`, `_playwright`, `_retry`, `_state`, `_url`, `_response` | Import or patch them there. `_get_domain_client` is now `_domain_client`; `_reset_playwright_browser` is gone |

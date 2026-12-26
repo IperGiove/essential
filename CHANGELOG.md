@@ -20,6 +20,13 @@ says how to get the old behaviour back.
 - `params`: only None is left out (`page=0` was dropped, `make_request_cffi`
   sent "None"), and the query already in the URL is kept.
 - With `json_response=True` a 2xx without the expected JSON gives None at once.
+  `json_response_check` wants a JSON object with the key.
+- Only `http://` and `https://` URLs are requested; any other, or an invalid one,
+  gives None at once with a warning. `make_request_cffi` and Playwright could
+  read local files.
+- Mistakes in the call, as `json_data` that is not JSON, raise in every client.
+  `make_request_cffi` and Playwright gave None after repeating them.
+- Redirect loops and unsupported schemes are not repeated.
 - Playwright waits for a cookie challenge instead of repeating the 3xx, and
   waits longer after each 429.
 
@@ -27,7 +34,11 @@ says how to get the old behaviour back.
 
 - `make_request` closes the clients of domains no longer asked: after 300
   domains, 300 sockets stayed open.
-- A page that hangs no longer closes the Playwright browser of the other calls.
+- A page that hangs no longer closes the Playwright browser of the other calls,
+  and a browser that hangs is replaced however the call ends.
+- What a server answers no longer raises or fails the call: a charset that does
+  not exist, a redirect to port 99999, a cookie that is not ASCII.
+- Closing the clients no longer collides with the calls that start meanwhile.
 
 ### Docs
 

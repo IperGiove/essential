@@ -7,7 +7,7 @@ A Python utility library for async database operations, HTTP requests, and paral
 - **AsyncDB** - Type-safe async SQLite with dataclass schemas
 - **Async HTTP client** - High-performance HTTP client with retry logic and connection pooling
 - **Parallel utilities** - Async parallel execution with concurrency control
-- **CloudFlare bypass** - curl-cffi integration for bypassing protections
+- **Browser TLS fingerprint** - `make_request_cffi` (curl-cffi) sends requests with the TLS fingerprint of a browser
 
 ## Installation
 
@@ -385,7 +385,7 @@ async def main():
 asyncio.run(main())
 ```
 
-Which client to use (httpx, curl_cffi for CloudFlare and the like, Playwright),
+Which client to use (httpx, curl_cffi with a browser's TLS fingerprint, Playwright),
 retries, failures, cookies, limits and all the parameters:
 [docs/requests.md](https://github.com/IperGiove/essential/blob/main/docs/requests.md).
 
