@@ -33,6 +33,11 @@ there, as any other. Tables without such a column were never touched by it.
   any index; the same of a filter by the second column of a primary key of two.
 - `update_fields` sets `updated_at` to now also with an expression among the values,
   `n=db.col("n") + 1`: there it kept one given by hand. `update_many` goes on keeping it.
+- **`conn.execute()` in a `transaction()`, and in a migration, stood still on indented SQL**:
+  each space in front of the statement doubled the time to look at it, 0.9 s with 24 of them and
+  3.6 s with 26, the event loop with it.
+- `;COMMIT`, and `;ROLLBACK`, in a `transaction()` are refused as `COMMIT` is: the block was
+  saved, and then raised that it had been rolled back.
 
 ### Docs
 

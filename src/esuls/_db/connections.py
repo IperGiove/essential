@@ -26,10 +26,13 @@ if TYPE_CHECKING:
     from .threads import _WriterThread
 
 
-# SQL that ends a transaction: COMMIT, END, ROLLBACK but not ROLLBACK TO (a
-# savepoint's), after any comments.
+# What SQLite skips before the first word of a statement: spaces, comments, `;`. `*+` never
+# goes back: with `*` each space of an indented one doubled the time to look at it.
+_BEFORE_SQL = r"(?:[\s;]|--[^\n]*|/\*.*?\*/)*+"
+
+# SQL that ends a transaction: COMMIT, END, ROLLBACK but not ROLLBACK TO, of a savepoint.
 _ENDS_IT = re.compile(
-    r"(?:\s+|--[^\n]*(?:\n|$)|/\*.*?\*/)*(COMMIT|END|ROLLBACK(?!\s+(TRANSACTION\s+)?TO\b))\b",
+    _BEFORE_SQL + r"(COMMIT|END|ROLLBACK(?!\s+(TRANSACTION\s+)?TO\b))\b",
     re.IGNORECASE | re.DOTALL,
 )
 

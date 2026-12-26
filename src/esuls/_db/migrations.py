@@ -13,6 +13,7 @@ from sqlalchemy import text
 from sqlalchemy.engine import Connection, CursorResult
 
 from .block import ConnLike, _AwaitableConn, _read_at_once
+from .connections import _BEFORE_SQL
 
 # ─── file-based migrations ───────────────────────────────────────────────
 #
@@ -167,8 +168,7 @@ class _Ran:
 
 
 _ENDS_TRANSACTION = re.compile(
-    r"(?:\s+|--[^\n]*(?:\n|$)|/\*.*?\*/)*"
-    r"(COMMIT|END|ROLLBACK(?!\s+(TRANSACTION\s+)?TO\b)|BEGIN)\b",
+    _BEFORE_SQL + r"(COMMIT|END|ROLLBACK(?!\s+(TRANSACTION\s+)?TO\b)|BEGIN)\b",
     re.IGNORECASE | re.DOTALL,
 )
 
@@ -195,8 +195,8 @@ class _MigrationConn(_AwaitableConn):
         )
 
     def _check(self, statement: Any) -> None:
-        if _ENDS_TRANSACTION.match(str(statement)):
-            self._refuse(f"run {str(statement).split()[0].upper()}")
+        if (found := _ENDS_TRANSACTION.match(str(statement))) is not None:
+            self._refuse(f"run {found[1].upper()}")
 
     def execute(self, statement: Any, *args: Any, **kwargs: Any) -> _Ran:
         self._check(statement)
