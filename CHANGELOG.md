@@ -131,8 +131,7 @@ On such a column `find(order_by="c", limit=10)` sorted the table on the event lo
   write lock while it waited for it: the others' writes waited up to 5 s, now 2 ms,
   and `close()` itself 0.1 s. With SQLite 3.51.2 or older it is as before.
 - `checkpoint("TRUNCATE")`, and `"RESTART"` and `"FULL"`, did the same for up to 30 s, and
-  the writes of other processes failed. They wait for the reader as before, not with the
-  write lock.
+  the writes of other processes failed. Now 10 s at most, and they do not.
 - Under `synchronous="FULL"` writes were confirmed with no fsync once another program had
   deleted the `-wal` of the open file. They are refused now, until `close()`, which moves
   into the file what they had written.

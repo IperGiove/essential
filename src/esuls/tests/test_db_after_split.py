@@ -411,7 +411,9 @@ async def test_a_wal_that_was_deleted_confirms_nothing(tmp_path):
 
 async def test_an_io_error_of_a_file_closed_since_does_not_distrust_the_next(db, monkeypatch):
     def fail(key, dbapi, lock):
-        db._file.trust(db._file.shut())         # `close()`, in another loop
+        was = db._file.shut()                   # `close()`, in another loop
+        db._file.trust(was)
+        was.disposed.set()
         lock.hand_over()
         error = sqlite3.OperationalError("disk I/O error")
         error.sqlite_errorcode = sqlite3.SQLITE_IOERR_FSYNC
@@ -425,24 +427,49 @@ async def test_an_io_error_of_a_file_closed_since_does_not_distrust_the_next(db,
     reader.dispose()
 
 
-async def test_others_write_while_a_checkpoint_waits_for_a_reader(db):
-    """SQLite waits for it with the write lock held: 30 s, and the writes of other
-    processes failed."""
-    path = db._path_str
+async def test_a_checkpoint_ends_beside_reads_that_overlap(db):
+    """Asked for again and again, not to wait for the readers with the write lock held, it
+    found one at every attempt: 30 s, and the WAL as long as before."""
+    path, stop = db._path_str, threading.Event()
+
+    def _read():
+        with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as conn:
+            while not stop.is_set():
+                conn.execute("BEGIN")
+                conn.execute("SELECT count(*) FROM rows").fetchone()
+                time.sleep(0.01)
+                conn.execute("COMMIT")
+
+    def _write():
+        with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as conn:
+            while not stop.is_set():
+                conn.execute("UPDATE rows SET n = n + 1")
+                time.sleep(0.005)
     await db.save(_Row(name="a"), skip_errors=False)
-    with (contextlib.closing(sqlite3.connect(path, isolation_level=None)) as reader,
-          contextlib.closing(sqlite3.connect(path, isolation_level=None, timeout=0.5)) as other):
+    threads = [threading.Thread(target=f) for f in (_read, _read, _read, _write)]
+    for thread in threads:
+        thread.start()
+    try:
+        await asyncio.sleep(0.05)
+        async with asyncio.timeout(5):
+            assert (await db.checkpoint("TRUNCATE"))[0] == 0
+    finally:
+        stop.set()
+        for thread in threads:
+            thread.join()
+
+
+async def test_a_checkpoint_gives_up_before_the_writes_that_wait_for_it(db, monkeypatch):
+    """A long read keeps it waiting, and it has the write lock: after 30 s the writes of
+    other processes failed."""
+    assert db_cli._CHECKPOINT_WAIT < 30
+    monkeypatch.setattr(db_cli, "_CHECKPOINT_WAIT", 0.2)
+    await db.save(_Row(name="a"), skip_errors=False)
+    with contextlib.closing(sqlite3.connect(db._path_str, isolation_level=None)) as reader:
         reader.execute("BEGIN")
         reader.execute("SELECT * FROM rows").fetchall()
         await db.save(_Row(name="b"), skip_errors=False)
-        checkpoint = asyncio.create_task(db.checkpoint("TRUNCATE"))
-        await asyncio.sleep(0.1)
-        other.execute("INSERT INTO rows (id, name, n) VALUES ('c', 'c', 0)")
-        await db.save(_Row(name="d"), skip_errors=False)
-        assert not checkpoint.done()
-        reader.execute("COMMIT")
-        assert (await checkpoint)[0] == 0
-    assert os.path.getsize(f"{path}-wal") == 0
+        assert (await db.checkpoint("TRUNCATE"))[0] == 1
 
 
 # ─── a file closed by two loops, or as it is opened ──────────────────────
