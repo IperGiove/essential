@@ -134,9 +134,29 @@ def _cancelled_again(
 
 
 # Raised by a signal in the code that is running, not at an `await` alone. What waits for a
-# thread then blocks until it has ended: whoever is above would undo the transaction, and
-# what the thread still wrote was committed row by row.
+# thread of its own then blocks until it has ended: whoever is above would undo the
+# transaction under it. For the writer thread the ROLLBACK does (`wait_for_thread`).
 _CTRL_C = (KeyboardInterrupt, SystemExit)
+
+
+def _tell(
+    loop: asyncio.AbstractEventLoop, fut: asyncio.Future, result: Any,
+    error: BaseException | None,
+) -> None:
+    """In a thread: give who awaits `fut` the outcome of its job."""
+    def _set() -> None:
+        if fut.done():                  # its caller was cancelled
+            return
+        if error is not None:
+            fut.set_exception(error)
+        else:
+            fut.set_result(result)
+
+    with contextlib.suppress(RuntimeError):         # the loop is closed
+        loop.call_soon_threadsafe(_set)
+        # Again: a Ctrl-C raised inside the first ends it, and the task, which
+        # `asyncio.run()` then waits for, would wait for ever.
+        loop.call_soon_threadsafe(_set)
 
 
 def _join(thread: threading.Thread) -> None:
@@ -161,13 +181,14 @@ class _WriterThread:
     It starts with the first job and ends with the loop, with `close()` or when it has
     been idle for a while: an idle thread makes a later `os.fork()` unsafe.
     """
-    __slots__ = ("_jobs", "_guard", "_thread", "_name")
+    __slots__ = ("_jobs", "_guard", "_thread", "_name", "_left")
 
     def __init__(self, name: str = "esuls-writer") -> None:
         self._name = name
         self._jobs: queue.SimpleQueue = queue.SimpleQueue()
         self._guard = _Guard()
         self._thread: threading.Thread | None = None
+        self._left = 0                  # the jobs that have not ended
 
     def submit(self, fn: Callable[[], Any]) -> asyncio.Future:
         """Hand over `fn`, which runs in the caller's context, as `to_thread`
@@ -182,31 +203,32 @@ class _WriterThread:
                 )
                 thread.start()
                 self._thread = thread
+            self._left += 1
             self._jobs.put((loop, fut, functools.partial(contextvars.copy_context().run, fn)))
         return fut
 
     async def run(self, fn: Callable[[], Any]) -> Any:
         """`fn()` in the thread, waited for to its end even by a cancelled caller:
         for why, see `_wait_out`."""
+        fut = self.submit(fn)
         try:
-            fut = self.submit(fn)
-            try:
-                return await fut
-            except asyncio.CancelledError:
-                # The future was cancelled with its caller, the job cannot be. The
-                # next one starts when it is over.
-                await _wait_out(self.submit(lambda: None))
-                raise
-        except _CTRL_C:
-            self.settle()
+            return await fut
+        except asyncio.CancelledError:
+            # The future was cancelled with its caller, the job cannot be. The
+            # next one starts when it is over.
+            await _wait_out(self.submit(lambda: None))
             raise
 
-    def settle(self) -> None:
-        """Block until the job under way, if there is one, has ended."""
-        thread = self._thread
-        self.stop(wait=False)
-        if thread is not None:
-            _join(thread)
+    def wait(self) -> None:
+        """Block until the job under way, if there is one, has ended. Not in the job."""
+        if not self._left:
+            return
+        ended: queue.SimpleQueue = queue.SimpleQueue()
+        with self._guard:
+            if self._thread is None or self._thread is threading.current_thread():
+                return
+            self._jobs.put((None, None, functools.partial(ended.put, None)))
+        ended.get()
 
     def stop(self, wait: bool = True) -> None:
         """End the thread, after the job it may be running."""
@@ -236,22 +258,17 @@ class _WriterThread:
         if job is None:
             return False
         loop, fut, fn = job
+        if loop is None:                # `wait()`
+            fn()
+            return True
         result = error = None
         try:
             result = fn()
         except BaseException as e:
             error = e
-
-        def _tell() -> None:
-            if fut.done():              # its caller was cancelled
-                return
-            if error is not None:
-                fut.set_exception(error)
-            else:
-                fut.set_result(result)
-
-        with contextlib.suppress(RuntimeError):     # the loop is closed
-            loop.call_soon_threadsafe(_tell)
+        with self._guard:
+            self._left -= 1
+        _tell(loop, fut, result, error)
         return True
 
 
@@ -262,17 +279,22 @@ def _in_own_thread[T](fn: Callable[..., T], *args: Any, outlives: bool = False) 
     `outlives`: the clean-up of the loop, once ended, does not wait for it.
     """
     done: concurrent.futures.Future = concurrent.futures.Future()
+    loop = asyncio.get_running_loop()
+    fut = loop.create_future()
 
     def _run() -> None:
         if not done.set_running_or_notify_cancel():
             return
+        result = error = None
         try:
-            done.set_result(fn(*args))
+            result = fn(*args)
         except BaseException as e:
-            done.set_exception(e)
+            error = e
+        done.set_result(None)
+        _tell(loop, fut, result, error)
 
     try:
-        _OwnThread(None if outlives else asyncio.get_running_loop(), _run).start()
+        _OwnThread(None if outlives else loop, _run).start()
     except BaseException:
         # A Ctrl-C, in `start()`: the thread may be there all the same, at work on a
         # connection that the caller now gives back. One that outlives the loop goes on: it
@@ -280,7 +302,7 @@ def _in_own_thread[T](fn: Callable[..., T], *args: Any, outlives: bool = False) 
         if not outlives and not done.cancel():
             concurrent.futures.wait((done,))
         raise
-    return asyncio.wrap_future(done)
+    return fut
 
 
 class _OwnThread(threading.Thread):

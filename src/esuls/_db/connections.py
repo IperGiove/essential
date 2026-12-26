@@ -23,6 +23,7 @@ from .state import _db_state_guard, _ReaderConnection, _refuse_if_open_in_the_pa
 
 if TYPE_CHECKING:
     from .files import _File, _Opened
+    from .threads import _WriterThread
 
 
 # SQL that ends a transaction: COMMIT, END, ROLLBACK but not ROLLBACK TO (a
@@ -69,6 +70,20 @@ class _WriterConnection(sqlite3.Connection):
     # on some errors, a full disk first of all, and a statement run after that
     # would commit on its own: it is refused.
     ours = False
+    # Of the event loop that writes with it (`_WriteLock.thread`).
+    thread: _WriterThread | None = None
+
+    def wait_for_thread(self) -> None:
+        """Until the job under way on it has ended. After a second Ctrl-C the tasks no longer
+        wait for that: it went on after the ROLLBACK, and each row it wrote was committed by
+        itself. If a third stops this too, the transaction is left open, and whoever writes
+        next undoes it (`_begin`)."""
+        if self.thread is not None:
+            self.thread.wait()
+
+    def rollback(self) -> None:
+        self.wait_for_thread()
+        super().rollback()
 
 
 # Writers kept for the event loops to come (`_Opened.spare`).

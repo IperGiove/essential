@@ -105,8 +105,8 @@ class _Lifecycle(_Schema[SchemaType]):
         file, key = self._file, self._path_str
         here = file.here()
         with _db_state_guard:
-            others = [db for db in file.users if db is not self]
-        if not others and (
+            users = set(file.users)
+        if not users - {self} and (
             here.owner is asyncio.current_task() or _transaction_here(key)
         ):
             # The last user, which would wait for the lock. Before anything

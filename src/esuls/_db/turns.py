@@ -223,8 +223,8 @@ class _Place:
         if fd is not None:
             _close_turn_fd(fd)
         if self.file.given_up:
-            with _turn_fds_guard:
-                self.file.given_up = [p for p in self.file.given_up if p.fd is not None]
+            with _turn_fds_guard, contextlib.suppress(ValueError):
+                self.file.given_up.remove(self)
 
     def next_look(self, now: float) -> float:
         if not self.looked:
@@ -265,8 +265,9 @@ def _place_given_up(
             found = place
         elif place.fd is not None:
             kept.append(place)
+    kept = [place for place in kept if place.fd is not None]
     with _turn_fds_guard:
-        file.given_up += [place for place in kept if place.fd is not None]
+        file.given_up += kept
     return found
 
 

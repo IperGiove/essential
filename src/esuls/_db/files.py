@@ -239,10 +239,10 @@ class _File:
         while True:
             _forget_closed_loops()
             with _db_state_guard:
-                others = [
-                    kept.files.get(self) for other, kept in _loops.items() if other is not loop]
+                loops = list(_loops.items())
             busy = False
-            for there in others:
+            for other, kept in loops:
+                there = None if other is loop else kept.files.get(self)
                 if there is not None and not there.close_if_shut():
                     busy = True
             with _db_state_guard:           # that of `fewer_writers`

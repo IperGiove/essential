@@ -15,7 +15,7 @@ from .errors import _in_transaction, _is_sqlite_busy, _is_stale_connection, _wra
 from .fsync import _commits_off_loop, _durability_ticket, _note_write_time, _timed
 from .locks import _locked_out, _open_write, _WriteLock
 from .statements import _FastStmt
-from .threads import _CTRL_C, _wait_out
+from .threads import _wait_out
 
 if TYPE_CHECKING:
     from .files import _File
@@ -262,11 +262,25 @@ async def _commit_group(
         _rollback_quietly(dbapi)
         error = _wrap_db_error(e, None, None, writer.dialect)
         return [(None, error)] * len(batch), cancelled
-    except BaseException as e:
-        if isinstance(e, _CTRL_C):
-            lock.thread.settle()
+    except BaseException:
         _rollback_quietly(dbapi)
         raise
+
+
+# Apart from `_drain_writes`, which holds the lock: see `_forget_closed_loops`.
+
+def _still_awaited(batch: list[_Queued]) -> list[_Queued]:
+    return [item for item in batch if not item.fut.done()]
+
+
+def _put_back_what_has_not_run(
+    queue: _WriteQueue, batch: list[_Queued], outcomes: list[_Outcome],
+) -> tuple[list[_Queued], list[_Outcome]]:
+    if not any(error is _REQUEUED for _, error in outcomes):
+        return batch, outcomes
+    done = [error is not _REQUEUED for _, error in outcomes]
+    queue.put_back([item for item, ran in zip(batch, done) if not ran])
+    return list(itertools.compress(batch, done)), list(itertools.compress(outcomes, done))
 
 
 async def _drain_writes(queue: _WriteQueue, lock: _WriteLock) -> None:
@@ -300,17 +314,13 @@ async def _drain_writes(queue: _WriteQueue, lock: _WriteLock) -> None:
                     continue
                 # Again, now that the lock is ours: a caller that gave up during the wait
                 # must not be written, and what was queued meanwhile joins the group.
-                batch = [item for item in batch if not item.fut.done()]
+                batch = _still_awaited(batch)
                 queue.fill(batch)
                 if not batch:
                     _rollback_quietly(dbapi)
                     continue
                 outcomes, cancelled = await _commit_group(lock, writer, dbapi, batch)
-                if any(error is _REQUEUED for _, error in outcomes):
-                    done = [error is not _REQUEUED for _, error in outcomes]
-                    queue.put_back([item for item, ran in zip(batch, done) if not ran])
-                    batch = list(itertools.compress(batch, done))
-                    outcomes = list(itertools.compress(outcomes, done))
+                batch, outcomes = _put_back_what_has_not_run(queue, batch, outcomes)
                 _after_commit(file, writer)
                 if writer.shares_fsync:
                     # Committed, not yet durable: the callers hear back after the

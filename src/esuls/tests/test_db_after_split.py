@@ -1,7 +1,9 @@
 """What the review of the branch that divided `db_cli` found. One test per defect; each
 fails on the code before its fix."""
+import ast
 import asyncio
 import contextlib
+import dis
 import errno
 import inspect
 import os
@@ -1247,36 +1249,131 @@ async def test_a_delete_that_takes_others_with_it_keeps_its_place(tmp_path):
     await db.close()
 
 
+def _uncovered_jumps(code, path=()):
+    """Lines where a loop jumps back out of the handlers its head is under: there CPython
+    3.14 looks for signals, and what a `with` took is not given back."""
+    def _handler(offset):
+        found = [e for e in entries if e.start <= offset < e.end]
+        return found[-1].target if found else None
+    entries = dis.Bytecode(code).exception_entries
+    before = None
+    for ins in dis.get_instructions(code):
+        if ins.opname.startswith("JUMP_BACKWARD") and before == "NOT_TAKEN":
+            if _handler(ins.offset) != _handler(ins.jump_target):
+                yield ins.positions.lineno
+        before = ins.opname
+    for const in code.co_consts:
+        if hasattr(const, "co_code"):
+            yield from _uncovered_jumps(const)
+
+
+def test_no_lock_is_held_where_a_ctrl_c_would_leave_it_so():
+    """`[x for x in xs if ...]` under a guard, 1 interrupt of 2,000: the next to need the
+    guard waited for ever."""
+    from esuls import _db
+    found = []
+    for part in sorted(Path(_db.__file__).parent.glob("*.py")):
+        source = part.read_text()
+        held = [
+            (item.context_expr, node.body[0].lineno, node.body[-1].end_lineno)
+            for node in ast.walk(ast.parse(source))
+            if isinstance(node, (ast.With, ast.AsyncWith)) for item in node.items
+            if re.search(r"guard|mutex|lock\b", ast.unparse(item.context_expr))]
+        assert held or part.name not in ("state.py", "turns.py", "writes.py")
+        for line in _uncovered_jumps(compile(source, str(part), "exec")):
+            found += [f"{part.name}:{line} under {ast.unparse(what)}"
+                      for what, first, last in held if first <= line <= last]
+    assert not found
+
+
 # ─── a thread at work, and who waits for it interrupted ──────────────────
 
-@pytest.mark.parametrize("how", ["batch", "block"])
+@pytest.mark.parametrize("how", ["batch", "block", "task of a block"])
 def test_two_ctrl_c_do_not_leave_a_write_in_part(tmp_path, monkeypatch, how):
     """The second came as the task waited for the thread: the ROLLBACK ran under the
     INSERTs, and those that followed were committed one by one."""
     path, rows = tmp_path / "a.db", [_Row(id=str(i), n=i) for i in range(20_000)]
     interrupted = []
 
-    async def _wait_out(fut):
+    async def _interrupted(*args):
         while not _a_thread_is_in("do_executemany"):
             time.sleep(0.0005)
         time.sleep(0.003)
-        interrupted.append(not fut.done())
+        interrupted.append(_a_thread_is_in("do_executemany"))
         raise KeyboardInterrupt
 
     async def _write():
         db = AsyncDB(path, "rows", _Row)
         await db.count()
-        monkeypatch.setattr(db_cli, "_wait_out", _wait_out)
-        asyncio.get_running_loop().call_later(0, asyncio.current_task().cancel)
+        # Where the first Ctrl-C, a cancellation, has the task wait for the thread; or
+        # the block, for its task.
+        if how == "task of a block":
+            monkeypatch.setattr(db_cli._TransactionConn, "settled", _interrupted)
+        else:
+            monkeypatch.setattr(db_cli, "_wait_out", _interrupted)
+        cancel = asyncio.current_task().cancel
         if how == "batch":
+            asyncio.get_running_loop().call_later(0, cancel)
             await db.save_batch(rows)
         async with db.transaction() as conn:
-            await db.save_batch(rows, conn=conn)
+            if how == "block":
+                asyncio.get_running_loop().call_later(0, cancel)
+                await db.save_batch(rows, conn=conn)
+            task = asyncio.create_task(db.save_batch(rows, conn=conn))
+            while not _a_thread_is_in("do_executemany"):
+                await asyncio.sleep(0)
+            cancel()
+            await asyncio.sleep(10)
+            await task
     with pytest.raises(KeyboardInterrupt):
         asyncio.run(_write())
     assert interrupted == [True]
     time.sleep(0.2)                         # what the thread still writes, if it does
     assert len(_rows_in(path)) in (0, 20_000)
+
+
+async def test_a_rollback_that_a_ctrl_c_stops_leaves_the_transaction_open(tmp_path):
+    """A third one: what the thread goes on writing is committed by nobody."""
+    db = await _save(tmp_path / "a.db", 1)
+    lock = db._file.here().lock
+    dbapi, go = lock.writer().dbapi, threading.Event()
+    db_cli._begin(dbapi)
+
+    def _write():
+        go.wait()
+        for n in range(100):
+            dbapi.execute("INSERT INTO rows (id, n) VALUES (?, 7)", (f"late {n}",))
+    job = lock.thread.submit(_write)
+    signal.setitimer(signal.ITIMER_REAL, 0.05)
+    old = signal.signal(signal.SIGALRM, signal.default_int_handler)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            dbapi.rollback()
+    finally:
+        signal.signal(signal.SIGALRM, old)
+    go.set()
+    await db.save(_Row(id="next"), skip_errors=False)       # undoes it, once it has ended
+    await job
+    assert len(_rows_in(db.db_path)) == 2
+    await db.close()
+
+
+async def test_a_ctrl_c_as_a_job_is_told_ended_does_not_lose_it(monkeypatch):
+    """`asyncio.run()` then waits for the task, which waited for that alone."""
+    loop, thread = asyncio.get_running_loop(), db_cli._WriterThread()
+    real, handles = loop.call_soon_threadsafe, []
+
+    def _call_soon_threadsafe(callback, *args):
+        handles.append(callback)
+        if len(handles) == 1:                   # interrupted inside: it never ran to its end
+            return real(lambda: None)
+        return real(callback, *args)
+    monkeypatch.setattr(loop, "call_soon_threadsafe", _call_soon_threadsafe)
+    assert await asyncio.wait_for(thread.run(lambda: 7), 2) == 7
+    handles.clear()
+    assert await asyncio.wait_for(db_cli._in_own_thread(lambda: 8), 2) == 8
+    monkeypatch.undo()
+    thread.stop()
 
 
 def _a_thread_is_in(function: str) -> bool:
@@ -1292,8 +1389,8 @@ def test_a_ctrl_c_does_not_roll_back_under_a_group_of_saves(tmp_path, monkeypatc
         return run_group(*args)
 
     def _rollback(dbapi):
-        under.append(_a_thread_is_in("_slow_group"))
         rollback(dbapi)
+        under.append(_a_thread_is_in("_slow_group"))
 
     async def _wait_out(fut):
         while not _a_thread_is_in("_slow_group"):

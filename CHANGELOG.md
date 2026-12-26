@@ -150,6 +150,7 @@ On such a column `find(order_by="c", limit=10)` sorted the table on the event lo
 - **A `save_batch()` or a `transaction()` could be saved in part after two Ctrl-C** close
   together under `asyncio.run()`: the second came as the task waited for its thread, and
   the ROLLBACK ran under the INSERTs, which went on by themselves: 36,361 rows of 60,000.
+  Whatever is interrupted now, and however often, the ROLLBACK waits for the thread.
 - **Under anyio (Starlette, FastAPI, httpx) a timeout or a client gone could hold the event
   loop for seconds**, and end more than its own scope. anyio cancels again at each step of
   the loop until the task ends, and esuls, waiting for its thread, left no step without
@@ -161,8 +162,8 @@ On such a column `find(order_by="c", limit=10)` sorted the table on the event lo
   files. SQLite cannot be used in such a child, nor with `sqlite3`: it raises
   `RuntimeError` after 30 s now, and then at once.
 - **After a Ctrl-C, another event loop could wait for ever**, in a write or in `close()`: if
-  it came as a lock was being taken, nobody gave that back. Not with `asyncio.run()`, unless
-  pressed twice. 1 of 450 interrupts at random instants, none of 1,050 now.
+  it came as a lock was being taken, or in a comprehension while one was held (a defect of
+  CPython 3.14), nobody gave that back. Not with `asyncio.run()`, unless pressed twice.
 - The rows of an `insert().returning()` of many, first read after the block, were
   lost.
 - `save_batch(..., max_retries=0)` and `save_each(..., max_retries=0)` saved nothing and

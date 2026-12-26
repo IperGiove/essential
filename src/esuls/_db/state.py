@@ -106,9 +106,13 @@ def _forget_closed_loops() -> None:
     """Give back what the loops closed since keep: 200 of them kept 600 descriptors, and
     one closed in the middle of a write the file locked."""
     with _db_state_guard:
-        closed = [loop for loop in _loops if loop.is_closed()]
-    for loop in closed:
-        _forget(loop)
+        loops = list(_loops)
+    # Chosen after, as wherever a lock is held: when the `if` of a comprehension is false,
+    # CPython 3.14 jumps back where no handler covers it. After a Ctrl-C there `with` did not
+    # give the guard back, and the next `close()` waited for ever.
+    for loop in loops:
+        if loop.is_closed():
+            _forget(loop)
 
 
 def _forget(loop: asyncio.AbstractEventLoop) -> None:

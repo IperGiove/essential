@@ -170,9 +170,8 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
             # The other tables of the file look at themselves again, those
             # already in use too: an index a rebuild dropped stayed missing.
             with _db_state_guard:
-                for db in list(self._file.users):
-                    if db is not self:
-                        db._schema_ready = False
+                for db in set(self._file.users) - {self}:
+                    db._schema_ready = False
                 self._file.opened.ready.clear()
         return bool(applied)
 
@@ -222,7 +221,7 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
                 logger.warning(
                     f"{self.db_path}: {len(after)} broken foreign key reference(s), "
                     f"e.g. table {next(iter(after))[0]!r}, seen now that the check runs")
-            broken = [r for r in after or () if before is not None and r not in before]
+            broken = [] if before is None else list((after or set()) - before)
             if broken:
                 raise RuntimeError(
                     f"migrations {applied} leave {len(broken)} broken foreign "

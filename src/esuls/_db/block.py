@@ -190,6 +190,7 @@ class _TransactionConn(_AwaitableConn):
 
     def commit_now(self) -> None:
         """COMMIT, through SQLAlchemy if it takes part."""
+        self.sqlite.wait_for_thread()
         trans = self._trans
         ended = trans is not None and not trans.is_active       # by the caller
         try:

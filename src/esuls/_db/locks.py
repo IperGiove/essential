@@ -99,14 +99,19 @@ class _WriteLock(asyncio.Lock):
         return self._writer is not None
 
     def writer(self) -> _Writer:
-        """The loop's connection for writing, opened if need be. For whoever holds the
-        lock, or `mutex` while nobody does."""
+        """The loop's connection for writing, opened if need be. For whoever is to begin a
+        transaction: holding the lock, or `mutex` while nobody does."""
         with self.mutex:
+            # A job that nobody waits for any more, after some Ctrl-C (`wait_for_thread`):
+            # with two threads on a connection one reads the error of the other, and a BEGIN
+            # that had failed passed for good.
+            self.thread.wait()
             self.waits = False          # a Ctrl-C may have left it
             if self._writer is None or self._writer.opened.shut:
                 self._let_go()
                 _this_loop().files[self.file] = self.here      # for `close()` to find
                 self._writer = _writer_of(self.file)
+                self._writer.dbapi.thread = self.thread
             writer = self._writer
             if writer.opened.holed is not None:
                 writer.stop_own_checkpoints()
