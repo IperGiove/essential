@@ -168,6 +168,14 @@ async def test_an_alias_is_stored_as_its_type(path, monkeypatch):
         assert other.execute("SELECT 1 FROM sqlite_master WHERE name = '_esuls_old_json'").fetchone()
 
 
+async def test_a_bool_in_a_text_column_does_not_go_back(path):
+    _run(path, "CREATE TABLE t (id TEXT NOT NULL PRIMARY KEY, flag TEXT);"
+               "INSERT INTO t VALUES ('1', 'true'), ('2', 'false');")
+    flag, words = _class(("flag", bool, False)), _class(("flag", str, ""))
+    assert await _all(path, flag, "flag") == [True, False]
+    assert await _all(path, words, "flag") == ["1", "0"]
+
+
 async def test_an_enum_of_ints_is_compared_as_numbers(path):
     Level = enum.Enum("Level", {"LOW": 2, "HIGH": 10})
     Row = _class(("level", Level, Level.LOW))
@@ -185,11 +193,12 @@ async def test_a_tuple_comes_back_as_its_annotation_says(path):
     assert await _all(path, bare, "v") == [["1.5", "2026-01-01"]]
 
 
-@pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 53), reason="SQLite adds a CHECK from 3.53")
 async def test_a_check_added_to_the_class(path, tmp_path):
+    """With a SQLite that cannot: test_db_claims.py, test_a_new_check."""
     plain = _class(("n", int, 0))
     checked = _class(("n", int, 0), __table_constraints__=["CHECK (n > 0)"])
-    for file, Row, saved in ((path, checked, False), (tmp_path / "b.db", plain, True)):
+    ignored = sqlite3.sqlite_version_info < (3, 53)
+    for file, Row, saved in ((path, checked, ignored), (tmp_path / "b.db", plain, True)):
         await _all(file, plain, "n")
         async with AsyncDB(file, "t", Row) as db:
             assert await db.save(Row("1", 0)) is saved

@@ -800,6 +800,8 @@ async def test_the_new_id_of_a_row(path):
         async with db.transaction() as conn:
             await db.save(item, conn=conn)
             new = (await conn.execute(text("SELECT last_insert_rowid()"))).scalar_one()
+            await db.save(Row(1, n=8), conn=conn)                # replaces: the number stays
+            assert (await conn.execute(text("SELECT last_insert_rowid()"))).scalar_one() == new
         assert item.id is None and (await db.get_by_id(new)).n == 7
 
 
@@ -934,12 +936,59 @@ async def test_the_tasks_of_a_block(db):
     assert await db.count() == 20
 
 
+@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize("name", ["update_many", "delete"])
+async def test_the_end_of_a_block_waits_for_what_a_task_is_running(db, path, name, fails):
+    """And refuses what waits behind it; a `save` may still go in, and then it is of the block.
+    A trigger makes the statement last until the loop,
+    free while the block waits, says that it may end."""
+    started, go, on_time = threading.Event(), threading.Event(), []
+
+    def _hold():
+        started.set()
+        on_time.append(go.wait(10))
+    before, after = [_Row("0"), _Row("1")], [_Row("0")] if name == "delete" else [_Row("0", 5), _Row("1", 5)]
+    await db.save_batch(before)
+    with contextlib.closing(sqlite3.connect(path)) as other:
+        for verb in "UPDATE", "DELETE":
+            other.execute(f"CREATE TRIGGER slow_{verb} AFTER {verb} ON rows WHEN old.id = '1' "
+                          f"BEGIN SELECT hold(); END")
+    await db.close()
+    try:
+        async with db.transaction() as conn:
+            conn.sqlite.create_function("hold", 0, _hold)
+            running = asyncio.create_task(
+                db.delete("1", conn=conn) if name == "delete" else
+                db.update_many({"n": 5}, id__neq=None, conn=conn))
+            await asyncio.to_thread(started.wait, 10)
+            saving = asyncio.create_task(db.save(_Row("saved"), conn=conn))
+            queued = [asyncio.create_task(call) for call in (
+                db.delete("0", conn=conn), db.save_batch([_Row("queued")], conn=conn), db.update_many({"n": 9}, id="0", conn=conn),
+                conn.execute(text("DELETE FROM rows")))]
+            await asyncio.sleep(0)
+            asyncio.get_running_loop().call_later(0.05, go.set)
+            if fails:
+                raise ZeroDivisionError
+    except ZeroDivisionError:
+        assert fails
+    assert on_time == [True]
+    assert await running == len(after) if name == "update_many" else 1      # also if it was undone
+    refused = await asyncio.gather(*queued, return_exceptions=True)
+    assert [type(error) for error in refused] == [sa_exc.ResourceClosedError] * len(queued)
+    saved = (await asyncio.gather(saving, return_exceptions=True))[0]
+    assert saved is True or isinstance(saved, sa_exc.ResourceClosedError)
+    assert await db.fetch_all() == (before if fails else after + [_Row("saved")] * (saved is True))
+
+
 async def test_ending_a_block_early(db):
     async with db.transaction() as conn:
         await db.save(_Row("1"), conn=conn)
         conn.commit()
-        with pytest.raises(sa_exc.InvalidRequestError):
-            await db.save(_Row("2"), conn=conn)
+        assert await db.save(_Row("2"), conn=conn, skip_errors=True) is False
+        for call in (lambda: db.save(_Row("2"), conn=conn), lambda: db.save_batch([_Row("2")], conn=conn),
+                     lambda: db.update_fields("1", n=2, conn=conn), lambda: conn.execute(text("SELECT 1"))):
+            with pytest.raises(sa_exc.SQLAlchemyError):
+                await call()
     async with db.transaction() as conn:
         await db.save(_Row("3"), conn=conn)
         conn.rollback()
@@ -1042,13 +1091,61 @@ async def test_a_write_waits_for_its_own_loop(db, monkeypatch, name):
         assert await _ids(db) == ["0"]
         writing = asyncio.create_task(WRITES[name](db))
         if name in ("save", "update_fields", "delete"):
-            with pytest.raises(sa_exc.OperationalError, match="database is locked"):
-                await writing
+            async with asyncio.timeout(10):
+                with pytest.raises(sa_exc.OperationalError, match="database is locked"):
+                    await writing
         else:
             done, _ = await asyncio.wait([writing], timeout=0.3)
             assert not done
             go.set()
             await writing
+
+
+async def _in_order(*calls):
+    """Started one after the other, each as far as it goes."""
+    tasks = []
+    for call in calls:
+        tasks.append(asyncio.create_task(call))
+        for _ in range(5):
+            await asyncio.sleep(0)
+    return tasks
+
+
+async def test_in_which_order_the_tasks_write(db):
+    async with _held(db):
+        tasks = await _in_order(*[db.save(_Row("saves", n=n)) for n in range(5)])
+    await asyncio.gather(*tasks)
+    assert (await db.get_by_id("saves")).n == 4
+    async with _held(db):
+        tasks = await _in_order(db.save(_Row("other")), db.save_batch([_Row("k", n=2)]), db.save(_Row("k", n=3)))
+    await asyncio.gather(*tasks)
+    assert (await db.get_by_id("k")).n == 2                     # the last save went with the first
+
+
+async def test_the_first_use_of_a_table_waits_for_its_own_loop(db, path, monkeypatch):
+    """A read too, without a limit; and so does what was used before `close()`."""
+    monkeypatch.setattr(db_cli, "_WRITE_LOCK_TIMEOUT", 0.1)
+    new, closed = AsyncDB(path, "new", _Row), AsyncDB(path, "closed", _Row)
+    await db.count()
+    await closed.count()
+    await closed.close()
+    async with new, closed, _held(db):
+        calls = [asyncio.create_task(call) for call in (new.count(), new.save(_Row()), closed.count())]
+        done, _ = await asyncio.wait(calls, timeout=0.3)
+        assert not done and await db.count() == 0               # a table in use is read
+    assert (await asyncio.gather(*calls))[1:] == [True, 0]
+
+
+async def test_the_last_close_waits_for_its_own_loop(path, monkeypatch):
+    monkeypatch.setattr(db_cli, "_WRITE_LOCK_TIMEOUT", 0.1)
+    db = AsyncDB(path, "rows", _Row)
+    await db.count()
+    async with _held(db):
+        closing = asyncio.create_task(db.close())
+        done, _ = await asyncio.wait([closing], timeout=0.3)
+        assert not done
+    await closing
+    assert not Path(f"{path}-wal").exists()
 
 
 @saving
@@ -1107,6 +1204,30 @@ async def test_a_checkpoint_waits_for_the_reads_so_long(db, monkeypatch, mode):
     assert (await db.checkpoint(mode))[0] == 0
     with pytest.raises(ValueError):
         await db.checkpoint("ALL")
+
+
+@pytest.mark.parametrize("mode", ["FULL", "RESTART", "TRUNCATE"])
+async def test_a_checkpoint_waits_for_another_program_so_long(db, path, monkeypatch, mode):
+    """PASSIVE: test_a_write_waits_for_another_program_so_long."""
+    monkeypatch.setattr(db_cli, "_CHECKPOINT_WAIT", 0.2)
+    await db.save(_Row("1"))
+    with _locked(path):
+        start = clock.monotonic()
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.01):
+                await db.checkpoint(mode)
+        assert clock.monotonic() - start > 0.15                 # not before the end
+        assert (await db.checkpoint(mode))[0] == 1
+    assert (await db.checkpoint(mode))[0] == 0
+
+
+async def test_a_checkpoint_waits_for_its_own_loop(db, monkeypatch):
+    monkeypatch.setattr(db_cli, "_WRITE_LOCK_TIMEOUT", 0.1)
+    async with _held(db):
+        checkpoint = asyncio.create_task(db.checkpoint("FULL"))
+        done, _ = await asyncio.wait([checkpoint], timeout=0.3)
+        assert not done
+    assert (await checkpoint)[0] == 0
 
 
 # ─── What a cancellation, a crash or a power cut leaves ──────────────────
@@ -1243,6 +1364,24 @@ asyncio.run(main())
     assert _run("{}") == ["NORMAL"]
 
 
+async def test_when_an_early_commit_is_on_the_disk(path, after_a_power_cut):
+    async with AsyncDB(path, "rows", _Row, synchronous="FULL") as db:
+        await db.save(_Row("0"))
+        async with db.transaction() as conn:
+            await db.save(_Row("1"), conn=conn)
+            conn.commit()
+            assert after_a_power_cut() == ["0"]
+        assert after_a_power_cut() == ["0", "1"]
+        with pytest.raises(ZeroDivisionError):
+            async with db.transaction() as conn:
+                await db.save(_Row("2"), conn=conn)
+                conn.commit()
+                1 / 0
+        assert after_a_power_cut() == ["0", "1"] and await _ids(db) == ["0", "1", "2"]
+        await db.save(_Row("3"))
+        assert after_a_power_cut() == ["0", "1", "2", "3"]
+
+
 async def test_a_power_cut_under_normal(path, after_a_power_cut, monkeypatch):
     monkeypatch.setattr(db_cli, "_SYNC_FRAMES", 40)
     monkeypatch.setattr(db_cli, "_LOOK_EVERY", 4)
@@ -1261,12 +1400,33 @@ async def test_a_power_cut_under_normal(path, after_a_power_cut, monkeypatch):
 
 async def test_what_was_written_last_is_in_the_wal(db, path, tmp_path):
     await db.save(_Row("1"))
-    alone, both = tmp_path / "alone.db", tmp_path / "both.db"
+    alone = tmp_path / "alone.db"
     shutil.copy(path, alone)
-    shutil.copy(path, both)
-    shutil.copy(f"{path}-wal", f"{both}-wal")
     assert _sql(alone, "SELECT name FROM sqlite_master") == []
-    assert _sql(both, "SELECT id FROM rows") == [("1",)]
+
+
+async def test_a_copy_of_the_three_files_in_use(db, path, tmp_path):
+    """Two moments of the file, if a checkpoint comes between one file and the other."""
+    copy = tmp_path / "copy.db"
+    await db.save_batch([_Row(f"{n:03}", name="x" * 3000) for n in range(200)])
+    await db.checkpoint("TRUNCATE")
+    await db.save(_Row("000a", name="y" * 3000))
+    shutil.copy(path, copy)
+    await db.checkpoint("TRUNCATE")
+    await db.save(_Row("999", name="z" * 3000))
+    for end in "-wal", "-shm":
+        shutil.copy(f"{path}{end}", f"{copy}{end}")
+    with pytest.raises(sqlite3.DatabaseError):
+        _sql(copy, "SELECT count(name) FROM rows")
+
+
+async def test_close_with_another_program_on_the_file(path):
+    db = AsyncDB(path, "rows", _Row)
+    await db.save(_Row("1"))
+    with contextlib.closing(sqlite3.connect(path)) as other:
+        other.execute("SELECT * FROM rows").fetchall()
+        await db.close()
+        assert Path(f"{path}-wal").exists() and Path(f"{path}-shm").exists()
 
 
 async def test_the_last_close_closes_the_file(path):
@@ -1330,11 +1490,15 @@ async def _changed(path, before, after, rows=(), **options):
 
 async def test_a_new_field(path):
     new = [("text", str, "x"), ("many", list, field(default_factory=list)),
-           ("made", str, field(default_factory=lambda: "y")), ("empty", int | None, None)]
+           ("made", str, field(default_factory=lambda: "y")), ("empty", int | None, None),
+           ("some", set, field(default_factory=set)), ("pair", tuple, field(default_factory=tuple)),
+           ("mapping", dict, field(default_factory=dict)),
+           ("only", str, field(default="x", metadata={"unique": True}))]
     db, _ = await _changed(path, ([], {}), (new, {}), [("1",)], strict_schema=True)
     async with db:
         row = await db.get_by_id("1")
         assert (row.text, row.many, row.made, row.empty) == ("x", [], None, None)
+        assert (row.some, row.pair, row.mapping, row.only) == ([], [], {}, None)
 
 
 async def test_a_new_index_or_unique(path, log):
@@ -1348,17 +1512,26 @@ async def test_a_new_index_or_unique(path, log):
         log.clear()
         assert await db.save(Row("3", 1))
         assert len(_logged(log, "ERROR")) == 1
+        assert not await db.save(Row("4", 9), on_conflict="n")
     async with AsyncDB(path.with_name("b.db"), "t", Row, strict_schema=True) as db:
         with pytest.raises(RuntimeError, match="strict_schema"):
             await db.count()
+    async with AsyncDB(path.with_name("b.db"), "t", Row) as db:
+        assert await db.delete_many(id__in=["1", "2"]) == 2
+    async with AsyncDB(path.with_name("b.db"), "t", Row) as db:
+        assert await db.save(Row("5", 1), on_conflict="n") and await db.fetch_all() == [Row("3", 1)]
 
 
-@pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 53), reason="SQLite adds a CHECK from 3.53")
-async def test_a_new_check(path, log):
+@pytest.mark.parametrize("version", [sqlite3.sqlite_version_info, (3, 52, 0)], ids=["this SQLite", "3.52"])
+async def test_a_new_check(path, log, monkeypatch, version):
+    monkeypatch.setattr(sqlite3, "sqlite_version_info", version)
+    added = version >= (3, 53)
     n, check = [("n", int, 0)], {"__table_constraints__": ["CHECK (n > 0)"]}
     db, Row = await _changed(path, (n, {}), (n, check), [("1", 1)])
     async with db:
-        assert not await db.save(Row("2", 0))
+        log.clear()
+        assert await db.save(Row("2", 0)) is not added
+        assert [line for line in _logged(log, "WARNING") if "not enforced" in line] != [] or added
     db, Row = await _changed(path.with_name("b.db"), (n, {}), (n, check), [("1", 0)])
     async with db:
         log.clear()
@@ -1375,10 +1548,15 @@ async def test_a_field_removed_or_renamed(path, log):
     assert _sql(path, "SELECT id, old FROM t ORDER BY id")[0] == ("1", "kept")
 
     required = [("old", str, field(kw_only=True))]
-    db, Row = await _changed(path.with_name("b.db"), (required, {}), (new, {}))
-    async with db:
-        with pytest.raises(sa_exc.IntegrityError, match="NOT NULL constraint failed: t.old"):
-            await db.save(Row("2"), skip_errors=False)
+    file = path.with_name("b.db")
+    Before = make_dataclass("Row", required, bases=(IdModel,))
+    async with AsyncDB(file, "t", Before) as db:
+        await db.save(Before("1", old="x"))
+    async with AsyncDB(file, "t", Row) as db:
+        for id in "1", "2":
+            with pytest.raises(sa_exc.IntegrityError, match="NOT NULL constraint failed: t.old"):
+                await db.save(Row(id, "y"), skip_errors=False)
+        assert await db.update_fields("1", new="y") and await db.fetch_all() == [Row("1", "y")]
 
 
 @pytest.mark.parametrize("before, after", [
@@ -1395,6 +1573,33 @@ async def test_what_only_a_rebuild_changes(path, log, before, after):
     async with AsyncDB(path, "t", After, strict_schema=True) as db:
         with pytest.raises(RuntimeError, match="strict_schema"):
             await db.count()
+
+
+@pytest.mark.parametrize("before, after, value, read", [
+    (str, datetime, "a", ValueError), (str, Decimal, "a", ArithmeticError), (str, list, "a", "a"),
+    (datetime, str, datetime(2026, 1, 1), "2026-01-01T00:00:00+00:00"), (int, bool, 7, True)])
+async def test_a_change_of_type_that_nothing_says(path, log, before, after, value, read):
+    db, _ = await _changed(path, ([("v", before, None)], {}), ([("v", after, None)], {}), [("1", value)],
+                           strict_schema=True)
+    async with db:
+        log.clear()
+        assert await db.count() == 1 and _logged(log, "WARNING") == []
+        if isinstance(read, type):
+            with pytest.raises(read):
+                await db.get_by_id("1")
+        else:
+            assert (await db.get_by_id("1")).v == read
+
+
+async def test_strict_schema_changes_nothing(path):
+    before = [("n", int, 0)]
+    after = [("n", str, ""), ("added", str, "x"), ("name", str, field(default="", metadata={"index": True}))]
+    db, _ = await _changed(path, (before, {}), (after, {}), [("1", 1)], strict_schema=True)
+    async with db:
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="strict_schema"):
+                await db.count()
+    assert [name for _, name, *_ in _sql(path, "PRAGMA table_info(t)")] == ["id", "n"]
 
 
 async def test_another_primary_key(path, log):
@@ -1454,6 +1659,17 @@ async def test_migrations_are_all_or_none(tmp_path, path):
             assert await db.count() == 2
             assert [(step["version"], step["applied"]) for step in await db.list_migrations()] == [
                 (1, True), (2, True)]
+
+
+async def test_list_migrations_runs_them(tmp_path, path):
+    async with AsyncDB(path, "rows", _Row) as db:
+        await db.save(_Row("1"))
+    _migration(tmp_path, 1, "await conn.execute(text('DELETE FROM rows'))")
+    assert [step["version"] for step in discover_migrations(tmp_path / "migrations")] == [1]
+    assert _sql(path, "SELECT id FROM rows") == [("1",)]
+    async with AsyncDB(path, "rows", _Row) as db:
+        assert [step["applied"] for step in await db.list_migrations()] == [True]
+    assert _sql(path, "SELECT id FROM rows") == []
 
 
 async def test_a_new_file_runs_no_migration(tmp_path, path):
@@ -1524,6 +1740,16 @@ async def test_a_batch_takes_the_objects_as_they_are_when_it_writes(db):
     assert await db.fetch_all() == [_Row("1", n=2), _Row("2", n=1)]
 
 
+async def test_a_date_against_a_datetime(path):
+    Row = make_dataclass("Row", [("on", date, None)], bases=(IdModel,))
+    midnight = datetime(2026, 1, 2)
+    async with AsyncDB(path, "t", Row) as db:
+        await db.save_batch([Row(str(n), date(2026, 1, n)) for n in (1, 2, 3)])
+        for operator, found in {"eq": "", "neq": "123", "lt": "12", "lte": "12", "gt": "3", "gte": "3"}.items():
+            assert await _ids(db, **{f"on__{operator}": midnight}) == list(found), operator
+        assert await _ids(db, on__between=(midnight, datetime(2026, 1, 3))) == ["3"]
+
+
 async def test_a_decimal_primary_key(path):
     @dataclass
     class Price:
@@ -1565,6 +1791,7 @@ async def test_a_number_that_something_else_wrote_in_a_text_column(path):
         await db.save(Row("2", x=10))
         assert [row.x for row in await db.fetch_all()] == [10.0, 10.0]
         assert await _ids(db, x=10) == await _ids(db, x__in=[10]) == ["2"]
+        assert await _ids(db, x__neq=10) == await _ids(db, x__not_in=[10]) == ["1"]
         assert await _ids(db, x__gt=9) == ["1", "2"]
 
 

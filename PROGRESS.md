@@ -31,8 +31,12 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
   - an `int` past 64 bits raises Python's OverflowError in `save_batch`, `update_many` and filters, StatementError in `save`;
   - `strict_schema=True`: a new field without a default passes at the first start and raises at the next one;
   - an index, `unique` or CHECK removed from the class stays in the table, not reported, by `strict_schema` neither;
-  - `update_fields` overwrites an `updated_at` given to it, `update_many` keeps it; a `date` field filtered with a
-    `datetime` finds nothing; an Enum of floats is compared as text; `checkpoint("FULL")` in its own block waits 10 s.
+  - `update_fields` overwrites an `updated_at` given to it, `update_many` keeps it; a `date` field is equal to no
+    `datetime`; an Enum of floats is compared as text; `checkpoint("FULL")` in its own block waits 10 s;
+  - a `save` joins the group that waits before a `save_batch` called earlier, and writes first: on the same row the
+    older value stays (`_drain_writes` in `_db/writes.py`);
+  - `"FULL"`: what `conn.commit()` saved in a block that then raises has no fsync until the next write
+    (`_WriteBlock.__aexit__` in `_db/transactions.py`).
 - At the release: the README links to the guides by tag (`blob/v<version>/docs/`), and test_db_guide.py fails if they and
   pyproject.toml differ. `v0.34.0` has no docs/db.md: that link works from the next tag.
 - Guides for pdf and probe, each the next time that part is modified.

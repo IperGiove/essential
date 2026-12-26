@@ -9,9 +9,9 @@ or a `str`, and the table was not rebuilt. SQLite keeps a False there as '0', a 
 that is not empty: every value read back True, one saved a moment before too, and
 `flag=False` did not find the rows that held 'false'. An `int` and a `float` read back as
 strings. They are written, read, compared and ordered now as what the class declares,
-'true' and 'false' are rewritten once, and the log says that the column is TEXT. `=` still
-compares text there: '10' that something else wrote in a `float` is not found by `x=10`,
-which looks for '10.0'. Rebuild the column to be rid of it.
+'true' and 'false' are rewritten once, and the log says that the column is TEXT. `=`,
+`neq`, `in` and `not_in` still compare text there: '10' that something else wrote in a `float`
+is not found by `x=10`, which looks for '10.0'. Rebuild the column to be rid of it.
 
 ### Wrong rows deleted or updated: `conn=None` on a table with a column named `conn`
 
