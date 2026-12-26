@@ -130,12 +130,17 @@ class _AsciiCookieJar(CookieJar):
             super().set_cookie(cookie)
 
 
-@dataclass
+@dataclass(eq=False)
 class _PooledClient:
     """A client of an owner, and what tells whether it can be closed."""
     client: httpx.AsyncClient
     calls: int = 0          # in progress, the waits between attempts included
     last_used: float = 0.0
+
+    async def close(self) -> None:
+        """Close the connections there are. With a copy: httpx closes a client
+        once, and an attempt made after that opens others."""
+        await copy.copy(self.client).aclose()
 
 
 def _with_cookies(client: httpx.AsyncClient, jar: CookieJar) -> httpx.AsyncClient:
@@ -197,10 +202,8 @@ def _domain_client(
         if pool.get(key) is pooled:
             pool[key] = pool.pop(key)  # last: the pool goes by last use
         elif not pooled.calls:
-            # Taken out and closed during the call: an attempt made after that
-            # has opened a connection again, and nobody else would close it.
-            # Not `pooled.client`: httpx does nothing the second time.
-            owner.in_background(client.aclose())
+            del owner.retired[pooled]
+            owner.in_background(pooled.close())
 
 
 def _close_idle_clients(owner: _Owner) -> None:
@@ -215,7 +218,7 @@ def _close_idle_clients(owner: _Owner) -> None:
         if (len(pool) <= _MAX_DOMAIN_CLIENTS
                 and time.monotonic() - pool[key].last_used < _KEEPALIVE_SECONDS):
             break
-        owner.in_background(pool.pop(key).client.aclose())
+        owner.in_background(pool.pop(key).close())
 
 
 @asynccontextmanager
@@ -241,27 +244,22 @@ async def close_domain_client(url: str, http2: Optional[bool] = None) -> None:
     `keep_cookies=True` stay until `close_shared_client`. An attempt in progress
     ends as it does there: httpx would forget a connection that is being made.
     """
-    owner = _req_loop_state()
-    pool = owner.domain_clients
     protocols = ("h1", "h2") if http2 is None else ("h2" if http2 else "h1",)
     prefixes = tuple(f"{_extract_domain(url)}:{protocol}:" for protocol in protocols)
-    owner.end([limit for limit, key in owner.limits.items() if key.startswith(prefixes)])
-    closings = [owner.in_background(pool.pop(key).client.aclose()) for key in list(pool) if key.startswith(prefixes)]
-    if closings:
+    if closings := _req_loop_state().close_domain_clients(prefixes):
         await asyncio.wait(closings)
 
 
-def _when_tls_fails(pool: Dict[str, _PooledClient], key: str) -> Callable[..., Coroutine[Any, Any, None]]:
+def _when_tls_fails(owner: _Owner, key: str) -> Callable[..., Coroutine[Any, Any, None]]:
     """The `trace` that httpcore calls at each step, for a call that uses the
     client `key`. It does what httpcore, up to 1.0.9, the last, does not when the
     TLS handshake fails:
 
     - it closes the connection, that a cancellation leaves open;
     - through a proxy, the connection keeps its place in the client for ever, and
-      after 20 no call would have one: the client is taken out of `pool`. The
-      calls that are using it go on, and the last one closes it.
+      after 20 no call would have one: the client is retired.
     """
-    pooled = pool.get(key)
+    pooled = owner.domain_clients.get(key)
     connection: Any = None
 
     async def trace(event: str, info: Dict[str, Any]) -> None:
@@ -270,8 +268,8 @@ def _when_tls_fails(pool: Dict[str, _PooledClient], key: str) -> Callable[..., C
         if step == "connect_tcp.complete":
             connection = info["return_value"]
         elif step == "start_tls.failed":
-            if layer != "connection" and pool.get(key) is pooled:
-                pool.pop(key, None)
+            if layer != "connection" and pooled is not None and owner.domain_clients.get(key) is pooled:
+                owner.retire(key)
             await connection.aclose()
 
     return trace
@@ -372,7 +370,7 @@ async def _request_httpx(
         domain = _extract_domain(url)
     key = _client_key(domain, http2, verify_ssl)
     with _domain_client(owner, domain, jar, http2, verify_ssl) as client:
-        request_kwargs["extensions"] = {"trace": _when_tls_fails(owner.domain_clients, key)}
+        request_kwargs["extensions"] = {"trace": _when_tls_fails(owner, key)}
         return await _with_retry(
             owner,
             lambda: _stream_with_body_cap(client, method, url, params, request_kwargs, max_body_bytes),

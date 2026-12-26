@@ -19,8 +19,8 @@ import pytest_asyncio
 from loguru import logger
 
 from esuls.request_cli import (
-    AsyncRequest, Client, NetworkError, RequestError, Retry, TotalTimeoutError, close_shared_client, make_request,
-    make_request_cffi, make_request_playwright,
+    AsyncRequest, Client, ClientClosedError, NetworkError, RequestError, Retry, TotalTimeoutError,
+    close_domain_client, close_shared_client, make_request, make_request_cffi, make_request_playwright,
 )
 from esuls.request_cli._state import _req_loop_state
 from esuls.tests._server import DRIP, DROP, Tunnel
@@ -371,6 +371,66 @@ async def test_a_proxy_that_fails_does_not_stop_the_calls_after(server, monkeypa
         assert await slow == 200
     await close_shared_client()
     assert await open_tunnels(0) == 0
+    tunnel.close()
+
+
+@pytest.mark.parametrize("who", ["Client", "AsyncRequest", "close_shared_client", "close_domain_client"])
+async def test_a_closing_reaches_the_client_of_a_proxy_that_failed(server, monkeypatch, who):
+    """No call will get that client again, but some still have it: here two
+    that wait to try again, after both found the proxy failing."""
+    tunnel = Tunnel(urlsplit(await server.listen(tls=True)).port)
+    proxy = await tunnel.listen()
+    for name in ("NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy", "https_proxy", "HTTPS_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    if who != "Client":
+        monkeypatch.setenv("HTTPS_PROXY", proxy)
+    client = Client(proxy=proxy, verify_ssl=False, retry=Retry(attempts=2, exception_sleep=30))
+    session = AsyncRequest(verify_ssl=False)
+    url = "https://site.test/"
+
+    def ask():
+        if who == "Client":
+            return asyncio.create_task(client.get(url))
+        if who == "AsyncRequest":
+            return asyncio.create_task(session.request(url, max_attempt=2, exception_sleep=30))
+        return asyncio.create_task(make_request(url, verify_ssl=False, max_attempt=2, exception_sleep=30))
+
+    async def soon(condition):
+        for _ in range(300):
+            if condition():
+                return True
+            await asyncio.sleep(0.01)
+        return False
+
+    # Two calls hold the two connections there are: the next two have to open theirs.
+    server.hold = asyncio.Event()
+    good = [ask(), ask()]
+    assert await soon(lambda: len(server.requests) == 2)
+    tunnel.failure = "not tls"
+    bad = [ask(), ask()]
+    assert await soon(lambda: tunnel.accepted == 4 and tunnel.connections == 2)
+    server.hold.set()
+    assert [(await call).status_code for call in good] == [200, 200]
+    assert tunnel.connections == 2 and not any(call.done() for call in bad)
+
+    # A call that starts now has another client, that the closing reaches too.
+    server.hold, tunnel.failure = None, ""
+    assert (await ask()).status_code == 200
+    assert tunnel.connections == 3
+    await {
+        "Client": client.close,
+        "AsyncRequest": lambda: session.__aexit__(None, None, None),
+        "close_shared_client": close_shared_client,
+        "close_domain_client": lambda: close_domain_client(url),
+    }[who]()
+    assert await soon(lambda: tunnel.connections == 0)
+    if who == "Client":
+        assert [type(e) for e in await asyncio.gather(*bad, return_exceptions=True)] == [ClientClosedError] * 2
+    else:
+        assert not any(call.done() for call in bad)
+        for call in bad:
+            call.cancel()
+        await asyncio.wait(bad)
     tunnel.close()
 
 

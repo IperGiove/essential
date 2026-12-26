@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `close_shared_client`, `close_domain_client` and the end of an `AsyncRequest`
+  close every connection there is: they left open, until the end of its call,
+  one through a proxy that had failed, and one that a call had opened after an
+  earlier closing.
+
 ## 0.34.0 — 2026-12-26
 
 ### Requests: what a caller has to check

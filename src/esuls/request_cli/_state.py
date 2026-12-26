@@ -31,14 +31,18 @@ class _Owner:
 
     def __init__(self, proxy: Optional[str] = None) -> None:
         self.proxy = proxy
-        self.domain_clients: dict[str, _PooledClient] = {}  # from the least recently used
+        # The httpx clients that are not closed: those for the next calls, from
+        # the least recently used, and those that only the calls in progress
+        # still have, with their key. The last of these calls closes them.
+        self.domain_clients: dict[str, _PooledClient] = {}
+        self.retired: dict[_PooledClient, str] = {}
         self.cffi_sessions: dict[bool, Any] = {}            # by verify_ssl
         self.chromium: Optional[_Chromium] = None
         # The cookies kept, by client and verify_ssl: one that came over an
         # unverified connection is not sent on the others.
         self.cookies: dict[tuple[str, bool], Any] = {}
         # Of the attempts in progress, that a closing ends, with the key of the
-        # client in `domain_clients`, "" if it is not one of those.
+        # httpx client, "" if it has none.
         self.limits: dict[asyncio.Timeout, str] = {}
         self.pauses: set[asyncio.Timeout] = set()   # between two attempts: only closing for good does
         self.background: set[asyncio.Task] = set()
@@ -53,6 +57,22 @@ class _Owner:
             self.limits.pop(limit, None)  # not there: `_with_retry` knows it was not the time
             if not limit.expired():
                 limit.reschedule(asyncio.get_running_loop().time())
+
+    def retire(self, key: str) -> None:
+        self.retired[self.domain_clients.pop(key)] = key
+
+    def close_domain_clients(self, prefixes: tuple[str, ...]) -> list[asyncio.Task]:
+        """End the attempts in progress with the clients whose key begins with
+        one of `prefixes`, and close these clients. One that a call still has
+        stays among the retired: the next attempt can open a connection."""
+        self.end([limit for limit, key in self.limits.items() if key.startswith(prefixes)])
+        for key in [key for key in self.domain_clients if key.startswith(prefixes)]:
+            self.retire(key)
+        chosen = [pooled for pooled, key in self.retired.items() if key.startswith(prefixes)]
+        for pooled in chosen:
+            if not pooled.calls:
+                del self.retired[pooled]
+        return [self.in_background(pooled.close()) for pooled in chosen]
 
     def in_background(self, work: Coroutine) -> asyncio.Task:
         """Run what has to be finished even if the caller leaves: is cancelled,
@@ -72,12 +92,10 @@ class _Owner:
         here, those that wait for a free connection too: in a client that has
         been closed nobody would ever give them one."""
         self.closed = self.closed or for_good
-        closings = [pooled.client.aclose() for pooled in self.domain_clients.values()]
-        closings += [session.close() for session in self.cffi_sessions.values()]
-        self.domain_clients.clear()
+        closings = [session.close() for session in self.cffi_sessions.values()]
         self.cffi_sessions.clear()
         self.cookies = {}  # the old ones may still be in use: see `_through`
-        self.end(self.limits)
+        self.close_domain_clients(("",))  # every key begins so: all the attempts end
         if for_good:
             self.end(self.pauses)
         if self.chromium is not None:

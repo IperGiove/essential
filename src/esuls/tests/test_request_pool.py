@@ -160,6 +160,26 @@ async def test_a_client_closed_during_a_call(server, whole):
     assert await open_connections(server, 0) == 0
 
 
+@pytest.mark.parametrize("whole", [True, False])
+async def test_a_client_is_closed_again_during_a_call(server, whole):
+    """The call has opened a connection after the first closing, and waits to
+    use it again: the second closing knows of it."""
+    server.answers = [503, 503, 200]
+    call = asyncio.create_task(make_request(server.url, exception_sleep=1, jitter=0))
+    for attempt in (1, 2):
+        async with asyncio.timeout(5):
+            while len(server.requests) < attempt:
+                await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        await (close_shared_client() if whole else close_domain_client(server.url))
+        assert await open_connections(server, 0) == 0
+        assert not call.done()
+    assert (await call).status_code == 200
+    assert server.accepted == 3
+    assert await open_connections(server, 0) == 0
+    assert not _req_loop_state().retired
+
+
 async def test_a_client_that_fails_to_close_does_not_leave_the_others_open(server):
     urls = [server.url, await server.listen(), await server.listen()]
     for url in urls:

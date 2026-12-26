@@ -3,9 +3,7 @@
 Open items only, at most 60 lines. Rewrite, never prepend; a closed item is deleted (git log keeps it).
 
 ## In progress
-- Three defects of 0.34.0, known when it was released, all with proxies; first work after it, each with a test:
-  - `close_shared_client` and `close_domain_client` do not reach a client retired after a failed TLS handshake
-    (`_when_tls_fails` in `_httpx.py`): its connections stay open until its last call ends;
+- Two defects of 0.34.0, known when it was released, both with proxies; branch `fix-proxy`, each with a test:
   - `Client("cffi", proxy=)`: a space or an `@` in the password, not percent-encoded, passes the check, and the error
     of the first request prints the password;
   - `Client(proxy=)` refuses what would work: `[` or `]` in the password (httpx, cffi), `socks://` (playwright).

@@ -117,6 +117,7 @@ class Tunnel:
     port: int
     failure: str = ""         # "silent" or "not tls"
     connections: int = 0      # open now
+    accepted: int = 0
 
     async def listen(self) -> str:
         self._listener = await asyncio.start_server(self._handle, "127.0.0.1", 0)
@@ -132,6 +133,7 @@ class Tunnel:
             to.close()
 
         self.connections += 1
+        self.accepted += 1
         try:
             await reader.readuntil(b"\r\n\r\n")
             writer.write(b"HTTP/1.1 200 X\r\n\r\n")
@@ -142,7 +144,10 @@ class Tunnel:
                 await reader.read()
             else:
                 site = await asyncio.open_connection("127.0.0.1", self.port)
-                await asyncio.gather(carry(reader, site[1]), carry(site[0], writer))
+                try:
+                    await asyncio.gather(carry(reader, site[1]), carry(site[0], writer))
+                finally:
+                    site[1].close()
         except (asyncio.IncompleteReadError, ConnectionError):
             pass
         finally:
