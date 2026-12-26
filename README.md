@@ -361,6 +361,10 @@ print(await db.list_migrations())
   whole, never in part. As with `sqlite3` in a thread, only the file tells;
   before trying again, look, or make the write one that can be repeated (a key
   of your own, `on_conflict`).
+- A cancellation that finds a write of a `transaction()` done, as the loop gets its
+  step, is raised at the next write of the block, at the COMMIT, or where the task
+  waits next. An `asyncio.timeout()` entered in between, and due at once, takes it
+  for its own: the block goes on.
 - `checkpoint()` waits for the write lock and holds it, as the background ones
   do. The modes other than PASSIVE wait for the readers too, and the writers for
   them: 10 s at most, and `busy` is then 1.

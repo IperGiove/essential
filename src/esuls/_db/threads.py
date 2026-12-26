@@ -56,7 +56,9 @@ async def _a_step() -> None:
     _yielded.t = monotonic()
     task = asyncio.current_task()
     assert task is not None
-    before = task.cancelling()
+    # One that came as the task ran is counted already, and raised here: a Ctrl-C, under
+    # `asyncio.run()`.
+    before = task.cancelling() - task._must_cancel      # type: ignore[attr-defined]
     try:
         await asyncio.sleep(0)
     except asyncio.CancelledError as e:
@@ -76,7 +78,8 @@ def _of_a_scope(args: tuple) -> bool:
 def _cancel_again(task: asyncio.Task) -> None:
     before, asked, args = _yielded.put_off.pop(task, (0, 0, ()))
     # Not if who cancelled took it back meanwhile, as a timeout does when it is left; nor
-    # beside a newer one, which is on its way.
+    # beside a newer one, which is on its way. An `asyncio.timeout()` entered since, and due
+    # at its first wait, still takes it for its own.
     if before < task.cancelling() <= asked and not _of_a_scope(args):
         task.cancel(*args)
         task.uncancel()                 # asked for once

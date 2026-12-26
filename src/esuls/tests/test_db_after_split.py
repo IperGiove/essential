@@ -1654,6 +1654,29 @@ async def test_a_cancellation_put_off_by_a_write_in_a_block_comes_where_the_task
     assert await db.count() == 2
 
 
+@pytest.mark.parametrize("how", ["Ctrl-C", "cancel"])
+def test_a_ctrl_c_as_a_block_writes_stops_it(tmp_path, how):
+    """`asyncio.run()` cancels the task at whatever line it is, as it runs: that was taken
+    for one of before, and the block wrote to its end."""
+    db, done = AsyncDB(tmp_path / "a.db", "rows", _Row), []
+
+    async def _block():
+        async with db.transaction() as conn:
+            for i in range(20_000):
+                if i == 300:
+                    if how == "cancel":
+                        asyncio.current_task().cancel()
+                    else:
+                        signal.raise_signal(signal.SIGINT)
+                await db.save(_Row(id=str(i)), conn=conn)
+                done.append(i)
+    with pytest.raises(asyncio.CancelledError if how == "cancel" else KeyboardInterrupt):
+        asyncio.run(_block())
+    assert 300 <= len(done) < 20_000
+    assert asyncio.run(db.count()) == 0
+    asyncio.run(db.close())
+
+
 @pytest.mark.parametrize("kind", ["timeout", "scope"])
 async def test_a_timeout_left_with_the_write_done_cancels_nothing_after_it(db, kind):
     """In a task cancelled before, that went on: its COMMIT was, and the block undone."""
