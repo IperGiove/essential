@@ -8,10 +8,24 @@ from loguru import logger
 from ._response import Response, _missing
 from ._retry import _DEFAULT_TOTAL_TIMEOUT, _with_retry
 from ._state import _CLOSE_SECONDS, _close_browser, _in_background, _req_loop_state, _take_browser
+from ._url import _can_be_requested
 
 _REDIRECT_STATUS_RANGE = range(300, 400)
 # Seconds a browser has to show that it still answers.
 _ANSWER_SECONDS = 5
+# How the errors that no new attempt can solve end, before the URL. ERR_ABORTED
+# is not one: it is for "ftp://", but for a 204 and other things too.
+_PERMANENT_REASONS = (
+    "invalid URL", "net::ERR_TOO_MANY_REDIRECTS", "net::ERR_INVALID_REDIRECT",
+    "net::ERR_UNSAFE_REDIRECT", "net::ERR_UNSAFE_PORT",
+)
+
+
+def _is_permanent(error: Exception) -> bool:
+    """Playwright has one type for all that can happen to a page: only the text
+    says what, "Page.goto: net::ERR_TOO_MANY_REDIRECTS at http://...".
+    """
+    return str(error).partition("\n")[0].partition(" at ")[0].endswith(_PERMANENT_REASONS)
 
 
 async def _get_playwright_browser():
@@ -171,10 +185,14 @@ async def make_request_playwright(
     A browser follows redirects, so a page left on a 3xx is a cookie challenge
     still running: it has up to `timeout_request` more to load the real page.
 
-    Retried like the other clients: errors, 408, 429, 5xx and
-    `retry_status_codes`. The whole call lasts `total_timeout` seconds at most;
-    None for no limit.
+    Fails like the other clients: None, or an exception for a mistake in the
+    call. Retried like them too: network errors, a browser that crashes or
+    hangs, 408, 429, 5xx and `retry_status_codes`. The whole call lasts
+    `total_timeout` seconds at most; None for no limit.
     """
+    if not _can_be_requested(url):
+        return None
+
     # set_default_timeout() below governs only Playwright actions issued
     # AFTER it; it never covers browser.new_page(), stealth_async(), or
     # page.close(). A wedged Chromium (a prior page hung the process while
@@ -189,10 +207,14 @@ async def make_request_playwright(
         from playwright_stealth import stealth_async
     except ImportError:
         raise _missing("playwright_stealth", "scraping")
+    try:
+        from playwright.async_api import Error
+    except ImportError:
+        raise _missing("playwright", "scraping")
 
     attempt_budget = 2 * (timeout_request + wait_seconds) + 15
 
-    async def send() -> Response:
+    async def attempt() -> Response:
         browser = await _get_playwright_browser()
         # A task, so that a page opened after the end of the attempt is closed.
         opening = asyncio.create_task(browser.new_page())
@@ -278,16 +300,26 @@ async def make_request_playwright(
             # made at once finds the lock taken, and waits for the judgement.
             ended.put_nowait(hung)
             _in_background(ending)
-            attempt = asyncio.current_task()
-            if attempt is None or not attempt.cancelling():
+            task = asyncio.current_task()
+            if task is None or not task.cancelling():
                 # Before another attempt; who has no more time does not wait.
                 await asyncio.wait([ending])
+
+    async def send() -> Response:
+        try:
+            return await attempt()
+        except Exception as e:
+            if type(e) is not Exception:
+                raise
+            # Playwright has no type for the death of its driver.
+            raise Error(str(e)) from e
 
     return await _with_retry(
         send,
         method="GET",
         url=url,
-        errors=(Exception,),
+        errors=(Error, OSError),  # OSError: a TimeoutError too, and a launch that fails
+        is_permanent=_is_permanent,
         max_attempt=max_attempt,
         total_timeout=total_timeout,
         exception_sleep=exception_sleep,

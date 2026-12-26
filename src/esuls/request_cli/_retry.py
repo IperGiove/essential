@@ -35,7 +35,7 @@ async def _with_retry(
     method: str,
     url: str,
     errors: tuple[type[Exception], ...],
-    permanent_errors: tuple[type[Exception], ...] = (),
+    is_permanent: Callable[[Exception], bool],
     max_attempt: int,
     total_timeout: Optional[float],
     exception_sleep: float,
@@ -51,10 +51,12 @@ async def _with_retry(
     `send` makes one attempt: it returns the Response, or None to give up at
     once (a body over the cap would be over it again).
 
-    - Repeated: `errors`, except the `permanent_errors`; the statuses in
+    - Repeated: `errors`, those of the network, except the ones no attempt can
+      solve, that `is_permanent` recognizes; the statuses in
       `_RETRY_STATUS_CODES` and in `retry_status_codes`, except those in
       `no_retry_status_codes`.
     - Not repeated: any other status, and a failure that `is_final` recognizes.
+    - Any other exception is a mistake, in the call or here, and is raised.
     - POST and PATCH are sent once, whatever happens, unless `retry_post`.
     - Between attempts it sleeps `exception_sleep`; on 429 that doubles each
       time, up to 120 s. Every sleep is jittered.
@@ -90,14 +92,19 @@ async def _with_retry(
         try:
             async with limit:
                 response = await send()
-        except errors as e:
+        except Exception as e:
             if limit.expired():
                 return out_of_time(attempt)
+            if not isinstance(e, errors):
+                raise
+            if is_permanent(e):
+                logger.warning(f"Request that cannot succeed: {type(e).__name__}: {e} - {url}")
+                return None
             logger.debug(
                 f"Request error: {type(e).__name__}: {e} - {url} "
                 f"- attempt {attempt + 1}/{max_attempt}"
             )
-            if last or isinstance(e, permanent_errors):
+            if last:
                 return None
         else:
             if response is None:

@@ -68,7 +68,7 @@ class Server:
                         await writer.drain()
                         await asyncio.sleep(0.02)
                 writer.write("\r\n".join([f"HTTP/1.1 {status} X", *extra, f"Content-Length: {len(body)}",
-                                          "", ""]).encode() + body)
+                                          "", ""]).encode("latin1") + body)
                 await writer.drain()
         except (asyncio.IncompleteReadError, ConnectionError):
             pass

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Coroutine, Iterable
-from http.cookiejar import CookieJar
+from http.cookiejar import Cookie, CookieJar
 import asyncio
 import threading
 import weakref
@@ -27,6 +27,14 @@ _req_state_by_loop: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict]"
 _req_state_guard = threading.Lock()
 
 
+class _AsciiCookieJar(CookieJar):
+    """For httpx, that raises an error when it has to send back any other cookie."""
+
+    def set_cookie(self, cookie: Cookie) -> None:
+        if f"{cookie.name}{cookie.value}".isascii():
+            super().set_cookie(cookie)
+
+
 def _req_loop_state() -> dict:
     """Return per-loop state: client pool, cffi sessions, playwright."""
     loop = asyncio.get_running_loop()
@@ -37,7 +45,7 @@ def _req_loop_state() -> dict:
                 "domain_clients": {},                 # cache_key -> _httpx._PooledClient
                 # What `keep_cookies=True` keeps, by verify_ssl: a cookie that
                 # came over an unverified connection is not sent on the others.
-                "cookies": {True: CookieJar(), False: CookieJar()},
+                "cookies": {True: _AsciiCookieJar(), False: _AsciiCookieJar()},
                 "cffi_sessions": {True: None, False: None},
                 "cffi_cookies": {},                   # verify_ssl -> curl_cffi Cookies
                 "playwright_lock": asyncio.Lock(),

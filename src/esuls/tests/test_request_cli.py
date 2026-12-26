@@ -271,7 +271,7 @@ async def test_make_request_cffi_mocked():
     mock_response.status_code = 200
     mock_response.headers = {"content-type": "text/html"}
     mock_response.content = b"<html>cffi</html>"
-    mock_response.text = "<html>cffi</html>"
+    mock_response.encoding = "utf-8"
     mock_response.url = "https://example.com"
 
     mock_session = MagicMock()
