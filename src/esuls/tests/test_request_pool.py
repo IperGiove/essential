@@ -5,7 +5,7 @@ import asyncio
 
 import pytest
 
-from esuls.request_cli import _httpx, make_request
+from esuls.request_cli import _httpx, close_domain_client, close_shared_client, make_request, make_request_cffi
 from esuls.request_cli._state import _req_loop_state
 
 
@@ -110,3 +110,65 @@ async def test_a_client_that_fails_to_close_does_not_fail_the_call(server, limit
 
     entry.client.aclose = broken_close
     assert (await make_request(await server.listen())).status_code == 200
+
+
+async def test_closing_a_domain_while_a_call_closes_its_idle_clients(server, limits):
+    """Both have the second client of the domain to close."""
+    other = await server.listen()
+    await make_request(server.url)
+    await make_request(server.url, http2=False)
+    limits(clients=1)
+    _, response = await asyncio.gather(close_domain_client(server.url), make_request(other))
+    assert response.status_code == 200
+    assert pooled() == [other]
+    assert await open_connections(server, 1) == 1
+
+
+@pytest.mark.parametrize("client", [make_request, make_request_cffi])
+async def test_a_call_that_starts_during_the_closing(server, client):
+    """It gets a client of its own, that is not closed under it nor lost, and
+    keeps its cookie; the next closing finds them."""
+    server.reply = lambda request: (200, ["Set-Cookie: user=A; Path=/"], request.headers.get("cookie", "").encode())
+    first, second, third = server.url, await server.listen(), await server.listen()
+    for url in (first, second):
+        await make_request(url)
+        await client(url, keep_cookies=True)
+    _, response = await asyncio.gather(close_shared_client(), client(third, keep_cookies=True, max_attempt=1))
+    assert response is not None and response.text == ""
+    assert (await client(third, keep_cookies=True)).text == "user=A"
+    assert await open_connections(server, 1) == 1
+    await close_shared_client()
+    assert await open_connections(server, 0) == 0
+
+
+@pytest.mark.parametrize("whole", [True, False])
+async def test_a_client_closed_during_a_call(server, whole):
+    """The call goes on, and what it opens after that is closed at its end."""
+    server.answers = [503, 200]
+    call = asyncio.create_task(make_request(server.url, exception_sleep=0.2, jitter=0))
+    async with asyncio.timeout(5):
+        while not server.requests:
+            await asyncio.sleep(0.01)
+    await asyncio.sleep(0.05)
+    await (close_shared_client() if whole else close_domain_client(server.url))
+    assert await open_connections(server, 0) == 0
+    assert (await call).status_code == 200
+    assert server.accepted == 2
+    assert await open_connections(server, 0) == 0
+
+
+async def test_a_client_that_fails_to_close_does_not_leave_the_others_open(server):
+    urls = [server.url, await server.listen(), await server.listen()]
+    for url in urls:
+        await make_request(url)
+    first = next(iter(_req_loop_state()["domain_clients"].values()))
+    close = first.client.aclose
+
+    async def broken_close():
+        await close()
+        raise OSError("already gone")
+
+    first.client.aclose = broken_close
+    await close_shared_client()
+    assert pooled() == []
+    assert await open_connections(server, 0) == 0

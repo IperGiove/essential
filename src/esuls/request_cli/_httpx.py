@@ -25,7 +25,7 @@ from ._response import (
     Response,
 )
 from ._retry import _DEFAULT_TOTAL_TIMEOUT, _with_retry
-from ._state import _req_loop_state
+from ._state import _close_all, _req_loop_state
 from ._url import _extract_domain, _with_params
 
 # Errors that no new attempt can solve: "ftp://", a redirect loop.
@@ -165,15 +165,20 @@ async def _domain_client(
             http2=http2,
             limits=_LIMITS,
         ))
+    client = _with_cookies(pooled.client, jar)
     pooled.calls += 1
     try:
         await _close_idle_clients(pool)
-        yield _with_cookies(pooled.client, jar)
+        yield client
     finally:
         pooled.calls -= 1
         pooled.last_used = time.monotonic()
         if pool.get(cache_key) is pooled:
             pool[cache_key] = pool.pop(cache_key)  # last: the pool goes by last use
+        elif not pooled.calls:
+            # Taken out and closed during the call: an attempt made after that
+            # has opened a connection again, and nobody else would close it.
+            await _close_all([client.aclose()])
 
 
 async def _close_idle_clients(pool: Dict[str, _PooledClient]) -> None:
@@ -183,15 +188,14 @@ async def _close_idle_clients(pool: Dict[str, _PooledClient]) -> None:
     A client looks at its idle connections only when it is used: that of a
     domain never asked again would keep them for ever, one socket each.
     """
+    idle = []
     while (key := next((k for k, p in pool.items() if not p.calls), None)) is not None:
         if (len(pool) <= _MAX_DOMAIN_CLIENTS
                 and time.monotonic() - pool[key].last_used < _KEEPALIVE_SECONDS):
-            return
-        client = pool.pop(key).client
-        try:
-            await client.aclose()
-        except Exception as e:
-            logger.debug(f"closing the idle client of {key} failed (ignored): {e}")
+            break
+        idle.append(pool.pop(key).client)
+    if idle:
+        await _close_all(client.aclose() for client in idle)
 
 
 async def close_domain_client(url: str, http2: Optional[bool] = None) -> None:
@@ -201,24 +205,11 @@ async def close_domain_client(url: str, http2: Optional[bool] = None) -> None:
     if http2 is None, both h1 and h2 variants are closed. The cookies kept with
     `keep_cookies=True` stay until `close_shared_client`.
     """
-    state = _req_loop_state()
-    domain = _extract_domain(url)
-    async with state["client_lock"]:
-        clients: Dict[str, _PooledClient] = state["domain_clients"]
-        if http2 is None:
-            prefixes = (f"{domain}:h1:", f"{domain}:h2:")
-        else:
-            prefixes = (f"{domain}:{'h2' if http2 else 'h1'}:",)
-
-        keys_to_close = [
-            k for k in list(clients.keys())
-            if k.startswith(prefixes)
-        ]
-
-        for key in keys_to_close:
-            client = clients.pop(key).client
-            if not client.is_closed:
-                await client.aclose()
+    pool: Dict[str, _PooledClient] = _req_loop_state()["domain_clients"]
+    protocols = ("h1", "h2") if http2 is None else ("h2" if http2 else "h1",)
+    prefixes = tuple(f"{_extract_domain(url)}:{protocol}:" for protocol in protocols)
+    closed = [pool.pop(key).client for key in list(pool) if key.startswith(prefixes)]
+    await _close_all(client.aclose() for client in closed)
 
 
 async def _stream_with_body_cap(

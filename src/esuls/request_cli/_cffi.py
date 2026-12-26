@@ -25,23 +25,21 @@ async def _get_session_cffi(verify_ssl: bool = True) -> AsyncSession:
     A session keeps no cookies, as it is of every call: with each response it
     gives all those curl holds, and `make_request_cffi` decides.
     """
-    state = _req_loop_state()
-    async with state["cffi_lock"]:
-        sessions: Dict[bool, Optional[AsyncSession]] = state["cffi_sessions"]
-        if sessions[verify_ssl] is None:
-            try:
-                from curl_cffi import CurlInfo
-                from curl_cffi.requests import AsyncSession
-            except ImportError:
-                raise _missing("curl_cffi", "scraping")
-            sessions[verify_ssl] = AsyncSession(
-                impersonate="chrome",
-                timeout=30,
-                verify=verify_ssl,
-                discard_cookies=True,
-                curl_infos=[CurlInfo.COOKIELIST],
-            )
-        return sessions[verify_ssl]
+    sessions: Dict[bool, Optional[AsyncSession]] = _req_loop_state()["cffi_sessions"]
+    if sessions[verify_ssl] is None:
+        try:
+            from curl_cffi import CurlInfo
+            from curl_cffi.requests import AsyncSession
+        except ImportError:
+            raise _missing("curl_cffi", "scraping")
+        sessions[verify_ssl] = AsyncSession(
+            impersonate="chrome",
+            timeout=30,
+            verify=verify_ssl,
+            discard_cookies=True,
+            curl_infos=[CurlInfo.COOKIELIST],
+        )
+    return sessions[verify_ssl]
 
 
 async def make_request_cffi(

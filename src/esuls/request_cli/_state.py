@@ -1,10 +1,13 @@
 """Resources bound to an event loop (clients, sessions, browser), and their closing."""
 from __future__ import annotations
 
+from collections.abc import Awaitable, Iterable
 from http.cookiejar import CookieJar
 import asyncio
 import threading
 import weakref
+
+from loguru import logger
 
 
 # ─── per-loop registry ────────────────────────────────────────────────────
@@ -22,18 +25,16 @@ _req_state_guard = threading.Lock()
 
 
 def _req_loop_state() -> dict:
-    """Return per-loop state: client lock+pool, cffi sessions, playwright."""
+    """Return per-loop state: client pool, cffi sessions, playwright."""
     loop = asyncio.get_running_loop()
     with _req_state_guard:
         state = _req_state_by_loop.get(loop)
         if state is None:
             state = {
-                "client_lock": asyncio.Lock(),
                 "domain_clients": {},                 # cache_key -> _httpx._PooledClient
                 # What `keep_cookies=True` keeps, by verify_ssl: a cookie that
                 # came over an unverified connection is not sent on the others.
                 "cookies": {True: CookieJar(), False: CookieJar()},
-                "cffi_lock": asyncio.Lock(),
                 "cffi_sessions": {True: None, False: None},
                 "cffi_cookies": {},                   # verify_ssl -> curl_cffi Cookies
                 "playwright_lock": asyncio.Lock(),
@@ -44,6 +45,17 @@ def _req_loop_state() -> dict:
         return state
 
 
+async def _close_all(closings: Iterable[Awaitable[None]]) -> None:
+    """Close them together: one that fails does not leave the others open.
+
+    What is closed must be out of the state already: a call that starts during
+    an await would use it, or put there something that nobody closes.
+    """
+    for error in await asyncio.gather(*closings, return_exceptions=True):
+        if error is not None:
+            logger.debug(f"closing failed (ignored): {error!r}")
+
+
 async def close_shared_client() -> None:
     """Close all per-loop resources (HTTP clients, cffi sessions, playwright browser)
     bound to the *current* event loop, and forget the cookies kept with
@@ -51,19 +63,14 @@ async def close_shared_client() -> None:
     untouched and will be GC'd with the loop they belong to.
     """
     state = _req_loop_state()
-    async with state["client_lock"]:
-        for pooled in list(state["domain_clients"].values()):
-            if not pooled.client.is_closed:
-                await pooled.client.aclose()
-        state["domain_clients"].clear()
-        for jar in state["cookies"].values():
-            jar.clear()
-    async with state["cffi_lock"]:
-        for verify_flag, session in list(state["cffi_sessions"].items()):
-            if session is not None:
-                await session.close()
-                state["cffi_sessions"][verify_flag] = None
-        state["cffi_cookies"].clear()
+    closings = [pooled.client.aclose() for pooled in state["domain_clients"].values()]
+    closings += [session.close() for session in state["cffi_sessions"].values() if session is not None]
+    state["domain_clients"].clear()
+    state["cffi_sessions"].update({True: None, False: None})
+    state["cffi_cookies"].clear()
+    for jar in state["cookies"].values():
+        jar.clear()
+    await _close_all(closings)
     async with state["playwright_lock"]:
         if state["playwright_browser"] is not None:
             await state["playwright_browser"].close()
