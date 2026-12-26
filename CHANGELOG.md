@@ -13,6 +13,8 @@
   whole URL; that of `make_request` and `AsyncRequest` did for a proxy that
   cannot be one, as `host:port:user:password`. Such passwords work now, with no
   need to percent-encode them.
+- `Client(proxy=)` refused proxies that work: with `[`, `]`, `/`, `?` or `#` in
+  the password, and `socks://` with `"cffi"` and `"playwright"`.
 
 ## 0.34.0 — 2026-12-26
 

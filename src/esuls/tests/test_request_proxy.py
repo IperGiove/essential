@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from loguru import logger
 
-from esuls.request_cli import AsyncRequest, Client, Retry, make_request
+from esuls.request_cli import AsyncRequest, Client, NetworkError, Retry, make_request
 from esuls.tests._server import Server
 
 every = pytest.mark.parametrize("who", ["httpx", "cffi", "playwright", "make_request", "AsyncRequest"])
@@ -75,6 +75,9 @@ def credentials(server):
     ("me:100%", b"me:100%"),
     ("me:%zz%4", b"me:%zz%4"),
     ('me:"<>\\^`{|}+&=', b'me:"<>\\^`{|}+&='),
+    ("me:p/a?s#s", b"me:p/a?s#s"),
+    ("me:1/pass", b"me:1/pass"),
+    ("[me]:p[a]ss]", b"[me]:p[a]ss]"),
     ("me:p\u00e0ss", "me:p\u00e0ss".encode()),
     ("me", b"me:"),
     ("me:", b"me:"),
@@ -104,6 +107,26 @@ async def test_a_proxy_without_credentials(server, who):
     for url in (server.url, server.url.replace("//", "//@")):
         assert (await ask(who, url)).status_code == 200
     assert credentials(server) == []
+
+
+@pytest.mark.parametrize("who, scheme, version", [
+    *(("cffi", scheme, scheme[5:6] or "4") for scheme in ("socks", "socks4", "socks4a", "socks5", "socks5h")),
+    *(("playwright", scheme, scheme[5:6] or "5") for scheme in ("socks", "socks4", "socks5")),
+])
+async def test_the_kinds_of_socks(who, scheme, version):
+    """The proxy is reached, and spoken to in its protocol: "socks" is not the
+    same one for curl and for Chromium. It then hangs up."""
+    versions = []
+
+    async def handle(reader, writer):
+        versions.extend(await reader.read(1))
+        writer.close()
+
+    proxy = await asyncio.start_server(handle, "127.0.0.1", 0)
+    with pytest.raises(NetworkError):
+        await ask(who, f"{scheme}://127.0.0.1:{proxy.sockets[0].getsockname()[1]}", "http://127.0.0.2/")
+    assert versions[0] == int(version)
+    proxy.close()
 
 
 @every

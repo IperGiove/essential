@@ -191,7 +191,7 @@ def test_a_client_that_cannot_be_made(arguments, error, says):
     ("http://me:secret@host:99999", ValueError),
     ("http://me:secret@host:0", ValueError),
     ("http://me:secret@host:80\n", ValueError),
-    ("http://me:sec/ret@host:80", ValueError),
+    ("http://host:80:me:secret", ValueError),
     ("http://[me:secret", ValueError),
     ("http://", ValueError),
     ("ftp://me:secret@host:80", ValueError),
@@ -208,8 +208,8 @@ def test_a_proxy_that_cannot_be_one(kind, proxy, error):
 
 @pytest.mark.parametrize("kind, schemes", [
     ("httpx", "http https socks5 socks5h"),
-    ("cffi", "http https socks4 socks4a socks5 socks5h"),
-    ("playwright", "http https socks4 socks5"),
+    ("cffi", "http https socks socks4 socks4a socks5 socks5h"),
+    ("playwright", "http https socks socks4 socks5"),
 ])
 def test_the_proxies_of_each_kind(kind, schemes):
     for scheme in schemes.split():

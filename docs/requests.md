@@ -155,7 +155,7 @@ win over those of the client.
 
 | Parameter | Default | One request | |
 |---|---|---|---|
-| `proxy` | | | URL of the proxy for every request, `http://user:password@host:port`. The user and the password can be written as they are or percent-encoded: encode `/`, `?`, `#`, `[`, `]`, and a `%` followed by two hexadecimal digits. No error shows the password. A wrong port, no host or a scheme that the kind does not have raises `ValueError` here |
+| `proxy` | | | URL of the proxy for every request, `http://user:password@host:port`. The user and the password can be written as they are: only a `%` followed by two hexadecimal digits has to be `%25`. No error shows the password. A wrong port, no host or a scheme that the kind does not have raises `ValueError` here |
 | `verify_ssl` | `True` | | `False`: no certificate check, never with secrets |
 | `http2` | `True` | | `"httpx"` only |
 | `retry` | `Retry()` | x | What is repeated, below |

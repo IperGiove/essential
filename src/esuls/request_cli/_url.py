@@ -59,12 +59,13 @@ def _split_proxy(proxy: str) -> tuple[str, str, str]:
 
 def _check_proxy(proxy: str, schemes: Collection[str]) -> None:
     """Raise ValueError if `proxy` is not a URL of one of `schemes`, without
-    repeating it: it can have a password."""
+    repeating it: it can have a password. This one can be anything."""
     if not isinstance(proxy, str):
         raise TypeError(f"proxy must be a str, not {type(proxy).__name__}")
+    server, _, _ = _split_proxy(proxy)
     try:
-        parts = urlsplit(proxy)
-        httpx.URL(proxy)  # refuses "http://host:80\n", as in a line of a file
+        parts = urlsplit(server)
+        httpx.URL(server)  # refuses "http://host:80\n", as in a line of a file
         good = parts.scheme in schemes and parts.hostname and parts.port != 0
     except (ValueError, httpx.InvalidURL):
         good = False
