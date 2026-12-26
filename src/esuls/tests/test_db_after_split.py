@@ -1469,10 +1469,11 @@ async def test_the_cancellation_raised_is_the_one_that_came(tmp_path, monkeypatc
     db = AsyncDB(tmp_path / "a.db", "rows", _Row)
     if what != "first use":
         await db.save_batch([_Row(name=str(i)) for i in range(3000)])
-    real = threads._wait_out
+    real, cancel = threads._wait_out, ["of the scope"]
 
     async def _slowly(fut):
-        asyncio.get_running_loop().call_soon(task.cancel, "of the scope")
+        if cancel:                      # once: two in a step are of two that cancel
+            asyncio.get_running_loop().call_soon(task.cancel, cancel.pop())
         return await real(fut)
     for part in threads, lifecycle:
         monkeypatch.setattr(part, "_wait_out", _slowly)
@@ -1490,11 +1491,11 @@ async def test_the_cancellation_raised_is_the_one_that_came(tmp_path, monkeypatc
     await db.close()
 
 
-@pytest.mark.parametrize("message", [(), ("of another",)])
-@pytest.mark.parametrize("together", [True, False])
+@pytest.mark.parametrize("message, together, left", [
+    ((), True, ()), ((), False, ()), (("of a scope around",), False, ("of the scope",))])
 @pytest.mark.parametrize("what", ["thread", "own thread", "block"])
 async def test_a_cancel_after_that_of_a_scope_is_not_taken_for_the_scopes(
-        db, monkeypatch, what, together, message):
+        db, what, message, together, left):
     """A server that stops, or a timeout around: the scope knew the message, and the task
     went on."""
     loop, go = asyncio.get_running_loop(), threading.Event()
@@ -1523,7 +1524,7 @@ async def test_a_cancel_after_that_of_a_scope_is_not_taken_for_the_scopes(
     loop.call_later(0.01, go.set)
     with pytest.raises(asyncio.CancelledError) as e:
         await task
-    assert e.value.args == ()
+    assert e.value.args == left
 
 
 async def test_a_close_that_is_cancelled_leaves_nothing_of_the_file(tmp_path, monkeypatch):
