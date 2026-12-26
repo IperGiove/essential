@@ -359,7 +359,8 @@ print(await db.list_migrations())
   before trying again, look, or make the write one that can be repeated (a key
   of your own, `on_conflict`).
 - `checkpoint()` waits for the write lock and holds it, as the background ones
-  do.
+  do. The modes other than PASSIVE wait for the readers too, up to 30 s, but not
+  with the lock held: others write meanwhile.
 - After an fsync of the WAL fails, no write on that file is confirmed as
   durable (`synchronous="FULL"`) until it is closed and opened again: Linux
   may have dropped what the failed fsync was writing. The WAL is fsynced

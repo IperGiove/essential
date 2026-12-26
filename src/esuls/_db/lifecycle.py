@@ -212,14 +212,16 @@ class _Lifecycle(_Schema[SchemaType]):
 
         On a connection of its own: SQLite refuses a checkpoint inside a write
         transaction. PASSIVE runs beside an empty one on the writer; the other modes
-        take SQLite's write lock by themselves.
+        take SQLite's write lock by themselves, and give up at once if a reader is in
+        their way. They are asked again, for up to 30 s: SQLite waits for the reader with
+        the write lock held, and the writes of other processes failed with it.
         """
         if mode not in ("PASSIVE", "FULL", "RESTART", "TRUNCATE"):
             raise ValueError(f"Invalid checkpoint mode: {mode!r}")
         await self._ensure_open()               # makes the file, if it is not there
 
         def _run() -> tuple[int, int, int]:
-            raw = sqlite3.connect(self._path_str, timeout=30.0)
+            raw = sqlite3.connect(self._path_str, timeout=30.0 if mode == "PASSIVE" else 0)
             try:
                 row = raw.execute(f"PRAGMA wal_checkpoint({mode})").fetchone()
                 return tuple(row) if row else (0, 0, 0)
@@ -230,10 +232,19 @@ class _Lifecycle(_Schema[SchemaType]):
             return await _own_thread_to_the_end(_run)
         deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
         lock = self._file.here().lock
+        pause = 0.01
+        while mode != "PASSIVE":
+            await lock.acquire_from_block()
+            try:
+                done = await _own_thread_to_the_end(_run)
+            finally:
+                lock.release()
+            if not done[0] or asyncio.get_running_loop().time() > deadline:
+                return done
+            await asyncio.sleep(pause)
+            pause = min(pause * 1.5, 0.5)
         await lock.acquire_from_block()
         try:
-            if mode != "PASSIVE":
-                return await _own_thread_to_the_end(_run)
             _, dbapi = await _open_write(lock, deadline)
             try:
                 return await _own_thread_to_the_end(_run)

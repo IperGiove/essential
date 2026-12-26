@@ -425,6 +425,26 @@ async def test_an_io_error_of_a_file_closed_since_does_not_distrust_the_next(db,
     reader.dispose()
 
 
+async def test_others_write_while_a_checkpoint_waits_for_a_reader(db):
+    """SQLite waits for it with the write lock held: 30 s, and the writes of other
+    processes failed."""
+    path = db._path_str
+    await db.save(_Row(name="a"), skip_errors=False)
+    with (contextlib.closing(sqlite3.connect(path, isolation_level=None)) as reader,
+          contextlib.closing(sqlite3.connect(path, isolation_level=None, timeout=0.5)) as other):
+        reader.execute("BEGIN")
+        reader.execute("SELECT * FROM rows").fetchall()
+        await db.save(_Row(name="b"), skip_errors=False)
+        checkpoint = asyncio.create_task(db.checkpoint("TRUNCATE"))
+        await asyncio.sleep(0.1)
+        other.execute("INSERT INTO rows (id, name, n) VALUES ('c', 'c', 0)")
+        await db.save(_Row(name="d"), skip_errors=False)
+        assert not checkpoint.done()
+        reader.execute("COMMIT")
+        assert (await checkpoint)[0] == 0
+    assert os.path.getsize(f"{path}-wal") == 0
+
+
 # ─── what `conn.execute()` gives, in a block that writes ─────────────────
 
 async def test_the_rows_of_a_statement_are_those_of_when_it_ran(db):
