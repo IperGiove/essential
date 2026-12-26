@@ -16,6 +16,7 @@ Covers:
 """
 import asyncio
 import logging
+import math
 import sqlite3
 import warnings
 from dataclasses import dataclass, field
@@ -31,9 +32,9 @@ from sqlalchemy import event, text
 import esuls.db_cli as db_cli
 from esuls.db_cli import (
     AsyncDB, BaseModel, IdModel, IntIdModel, TimestampedIntModel,
-    TimestampedModel, _db_state_by_loop, _engines_by_path, _initialized_dbs,
-    discover_migrations, utcnow,
+    TimestampedModel, discover_migrations, utcnow,
 )
+from esuls.tests._common import as_after_a_restart
 
 
 # ────────────────────────────────────────────────────────────────────────
@@ -352,7 +353,7 @@ async def test_no_silent_schema_drift_recovery(temp_db):
     c.close()
 
     # Force schema re-init in this loop so the AsyncDB rebuilds engines.
-    _initialized_dbs.clear()
+    as_after_a_restart()
 
     db2 = AsyncDB(temp_db, "items", _WithOptBytes)
     try:
@@ -428,14 +429,29 @@ async def test_max_retries_kwarg_honored(temp_db, db, monkeypatch):
     # With max_retries=1, the loop runs the action once and re-raises
     # without retrying.
     with pytest.raises(_MarkerBusy):
-        await db._execute_with_retry(flaky, max_retries=1)
+        await db._retried_until(math.inf, flaky, 1)
     assert calls["n"] == 1, f"expected 1 attempt, got {calls['n']}"
 
     # With max_retries=4, the loop runs the action 4 times.
     calls["n"] = 0
     with pytest.raises(_MarkerBusy):
-        await db._execute_with_retry(flaky, max_retries=4)
+        await db._retried_until(math.inf, flaky, 4)
     assert calls["n"] == 4, f"expected 4 attempts, got {calls['n']}"
+
+
+async def test_max_retries_0_is_one_attempt(temp_db):
+    """It saved nothing, and raised "exceptions must derive from BaseException"."""
+    @dataclass
+    class Row(IdModel):
+        n: int = 0
+
+    db = AsyncDB(temp_db, "rows", Row)
+    assert await db.save_batch([Row(id="a"), Row(id="b")], max_retries=0) == 2
+    assert await db.save_each([Row(id="c")], max_retries=0) == 1
+    assert await db.update_many({"n": 1}, id="a", max_retries=0) == 1
+    assert await db.delete_many(n=1, max_retries=0) == 1
+    assert await db.count() == 2
+    await db.close()
 
 
 # ────────────────────────────────────────────────────────────────────────
@@ -469,14 +485,14 @@ async def test_drift_warning_on_required_retrofit(temp_db):
         await db1.close()
 
     # Force schema re-init in this loop.
-    _initialized_dbs.clear()
+    as_after_a_restart()
 
     captured: list[str] = []
     sink_id = logger.add(captured.append, level="WARNING")
     try:
         db2 = AsyncDB(temp_db, "items", _V2)
         try:
-            await db2.fetch_all()  # forces _ensure_engines → drift check
+            await db2.fetch_all()  # forces _ensure_open → drift check
         finally:
             await db2.close()
     finally:
@@ -496,7 +512,7 @@ async def test_strict_schema_raises_on_drift(temp_db):
     finally:
         await db1.close()
 
-    _initialized_dbs.clear()
+    as_after_a_restart()
 
     db2 = AsyncDB(temp_db, "items", _V2, strict_schema=True)
     try:
@@ -960,6 +976,25 @@ async def test_aggregate_having_supports_in_operator(temp_db):
         await db.close()
 
 
+async def test_aggregate_names_in_the_result_are_one_thing_each(temp_db):
+    """A group_by column with the name of an aggregate: SQLAlchemy's "Ambiguous
+    column name" said nothing of either. A column twice is that column."""
+    @dataclass
+    class _Counted(IdModel):
+        count: int = 0
+
+    db = AsyncDB(temp_db, "counted", _Counted)
+    try:
+        for n in (1, 1, 2):
+            await db.save(_Counted(count=n))
+        with pytest.raises(ValueError, match=r"\['count'\] would be the name of both"):
+            await db.aggregate(group_by="count", count=True)
+        assert await db.aggregate(group_by=["count", "count"], max="count", order_by="count") == [
+            {"count": 1, "max_count": 1}, {"count": 2, "max_count": 2}]
+    finally:
+        await db.close()
+
+
 async def test_aggregate_having_supports_between(temp_db):
     """HAVING with __between picks rows whose aggregate falls in the range."""
     db = await _seed_rows(temp_db)
@@ -1267,8 +1302,6 @@ async def test_discover_migrations_public_function(tmp_path):
 
 
 async def test_list_migrations_reports_applied_status(tmp_path):
-    from esuls.db_cli import _db_state_by_loop as _state
-
     db_path = tmp_path / "app.db"
     mdir = tmp_path / "migrations"
 
@@ -1289,12 +1322,12 @@ async def test_list_migrations_reports_applied_status(tmp_path):
         "async def upgrade(conn):\n"
         "    await conn.execute(text('CREATE TABLE side (id INT)'))\n"
     )
-    _initialized_dbs.clear()
+    as_after_a_restart()
 
     db2 = AsyncDB(db_path, "items", _SimpleRow)
     try:
         migs = await db2.list_migrations()
-        # After _ensure_engines fires (which list_migrations triggers),
+        # After _ensure_open fires (which list_migrations triggers),
         # the migration has been applied; entry should report applied=True.
         assert len(migs) == 1
         assert migs[0]["version"] == 1
@@ -1329,18 +1362,15 @@ def test_migration_import_error_wrapped_with_filename(tmp_path):
 # 31. Audit follow-up — ResourceWarning on undisposed engine (H3)
 # ────────────────────────────────────────────────────────────────────────
 
-async def test_close_flips_engine_markers(temp_db, db):
-    """close() flips the per-engine disposal markers to True *before*
+async def test_close_flips_the_engines_marker(temp_db, db):
+    """close() flips the engines' disposal marker to True *before*
     calling dispose() — so a GC finalizer racing with close() sees the
     flag and skips the leak warning."""
-    from esuls.db_cli import _engine_markers
     await db.save(db.schema_class(name="x", value=1))
-    writer, reader = await db._ensure_engines()
-    assert _engine_markers[writer].disposed is False
-    assert _engine_markers[reader].disposed is False
+    marker = db._file.opened.marker
+    assert marker.disposed is False
     await db.close()
-    assert _engine_markers[writer].disposed is True
-    assert _engine_markers[reader].disposed is True
+    assert marker.disposed is True
 
 
 def test_maybe_warn_emits_resource_warning_for_undisposed():
@@ -1412,7 +1442,7 @@ async def test_strict_schema_false_permits_drift_with_warning(temp_db):
     finally:
         await db1.close()
 
-    _initialized_dbs.clear()
+    as_after_a_restart()
 
     captured: list[str] = []
     sink_id = _logger.add(captured.append, level="WARNING")
@@ -1464,7 +1494,7 @@ async def test_retry_backoff_includes_jitter(temp_db, db, monkeypatch):
         raise _MarkerBusy("synthetic")
 
     with pytest.raises(_MarkerBusy):
-        await db._execute_with_retry(flaky, max_retries=4)
+        await db._retried_until(math.inf, flaky, 4)
 
     # 3 sleeps for 4 attempts (after the first 3 failures).
     assert len(sleeps) == 3
@@ -1618,7 +1648,7 @@ async def test_exists_uses_select_1_not_count(temp_db, db, monkeypatch):
     """
     await db.save(db.schema_class(name="x", value=1))
     captured: list[str] = []
-    _, reader = await db._ensure_engines()
+    reader = await db._ensure_open()
     from sqlalchemy import event as _event
 
     @_event.listens_for(reader, "before_cursor_execute")
@@ -1756,7 +1786,7 @@ async def test_schema_init_atomically_with_caller_transaction(tmp_path):
         await bootstrap.close()
 
     # Re-init state so these AsyncDBs run their schema init fresh.
-    _initialized_dbs.clear()
+    as_after_a_restart()
 
     db_o = AsyncDB(p, "orders", _OrderRow)
     # db_i has NEVER been initialised in this loop. Its schema doesn't exist.

@@ -348,14 +348,14 @@ async def test_a_new_table_or_field_reads_inside_a_transaction(tmp_path):
 
 
 async def test_reads_after_a_first_use_inside_a_transaction(tmp_path, monkeypatch):
-    """Marked ready without engines: a read then raised TypeError."""
+    """Marked ready without a reader: a read then raised TypeError."""
     path = tmp_path / "x.db"
     rows, other = AsyncDB(path, "rows", _Row), AsyncDB(path, "coupon", _Coupon)
     await rows.count()
     for k in range(2):
         async with rows.transaction() as conn:
             await other.save(_Coupon(id=f"c{k}"), conn=conn, skip_errors=False)
-    assert other._engines is None
+    assert other._reader is None
     monkeypatch.setattr(db_cli._yielded, "t", time.monotonic())   # a step just given
     assert (await other.get_by_id("c0")).id == "c0"
     assert await other.count() == 2
@@ -399,8 +399,8 @@ async def test_close_does_not_leave_the_date_check_running(tmp_path):
     async with AsyncDB(path, "ev", _Stamp) as ev:
         await ev.count()
     await asyncio.sleep(0.2)
-    assert str(ev.db_path) not in db_cli._engines_by_path
-    assert ev._engines is None
+    assert ev._file.opened.reader is None
+    assert ev._reader is None
 
 
 async def test_a_migration_in_a_running_process_brings_the_index_back(tmp_path):
@@ -414,7 +414,7 @@ async def test_a_migration_in_a_running_process_brings_the_index_back(tmp_path):
         await conn.execute(text("ALTER TABLE item2 RENAME TO item"))
     """)
     runner = AsyncDB(path, "rows", _Row)        # a table of the file not used yet
-    db_cli._initialized_dbs.discard(runner._db_key)
+    runner._file.opened.ready.discard(runner._db_key)
     await runner.count()                        # runs the migration
     with pytest.raises(sa_exc.IntegrityError):
         await items.save(_Item(id="2", code="A"), skip_errors=False)
@@ -435,10 +435,10 @@ async def test_the_wal_is_fsynced_through_one_descriptor_kept_open(tmp_path, mon
     monkeypatch.setattr(db_cli, "_sync_fd", lambda fd: (synced.append(fd), real(fd)))
     for i in range(3):
         await db.save(_Row(id=str(i)), skip_errors=False)
-    kept = db_cli._wal_fds[str(db.db_path)]
+    kept = db._file.opened.wal_fd
     assert synced and set(synced) == {kept.fd}
     await db.close()
-    assert str(db.db_path) not in db_cli._wal_fds
+    assert kept.fd is None and db._file.opened.wal_fd.fd is None
 
 
 async def test_a_checkpoint_io_error_counts_as_a_failed_fsync(tmp_path, monkeypatch):
@@ -451,8 +451,8 @@ async def test_a_checkpoint_io_error_counts_as_a_failed_fsync(tmp_path, monkeypa
         raise e
 
     monkeypatch.setattr(db_cli, "_checkpoint_file", _eio)
-    cp = db_cli._Checkpoints()
-    await db_cli._run_checkpoint(cp, db.db_path)
+    monkeypatch.setattr(db_cli, "_CHECKPOINT_FRAMES", 1)
+    await db_cli._run_checkpoint(db._file)
     with pytest.raises(sa_exc.OperationalError, match="fsync"):
         await db.save(_Row(id="b"), skip_errors=False)
     await db.close()
@@ -463,7 +463,7 @@ async def test_running_out_of_descriptors_once_does_not_distrust_the_file(tmp_pa
     committing, until the process restarted."""
     db = AsyncDB(tmp_path / "x.db", "rows", _Row, synchronous="FULL")
     await db.save(_Row(id="a"), skip_errors=False)
-    db_cli._drop_wal_fd(str(db.db_path))
+    db._file.opened.wal_fd.drop()
     real, fail = os.open, [True, True]     # right after the commit, then in the round
 
     def _once(p, *a, **k):
@@ -502,7 +502,7 @@ async def test_a_full_disk_fails_only_the_write_that_did_not_fit(tmp_path):
     """The whole group was told "no such savepoint", the disk's error hidden."""
     db = AsyncDB(tmp_path / "x.db", "rows", _Row)
     await db.save(_Row(id="seed"), skip_errors=False)
-    dbapi = db_cli._writer_dbapi(db_cli._get_engines(db.db_path)[0])
+    dbapi = db._file.here().lock.writer().dbapi
     pages = dbapi.execute("PRAGMA page_count").fetchone()[0]
     dbapi.execute(f"PRAGMA max_page_count={pages + 2}")
     release = asyncio.Event()
@@ -601,7 +601,7 @@ async def test_first_uses_on_two_files_do_not_wait_for_each_other(tmp_path):
         await db.close()
 
 
-async def test_the_baton_passes_on_from_a_loop_that_does_not_run(tmp_path):
+async def test_the_turn_passes_on_from_a_loop_that_does_not_run(tmp_path):
     """Handed to a stopped loop, it stayed there: every other loop's writes
     failed after 30 s with the file free."""
     path = tmp_path / "x.db"
@@ -673,7 +673,7 @@ async def test_a_durable_commit_is_no_part_of_the_block_for_its_tasks(tmp_path):
     await rows.count()
     await AsyncDB(path, "coupon", _Coupon, synchronous="FULL").count()
     coupons = AsyncDB(path, "coupon", _Coupon)
-    db_cli._initialized_dbs.discard(coupons._db_key)
+    coupons._file.opened.ready.discard(coupons._db_key)
     async with rows.transaction() as conn:
         await conn.execute(text("UPDATE rows SET n = n"))
         await rows.save(_Row(id="a"), conn=conn, skip_errors=False)
@@ -732,12 +732,12 @@ def test_a_loop_closed_by_hand_gives_back_what_it_held(tmp_path):
     200 such loops kept 600 descriptors."""
     path = tmp_path / "x.db"
     db = AsyncDB(path, "rows", _Row)
-    before = len(db_cli._db_state_by_loop)
+    before = len(db_cli._loops)
     for _ in range(20):
         loop = asyncio.new_event_loop()
         loop.run_until_complete(db.get_by_id("x"))
         loop.close()
-    assert len(db_cli._db_state_by_loop) <= before + 1
+    assert len(db_cli._loops) <= before + 1
     asyncio.run(db.close())
 
 
@@ -749,10 +749,7 @@ async def test_nothing_is_kept_for_files_no_asyncdb_refers_to(tmp_path):
             await db.save(_Row(id="x"), skip_errors=False)
     del db
     gc.collect()
-    AsyncDB(tmp_path / "sweep.db", "rows", _Row)     # sweeps
-    kept = [p for p in db_cli._metadata_by_path if str(tmp_path) in p]
-    assert len(kept) <= 2
-    assert not [p for p in db_cli._batons if str(tmp_path) in p and "sweep" not in p][2:]
+    assert not [p for p in db_cli._files if str(tmp_path) in p]
 
 
 # ─── the event loop ──────────────────────────────────────────────────────
@@ -881,7 +878,7 @@ def test_a_fork_while_another_thread_holds_the_guard_does_not_hang_the_child():
 # ─── the disk's waits stay off the loop (L10, and the CI of 0.28.0) ─────
 
 
-async def test_the_checkpoint_starts_the_wal_over_itself(tmp_path):
+async def test_the_checkpoint_starts_the_wal_over_itself(tmp_path, monkeypatch):
     """After a checkpoint the next commit starts the WAL over and fsyncs its
     header: on the loop, 0.3-1.5 s on a CI runner's disk. The checkpoint's
     thread does it now, so the commits after it append to a WAL already
@@ -892,11 +889,12 @@ async def test_the_checkpoint_starts_the_wal_over_itself(tmp_path):
         await db.save(_Row(name=str(i)), skip_errors=False)
     key = str(path)
     before = db_cli._wal_salts_at(key, 1)
-    cp = db_cli._Checkpoints()
-    await db_cli._run_checkpoint(cp, path)
+    with monkeypatch.context() as short:
+        short.setattr(db_cli, "_CHECKPOINT_FRAMES", 1)
+        await db_cli._run_checkpoint(db._file)
     after = db_cli._wal_salts_at(key, 1)
     assert before is not None and after != before          # started over already
-    assert cp.last == (after, 0)
+    assert db._file.opened.checkpointed == (after, 0)
     await db.save(_Row(name="next"), skip_errors=False)
     assert db_cli._wal_salts_at(key, 1) == after             # appended, no restart
     assert await db.count() == 301
@@ -955,43 +953,43 @@ async def test_on_a_slow_disk_the_commits_leave_the_loop(tmp_path, monkeypatch):
     for `_DISK_CALM`; a fast one keeps them on the loop."""
     db = AsyncDB(tmp_path / "x.db", "rows", _Row)
     await db.count()
-    key = db._path_str
+    opened = db._file.opened
     seen = _where_commits_ran(monkeypatch)
-    db_cli._off_loop_until[key] = 0.0           # whatever this disk did just now
+    opened.off_loop_until = 0.0           # whatever this disk did just now
     await db.save(_Row(name="fast"), skip_errors=False)
     assert seen == [("_inline_write", "MainThread")]
 
     timed = []
     real_timed = db_cli._timed
 
-    def spy_timed(key, fn, *args):
+    def spy_timed(file, fn, *args):
         timed.append((getattr(fn, "__name__", ""), threading.current_thread().name))
-        return real_timed(key, fn, *args)
+        return real_timed(file, fn, *args)
 
     monkeypatch.setattr(db_cli, "_timed", spy_timed)
-    db_cli._note_fsync_time(key, db_cli._SLOW_DISK * 2)
+    db_cli._note_fsync_time(opened, db_cli._SLOW_DISK * 2)
     seen.clear()
     await db.save(_Row(name="slow"), skip_errors=False)
     async with db.transaction() as conn:
         await db.save(_Row(name="in a block"), conn=conn)
     assert seen == [("_run_group", "esuls-writer")]
     assert [t for _, t in timed] == ["esuls-writer", "esuls-writer"]
-    assert timed[1][0] == "_commit"                     # the block's COMMIT
+    assert timed[1][0] == "commit_now"                  # the block's COMMIT
     assert {r.name for r in await db.find()} == {"fast", "slow", "in a block"}
 
     monkeypatch.setattr(db_cli, "_DISK_CALM", 0.0)
-    db_cli._off_loop_until[key] = 0.0
+    opened.off_loop_until = 0.0
     seen.clear()
     await db.save(_Row(name="calm again"), skip_errors=False)
     assert seen == [("_inline_write", "MainThread")]
     await db.close()
-    assert key not in db_cli._off_loop_until
+    assert db._file.opened.off_loop_until == 0.0
 
 
 async def test_a_slow_commit_or_fsync_shows_the_disk_slow(tmp_path, monkeypatch):
     db = AsyncDB(tmp_path / "x.db", "rows", _Row)
     await db.count()
-    key = db._path_str
+    file, opened = db._file, db._file.opened
     real = db_cli._inline_write
 
     def slow(*args):
@@ -1000,25 +998,25 @@ async def test_a_slow_commit_or_fsync_shows_the_disk_slow(tmp_path, monkeypatch)
 
     monkeypatch.setattr(db_cli, "_inline_write", slow)
     await db.save(_Row(name="a"), skip_errors=False)
-    assert db_cli._commits_off_loop(key)
+    assert db_cli._commits_off_loop(file)
     monkeypatch.setattr(db_cli, "_inline_write", real)
-    db_cli._off_loop_until.pop(key)
+    opened.off_loop_until = 0.0
 
-    def slow_fsync(path, sync_dir):
-        assert db_cli._commits_off_loop(path)      # a disk not known yet
+    def slow_fsync(opened, sync_dir):
+        assert db_cli._commits_off_loop(file)      # a disk not known yet
         time.sleep(db_cli._SLOW_DISK * 1.5)
 
     monkeypatch.setattr(db_cli, "_fsync_wal", slow_fsync)
-    db_cli._sync_wal(db_cli._WalSync(), key, b"salts", 1)
-    assert db_cli._commits_off_loop(key) and key not in db_cli._disk_fast
+    db_cli._sync_wal(opened, b"salts", 1)
+    assert db_cli._commits_off_loop(file) and not opened.disk_fast
 
-    db_cli._off_loop_until.pop(key)
-    monkeypatch.setattr(db_cli, "_fsync_wal", lambda path, sync_dir: None)
-    db_cli._sync_wal(db_cli._WalSync(), key, b"salts", 1)
-    assert key in db_cli._disk_fast and not db_cli._commits_off_loop(key)
-    db_cli._flushing[key] = time.monotonic()           # a fast disk, fsyncing
-    assert not db_cli._commits_off_loop(key)
-    db_cli._flushing[key] = time.monotonic() - db_cli._SLOW_DISK * 2
-    assert db_cli._commits_off_loop(key)               # this fsync is slow
-    db_cli._flushing.pop(key)
+    opened.off_loop_until = 0.0
+    monkeypatch.setattr(db_cli, "_fsync_wal", lambda opened, sync_dir: None)
+    db_cli._sync_wal(opened, b"salts", 1)
+    assert opened.disk_fast and not db_cli._commits_off_loop(file)
+    opened.flushing = time.monotonic()           # a fast disk, fsyncing
+    assert not db_cli._commits_off_loop(file)
+    opened.flushing = time.monotonic() - db_cli._SLOW_DISK * 2
+    assert db_cli._commits_off_loop(file)               # this fsync is slow
+    opened.flushing = None
     await db.close()

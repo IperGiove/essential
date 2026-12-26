@@ -105,9 +105,9 @@ async def _both(read, monkeypatch, spy):
 
 async def test_get_by_id_returns_what_sqlalchemy_returned(db, monkeypatch, spy):
     for row_id in [*(f"r{n:02d}" for n in range(12)), "empty", "missing"]:
-        fast, slow, took_fast = await _both(lambda: db.get_by_id(row_id), monkeypatch, spy)
-        assert took_fast
-        assert fast == slow, row_id
+        got = await db.get_by_id(row_id)
+        _, slow, _ = await _both(lambda: db.find_one(id=row_id), monkeypatch, spy)
+        assert got == slow, row_id
 
 
 _COMPILED = [
@@ -210,5 +210,5 @@ async def test_a_read_sees_the_latest_commit_and_holds_no_snapshot(db, tmp_path)
             assert [r.i for r in await db.find(id="r00")] == [100 + n]
     finally:
         other.close()
-    conn = db_cli._db_loop_state()["read_conns"][str(db.db_path)]
+    conn = db._file.here().read_conn
     assert not conn.connection.dbapi_connection.in_transaction

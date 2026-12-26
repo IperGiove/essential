@@ -61,9 +61,9 @@ first one is raised at once, and no other task starts.
 
 Built on SQLAlchemy 2.0 Core async. Dataclass-as-schema ergonomics; SQLite
 behind the scenes with a tuned PRAGMA set (WAL, foreign_keys=ON, mmap_size,
-temp_store=MEMORY, wal_autocheckpoint). Two engines per db: a `StaticPool`
-writer (single conn, serialised by an in-process write lock) and a 4-conn
-reader pool for concurrent WAL reads.
+temp_store=MEMORY, wal_autocheckpoint). Per file, a 4-connection reader pool
+for concurrent WAL reads, and one writer connection for each event loop, whose
+tasks take turns on it.
 
 ```python
 import asyncio
@@ -166,7 +166,8 @@ use the public `utcnow()` clock (always timezone-aware UTC).
   as it is, offset included, and compared by what the clock shows: right between
   times with the same offset, not between different ones.
 - A `UUID` field takes a UUID or the text of one; other text is refused when
-  written (`ValueError`).
+  written (`ValueError`). Text is stored as it is given: in capitals, or without its
+  dashes, it is not equal to `str()` of the same UUID.
 - An `Enum` stores its values; a value the enum does not have is refused when
   written (`ValueError`). One whose values are ints compares as numbers, also
   when it is not an `IntEnum`.
@@ -243,10 +244,17 @@ print(await db.list_migrations())
 
 #### Concurrency model
 
-- Writes serialise through a per-loop, per-db-path `asyncio.Lock` + a
-  single physical writer connection. Event loops of one process running in
-  different threads take turns on it too, in order of arrival, and share the
-  process's turn on the file.
+- Each event loop writes on a connection of its own, behind an `asyncio.Lock`.
+  Two loops of one process, in two threads, are to each other what two processes
+  are: they queue for the file in the same way, and nothing one leaves halfway
+  touches the other. A loop that ends leaves its connection to the next one, so
+  that an `asyncio.run()` per write does not open it each time; one that ends in
+  the middle of a write is rolled back, and its connection closed, the next time
+  the process uses esuls from another loop. Until then the file stays locked for
+  other processes: end a loop with `asyncio.run()`, which cancels its tasks.
+  It turns a Ctrl-C into a cancellation too. With `loop.run_until_complete()`
+  Python raises it wherever the code is, and a lock of that loop may be left
+  held: do not go on with the loop, close it.
 - Inside `transaction()` every write to the same file goes through `conn=conn`.
   A write without it, from the block's own task, would wait for the block
   forever: it raises `RuntimeError` at once. A table used for the first time
@@ -255,7 +263,9 @@ print(await db.list_migrations())
 - The tasks of a block (`gather`, `create_task`) take turns on its connection, a
   statement at a time: beside a batch that runs in the thread, the others wait.
   `conn.commit()` meanwhile raises. The block's end waits for a statement under
-  way; what a task has not started by then is refused.
+  way; what a task has not started by then is refused. A savepoint
+  (`conn.begin_nested()`) is of the connection, not of the task: what other tasks
+  write before its rollback goes with it.
 - Waiting for ANOTHER process's write lock (more uvicorn workers, a cron
   job) happens on the event loop, not inside SQLite: the worker keeps
   serving everything else meanwhile. The wait gives up 30 s after the call
@@ -265,11 +275,12 @@ print(await db.list_migrations())
   (its loop busy, or the process stopped: Ctrl-Z, a paused container) cannot
   hand it over; the others find out in 20 ms (0.3 s if two are stopped, one with
   each), then queue without it. Stopped INSIDE a transaction it holds SQLite's own lock, and everybody waits.
-- On 64-bit Linux the processes writing to a file queue for it in order of
-  arrival, asleep in the kernel until their turn (two locks on the `-wal`
-  file). A process that writes one transaction after the other goes on for 10 ms,
-  then lets the next one in. Elsewhere, and against programs that do not queue, such as the
-  `sqlite3` shell, a writer tries again after a pause.
+- On 64-bit Linux the processes and loops writing to a file queue for it in order
+  of arrival, asleep in the kernel until their turn (two locks on the `-wal`
+  file). One that writes without a pause goes on for 4 ms, then lets the next one
+  in: with N of them a write waits up to about N-1 times that. Elsewhere, and
+  against programs that do not queue, such as the `sqlite3` shell, a writer tries
+  again after a pause.
 - Point writes — `save`, `update_fields`, `delete` — run a statement
   compiled once per shape on the raw sqlite3 connection (~10x less CPU than
   going through SQLAlchemy's compiler each time). Errors are still
@@ -297,11 +308,13 @@ print(await db.list_migrations())
   time the WAL reaches 4000 pages (~16 MB). Writers, of this and every other
   process, wait while one runs (~10-30 ms); reads and the event loop do not.
   Nobody writing meanwhile is what lets the WAL start over: it stays about
-  that long however many processes write, unless a read transaction is left
-  open. `close()` runs its final checkpoint in a thread too.
+  that long however many processes write, unless some read is always under way:
+  one left open, or short ones that overlap without a pause. `close()` runs its
+  final checkpoint in a thread too.
 - Under `"NORMAL"` the WAL is also fsynced every 1000 pages, in a thread and
   with nobody waiting. A power cut undoes what was committed after the last
-  fsync: under full load a few hundred small transactions, with little to write
+  fsync: under full load up to a thousand or two `save()`s (5,000 measured from 64
+  tasks at once, and more if the disk's fsync is slow), with little to write
   whatever Linux had not flushed by itself yet (~30 s by default). A process
   that dies, `kill -9` included, loses nothing in either mode. Copying a
   database in use means copying its `-wal` too, or using SQLite's backup.
@@ -316,10 +329,12 @@ print(await db.list_migrations())
   `update_many` / `delete_many` that may touch many rows, and inside
   `transaction()` a `conn=` batch of more than 1000 rows, `save_each` of more
   than 10, and a COMMIT after more than 1000 changed rows. Also a `delete` that
-  takes more than 100 rows of other tables with it (`on_delete="CASCADE"`), and
-  `conn.execute(...)`, in a block of either kind, unless SQLite plans to answer
-  it from single rows (`EXPLAIN QUERY PLAN`, once per SQL text): in the thread it
-  also reads the first 100,000 rows, or ~32 MB; for more, `stream()`. A long run of
+  takes more than 100 rows of other tables with it (`on_delete="CASCADE"`).
+  `await conn.execute(...)` runs on the loop, whatever it reads, and does not
+  suspend: for a long scan use `find`, `update_many` or `stream()`. In a block that
+  writes, and in a migration, its rows are read there and then, so what the block does
+  next does not change them; `execution_options={"yield_per": 1000}` reads them little by
+  little. A long run of
   inline calls (`for x in xs: await db.save(x)`, with or without `conn=`)
   gives the loop a step every 10 ms.
 - `get_by_id`, `find`, `find_one`, `count` and `exists` with plain
@@ -335,14 +350,24 @@ print(await db.list_migrations())
 - Forking: SQLite cannot be used across a `fork()`. `close()` every AsyncDB
   before forking workers (gunicorn `--preload`, multiprocessing with
   "fork"), or start them with "spawn"; a child that finds a file the parent
-  had open raises `RuntimeError` instead of losing what it writes.
+  had open raises `RuntimeError` instead of losing what it writes. The same if the
+  parent had it open with `sqlite3`, or a read was still running: one given up by a
+  timeout, or a `stream()`, keeps the file open after `close()` until it ends.
+  A child forked while another thread is inside SQLite, on any file and with any
+  library, may find SQLite blocked for good: its first use of an AsyncDB raises
+  `RuntimeError` after 30 s, and the next ones at once.
 - A write cancelled while its COMMIT runs (`task.cancel()`, `asyncio.timeout`)
   raises `CancelledError` or `TimeoutError`, and may be in the file all the same:
   whole, never in part. As with `sqlite3` in a thread, only the file tells;
   before trying again, look, or make the write one that can be repeated (a key
   of your own, `on_conflict`).
+- A cancellation that finds a write of a `transaction()` done, as the loop gets its
+  step, is raised at the next write of the block, at the COMMIT, or where the task
+  waits next. An `asyncio.timeout()` entered in between, and due at once, takes it
+  for its own: the block goes on.
 - `checkpoint()` waits for the write lock and holds it, as the background ones
-  do.
+  do. The modes other than PASSIVE wait for the readers too, and the writers for
+  them: 10 s at most, and `busy` is then 1.
 - After an fsync of the WAL fails, no write on that file is confirmed as
   durable (`synchronous="FULL"`) until it is closed and opened again: Linux
   may have dropped what the failed fsync was writing. The WAL is fsynced
@@ -350,26 +375,36 @@ print(await db.list_migrations())
   enough while another process reads the file: `close()` says so in the log),
   so the error is seen even when another process, or a checkpoint, met it first; an I/O
   error in a checkpoint counts too. Failing to open the WAL (no descriptors
-  left) fails that write's confirmation only.
+  left) fails that write's confirmation only. In either mode, the next checkpoint
+  first writes the WAL again; if the disk refuses that too, the WAL stays as it is,
+  `checkpoint()` raises, and `close()` says so in the log. A process that opens the file
+  after the error cannot know of it: Linux tells those that had it open.
 - Inside `transaction()`: SQL that ends the transaction (`COMMIT`, `END`,
   `ROLLBACK`) is refused, as the block commits when it ends; `conn.commit()`
-  ends it early. A write without `conn=`, a nested `transaction()` or
+  ends it early (under `synchronous="FULL"` what it commits is known to be on disk
+  when the block ends without an error, not before). A write without `conn=`, a nested `transaction()` or
   `close()` of the file's last AsyncDB, from the block or a task it started
   (`gather`, `create_task`), raises instead of waiting for the block forever.
 - `db_path` is a file name: `~` is expanded, `?`, `%` and `#` are part of the
   name, `":memory:"` is refused (every AsyncDB on a file shares its
   connections). A filter `name__in=[...]` takes any number of values.
 - Cross-loop reuse is supported: the same `AsyncDB` instance survives
-  multiple `asyncio.run()` calls because locks/engines are keyed on the
-  running loop.
+  multiple `asyncio.run()` calls, and may be used by several loops at once,
+  because locks and writer connections are the running loop's. Each loop that writes
+  keeps some 7 file descriptors on a file until it ends: a server with a loop in each of
+  160 threads goes past the usual limit of 1024 (`ulimit -n`).
 - `await db.close()` (or `async with AsyncDB(...)`) is required for
   clean fd release. Skipping it keeps the file's connections open until the
   process exits (a `ResourceWarning` then, with warnings enabled); the
   process never hangs on a missing close. What the process keeps for a
-  file goes once no AsyncDB object of it is left and it is closed. The connections belong to the FILE:
-  closing one AsyncDB while others on the same file are in use leaves them
-  open, and the last one to close waits for the writes in flight, then closes
-  them.
+  file goes once no AsyncDB object of it is left and it is closed. The
+  connections belong to the FILE: closing one AsyncDB while others on the same
+  file are in use leaves them open, and the last one to close waits for the
+  writes in flight, then closes them. Any event loop may close it: what the
+  others keep of the file is closed too, and a loop that is inside a write is
+  waited for, up to 30 s; past them a warning says that the file is still open,
+  and a child forked then refuses it. A write that another loop starts, or has
+  queued, meanwhile opens the file again: close once more after it.
 
 ### HTTP Request Client
 

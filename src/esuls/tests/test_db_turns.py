@@ -108,7 +108,7 @@ async def _until(condition, seconds=3.0):
 
 
 def _lock(db):
-    return db_cli._write_lock(db_cli._db_loop_state(), str(db.db_path))
+    return db._file.here().lock
 
 
 async def _lingered():
@@ -123,7 +123,7 @@ def _turn(db):
 
 # ─── waiting ─────────────────────────────────────────────────────────────
 
-async def test_waiting_sleeps_and_ends_with_the_other_ones_turn(db, other):
+async def test_waiting_sleeps_and_ends_with_the_other_ones_turn(db, other, no_disk):
     holder = sqlite3.connect(db.db_path, isolation_level=None)
     holder.execute("BEGIN IMMEDIATE")
     assert other.take_turn()
@@ -306,7 +306,7 @@ async def test_the_turn_ends_when_whoever_it_was_kept_for_is_cancelled(db, monke
     """Released with a writer waiting, so kept; and that writer never runs."""
     monkeypatch.setattr(db_cli, "_TURN_SECONDS", 60.0)
     lock = _lock(db)
-    writer, _ = db_cli._get_engines(db.db_path)
+    await db.count()
 
     async def _through_the_lock():
         return asyncio.create_task(lock.acquire())
@@ -317,15 +317,15 @@ async def test_the_turn_ends_when_whoever_it_was_kept_for_is_cancelled(db, monke
         # A few steps: save() may give the loop one first (`_YIELD_EVERY`).
         for _ in range(10):
             await asyncio.sleep(0)
-            queue = db_cli._db_loop_state()["queues"].get(str(db.db_path))
-            if queue is not None and queue.task is not None:
+            queue = db._file.here().queue
+            if queue.task is not None:
                 return queue.task
         raise AssertionError("the save never queued")
 
     saves: list = []
     for start in (_through_the_lock, _through_the_queue):
         await lock.acquire()
-        assert lock.turn.take(writer)
+        assert lock.turn.take()
         waiter = await start()
         await asyncio.sleep(0)
         lock.release()
@@ -338,7 +338,7 @@ async def test_the_turn_ends_when_whoever_it_was_kept_for_is_cancelled(db, monke
 
 # ─── only good manners ───────────────────────────────────────────────────
 
-async def test_a_turn_that_never_comes_does_not_stop_the_writes(db, other):
+async def test_a_turn_that_never_comes_does_not_stop_the_writes(db, other, monkeypatch):
     """A process stopped (SIGSTOP, a debugger) between two writes of its turn.
 
     The first write waits for the turn as long as it is patient; once the file
@@ -350,13 +350,17 @@ async def test_a_turn_that_never_comes_does_not_stop_the_writes(db, other):
     assert await db.save(_Row(name="x"), skip_errors=False)
     assert 0.015 < time.perf_counter() - t0 < 2
     assert _turn(db).gen.number == 1, "it still queues behind the one that does not run"
-    t1 = time.perf_counter()
+    # Counted, not timed: under FULL 20 fsyncs of a busy disk take as long as the waits.
+    waits, queue = [], db_cli._Turn.queue
+
+    def _queue(turn, *args):
+        waits.append(turn)
+        return queue(turn, *args)
+    monkeypatch.setattr(db_cli._Turn, "queue", _queue)
     for i in range(20):
         async with db.transaction() as conn:
             await db.save(_Row(name=f"y{i}"), conn=conn, skip_errors=False)
-    # Waiting for the turn again would cost 0.1 s each, 2 s in all. Half of
-    # that leaves room for FULL's 20 fsyncs on a slow disk (0.4 s at 20 ms).
-    assert time.perf_counter() - t1 < 1.0
+    assert not waits
     other.free_turn()
     # The place it gave up wakes, and lets go of the turn that came too late.
     await _until(other.take_turn)
@@ -401,7 +405,7 @@ class _Noise:
         self.conn.close()
 
 
-async def test_a_next_in_line_that_does_not_run_is_left_behind(db, other):
+async def test_a_next_in_line_that_does_not_run_is_left_behind(db, other, no_disk):
     """It holds NEXT and never takes the free turn. Before, every write
     elsewhere that met another at BEGIN waited 0.1 s for that turn."""
     other._lock(db_cli._OFD_SETLK, db_cli._TAKE_NEXT)
@@ -427,7 +431,7 @@ def _blocked_on(offset: int) -> bool:
         return any("->" in line and f" {offset} " in f"{line.rstrip()} " for line in f)
 
 
-async def test_a_process_stopped_in_the_queue_holds_up_nobody_behind_it(db, other):
+async def test_a_process_stopped_in_the_queue_holds_up_nobody_behind_it(db, other, no_disk):
     """Another process lined up for NEXT, then was stopped. Linux wakes the
     requests behind one through it, but takes the request of a stopped process
     out of the queue: only what it holds stays held. `_Turn` counts on that."""
@@ -526,9 +530,9 @@ async def test_the_others_moved_on_and_it_follows(db, other, monkeypatch):
     # In its turn of generation 1, it finds the file locked by one in 2.
     monkeypatch.setattr(db_cli, "_TURN_SECONDS", 60.0)
     gen2 = _generation(2)
-    lock, (writer, _) = _lock(db), db_cli._get_engines(db.db_path)
+    lock = _lock(db)
     async with lock:
-        assert lock.turn.take(writer) and lock.turn.gen.number == 1
+        assert lock.turn.take() and lock.turn.gen.number == 1
     holder = sqlite3.connect(db.db_path, isolation_level=None, check_same_thread=False)
     holder.execute("BEGIN IMMEDIATE")
     other._lock(db_cli._OFD_SETLK, gen2.take_turn)
@@ -656,6 +660,37 @@ async def test_a_stuck_loop_passes_its_turn_on(db, other):
     assert await asyncio.wait_for(write, 5)
 
 
+def test_a_ctrl_c_as_the_turn_comes_does_not_stop_the_writes(tmp_path):
+    """The loop waited for good for a turn it had had, past the deadline too."""
+    db = AsyncDB(tmp_path / "turns.db", "rows", _Row)
+    loop = asyncio.new_event_loop()
+    run = loop.run_until_complete
+    run(db.save(_Row(name="first"), skip_errors=False))
+    run(asyncio.sleep(2 * db_cli._TURN_SECONDS))
+    other = _Other(db)
+    assert other.take_turn()
+    write = loop.create_task(db.save(_Row(name="x"), skip_errors=False))
+    run(_until(other.someone_is_next))
+
+    class _Interrupted(threading.Event):
+        def set(self):
+            first = not self.is_set()
+            super().set()
+            if first:
+                raise KeyboardInterrupt
+    db_cli._loops[loop].files[db._file].lock.turn.place.answered = _Interrupted()
+    other.free_turn()
+    with pytest.raises(KeyboardInterrupt):
+        run(asyncio.wait_for(asyncio.shield(write), 5))
+    assert run(asyncio.wait_for(write, 5))
+    run(asyncio.sleep(2 * db_cli._TURN_SECONDS))
+    assert other.take_turn(), "the turn is nobody's, and nobody can have it"
+    other.free_turn()
+    os.close(other.fd)
+    run(db.close())
+    loop.close()
+
+
 def test_a_loop_closed_in_the_queue_leaves_nothing_behind(tmp_path):
     db = AsyncDB(tmp_path / "closed.db", "rows", _Row)
     asyncio.run(db.save(_Row(name="a"), skip_errors=False))
@@ -773,3 +808,46 @@ asyncio.run(main())
     finally:
         os.close(fd)
         keep.close()
+
+
+# ─── a task destroyed by the garbage collector ────────────────────────────
+#
+# One left waiting in a loop that was closed. Its clean-up runs wherever the
+# collector does, also in a thread that is inside one of the queue's locks.
+
+
+def _ends(call) -> bool:
+    """Whether `call()` ends, in a thread of its own."""
+    thread = threading.Thread(target=call, daemon=True)
+    thread.start()
+    thread.join(5)
+    return not thread.is_alive()
+
+
+async def test_a_destroyed_wait_for_the_turn_lets_its_descriptor_go(db, other):
+    """In the place's own thread, as the turn comes. A descriptor left open keeps
+    the turn from every other process."""
+    class Place(db_cli._Place):
+        """Given up as its thread, under `mutex`, writes that it has the turn."""
+        __slots__ = ("in_thread", "_over")
+
+        @property
+        def over(self):
+            return self._over
+
+        @over.setter
+        def over(self, value):
+            self._over = value
+            if getattr(self, "in_thread", False):
+                self.in_thread = False
+                self.drop()
+
+    file = db._file
+    fd = db_cli._open_turn_fd(file.path)
+    place = Place(file, fd, db_cli._generation(file.generation),
+                  asyncio.get_running_loop(), lambda place: None)
+    place.in_thread = True
+    assert _ends(lambda: db_cli._line_up(place, fd))
+    assert place.dropped and place.fd is None
+    assert other.take_turn(), "the turn is still taken"
+    other.free_turn()

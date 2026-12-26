@@ -2,6 +2,15 @@
 name: ci
 on: [push, pull_request]
 jobs:
+  # Ruff and mypy, on what `[tool.ruff]` and `[tool.mypy]` in pyproject.toml name:
+  # the database layer.
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv run --all-extras --group dev ruff check
+      - run: uv run --all-extras --group dev mypy
   test:
     runs-on: ubuntu-latest
     steps:

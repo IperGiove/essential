@@ -20,8 +20,8 @@ from unittest.mock import patch
 from esuls.db_cli import (
     AsyncDB,
     BaseModel,
-    _db_state_by_loop,
-    _db_loop_state,
+    _loops,
+    _this_loop,
 )
 from esuls.request_cli import close_shared_client, make_request
 from esuls.request_cli._httpx import _domain_client
@@ -102,7 +102,7 @@ def test_db_per_loop_state_gced_when_loop_dies():
 
     async def grab():
         # Touch the registry so this loop has an entry
-        _db_loop_state()
+        _this_loop()
         captured["loop"] = asyncio.get_running_loop()
 
     asyncio.run(grab())
@@ -112,11 +112,11 @@ def test_db_per_loop_state_gced_when_loop_dies():
     del captured["loop"]
     gc.collect()
     assert loop_ref() is None, (
-        "loop object leaked — _db_state_by_loop kept a strong reference"
+        "loop object leaked — _loops kept a strong reference"
     )
     # And the registry entry is gone
-    assert len(_db_state_by_loop) == 0 or all(
-        loop_ref() is not loop for loop in _db_state_by_loop.keys()
+    assert len(_loops) == 0 or all(
+        loop_ref() is not loop for loop in _loops.keys()
     )
     print("✓ AsyncDB per-loop state is GC'd when the loop dies")
 

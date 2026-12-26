@@ -111,10 +111,11 @@ def test_the_writer_begins_immediately_and_the_reader_does_not():
     """
     from sqlalchemy import event, text
 
-    from esuls.db_cli import _get_engines
+    from esuls.db_cli import _file_at, _open_reader, _Writer
 
     percorso = Path(tempfile.mkdtemp()) / "begin.db"
-    writer, reader = _get_engines(percorso)
+    file = _file_at(str(percorso))
+    reader, writer = _open_reader(file), _Writer(file.opened)
 
     emesso: dict[str, list[str]] = {"writer": [], "reader": []}
 
@@ -124,10 +125,10 @@ def test_the_writer_begins_immediately_and_the_reader_does_not():
                 emesso[nome].append(statement.upper())
         return _cb
 
-    event.listen(writer, "before_cursor_execute", spia("writer"))
+    event.listen(writer.engine, "before_cursor_execute", spia("writer"))
     event.listen(reader, "before_cursor_execute", spia("reader"))
 
-    with writer.begin() as conn:
+    with writer.engine.begin() as conn:
         conn.execute(text("CREATE TABLE IF NOT EXISTS t (i INTEGER)"))
     with reader.begin() as conn:
         conn.execute(text("SELECT 1"))

@@ -1,6 +1,7 @@
 """What 0.31.0 left open, and a loss found on the way: tasks of one
 `transaction()` beside a long batch. One test per defect; each fails on 0.31.0,
-but the few marked as guards."""
+but the few marked as guards. What 0.32.0 did with `execute()` was taken back in
+0.32.1 (`test_db_after_0320.py`)."""
 import asyncio
 import contextlib
 import gc
@@ -15,7 +16,7 @@ from typing import NewType
 import pytest
 import sqlalchemy.exc as sa_exc
 from loguru import logger
-from sqlalchemy import CheckConstraint, select, text
+from sqlalchemy import CheckConstraint, text
 
 import esuls.db_cli as db_cli
 from esuls.db_cli import AsyncDB, IdModel
@@ -103,7 +104,7 @@ async def test_saves_beside_a_batch_of_the_same_block(db, fails):
 async def test_a_batch_under_way_when_the_block_ends_is_part_of_it(db):
     async with db.transaction() as conn:
         task = asyncio.create_task(db.save_batch(_rows("b", LONG), conn=conn))
-        while not getattr(conn, "_busy", True):
+        while not getattr(conn, "busy", True):
             await asyncio.sleep(0)
     assert await task == LONG
     assert await db.count() == LONG
@@ -130,7 +131,7 @@ async def test_a_table_prepared_in_a_block_keeps_the_others_out(db, tmp_path, mo
     await first.count()
     await first.close()
     with db_cli._db_state_guard:
-        db_cli._initialized_dbs.discard(first._db_key)
+        first._file.opened.ready.discard(first._db_key)
     order = []
     real = db_cli._settle_old_json
 
@@ -153,61 +154,10 @@ async def test_a_table_prepared_in_a_block_keeps_the_others_out(db, tmp_path, mo
 
 # ─── execute() in a block ────────────────────────────────────────────────
 
-@pytest.mark.parametrize("read_only", [False, True])
-async def test_a_scan_in_a_block_leaves_the_loop(db, read_only):
-    await db.save_batch(_rows("r", 50))
-    where = []
-
-    async def run(conn, sql, **params):
-        where.clear()
-        rows = (await conn.execute(text(sql), params)).fetchall()
-        return len(rows), {name == "MainThread" for name in where}
-
-    async with db.transaction(read_only=read_only) as conn:
-        conn.connection.dbapi_connection.create_function(
-            "here", 0, lambda: where.append(threading.current_thread().name))
-        assert await run(conn, "SELECT here() FROM rows WHERE note = ''") == (50, {False})
-        assert await run(conn, "SELECT here() FROM rows WHERE k = :k", k=0) == (50, {False})
-        assert await run(conn, "SELECT here() FROM rows WHERE id = :i", i="r1") == (1, {True})
-        assert await run(conn, "SELECT here() FROM rows WHERE name = :n", n="r1") == (1, {True})
-        rows = (await conn.execute(select(db._table.c.id))).scalars().all()
-        assert len(rows) == 50
-
-
-async def test_which_statements_may_be_long(db, tmp_path):
-    parents = AsyncDB(db.db_path, "parents", _Parent)
-    children = AsyncDB(db.db_path, "children", _Child)
-    await parents.count(), await children.count()
-    path = str(tmp_path / "a.db")
-    raw = sqlite3.connect(path)
-    long = {sql: db_cli._plans_many_rows(raw, path, sql) for sql in (
-        "SELECT * FROM rows", "SELECT max(k) FROM rows", "SELECT * FROM rows WHERE k > :k",
-        "SELECT * FROM rows WHERE id = :i AND k IN (SELECT k FROM rows)",
-        "INSERT INTO rows (id) SELECT id || 'x' FROM rows", "UPDATE rows SET k = 1",
-        "DELETE FROM rows WHERE k = 1", "DELETE FROM parents WHERE id = :i",
-        "CREATE INDEX more ON rows (note)", "PRAGMA integrity_check", "nonsense",
-        "-- SELECT 1\nSELECT * FROM rows",
-    )}
-    assert long == dict.fromkeys(long, True)
-    short = {sql: db_cli._plans_many_rows(raw, path, sql) for sql in (
-        "SELECT * FROM rows WHERE id = :i", "SELECT * FROM rows WHERE name = :n AND k > 3",
-        "SELECT r.id FROM rows r LEFT JOIN rows s ON s.name = r.id WHERE r.id = :i",
-        "INSERT INTO rows (id, k) VALUES (:i, 1)", "UPDATE rows SET k = k + 1 WHERE id = :i",
-        "INSERT INTO rows (id) VALUES (:i) ON CONFLICT (id) DO UPDATE SET k = 2",
-        "DELETE FROM rows WHERE id = :i", "DELETE FROM children WHERE id = :i",
-        "SAVEPOINT one", "ROLLBACK TO one", "/* a */ select 1",
-    )}
-    assert short == dict.fromkeys(short, False)
-    raw.close()
-    await parents.close()
-    await children.close()
-
-
-async def test_rows_read_ahead_and_after(db, monkeypatch):
+async def test_rows_read_in_a_block_and_after(db):
     """Guard: all the rows, once each and in order, whoever reads them and when."""
     await db.save_batch(_rows("r", 60))
     want = sorted(f"r{i}" for i in range(60))
-    monkeypatch.setattr(db_cli, "_ROWS_AHEAD", 20, raising=False)
     sql = text("SELECT id FROM rows WHERE note = '' ORDER BY id")
 
     async def result(conn, **options):
@@ -225,24 +175,6 @@ async def test_rows_read_ahead_and_after(db, monkeypatch):
         assert left.fetchone()[0] == want[0] and per.fetchone()[0] == want[0]
     assert [r[0] for r in left] == want[1:]
     assert [r[0] for r in per] == want[1:]
-
-
-async def test_a_long_run_of_execute_gives_the_loop_steps(db):
-    steps = 0
-
-    async def tick():
-        nonlocal steps
-        while True:
-            await asyncio.sleep(0)
-            steps += 1
-
-    task = asyncio.create_task(tick())
-    async with db.transaction() as conn:
-        start, before = time.monotonic(), steps
-        while time.monotonic() - start < 0.1:
-            await conn.execute(text("SELECT id FROM rows WHERE id = :i"), {"i": "x"})
-        assert steps - before >= 3
-    task.cancel()
 
 
 # ─── rows that take others with them, rows of a megabyte ─────────────────
@@ -274,7 +206,7 @@ async def test_a_delete_with_many_children_leaves_the_loop(family, jobs):
     assert await parents.delete("p4")
     assert await parents.delete("p5")
     assert not await parents.delete("nobody")
-    assert len(jobs) == 2 or db_cli._commits_off_loop(parents._path_str)
+    assert len(jobs) == 2 or db_cli._commits_off_loop(parents._file)
     assert await children.count() == 199
     assert {r.id for r in await parents.find()} == {"p2", "p6", "p7", "p8"}
 
@@ -282,8 +214,8 @@ async def test_a_delete_with_many_children_leaves_the_loop(family, jobs):
 async def test_what_a_write_moves(family):
     """By an index and by the key: countable. Else long, as far as one can tell."""
     parents, children = family
-    path = parents._path_str
-    raw = sqlite3.connect(path)
+    file = parents._file
+    raw = sqlite3.connect(file.path)
     for name, ddl in {
         "blind": 'x TEXT REFERENCES "blind_p"(id)',                         # no index
         "kept": 'x TEXT PRIMARY KEY REFERENCES "kept_p"(id)',
@@ -300,7 +232,7 @@ async def test_what_a_write_moves(family):
     raw.commit()
 
     def moves(table):
-        m = db_cli._moves(raw, path, table)
+        m = db_cli._moves(raw, file, table)
         return m.deleting, len(m.probes), m.columns
 
     assert moves("parents") == (True, 1, frozenset())
@@ -311,7 +243,7 @@ async def test_what_a_write_moves(family):
     assert moves("deep_p") == (True, 0, frozenset())
     assert moves("tree_p") == (True, 0, frozenset())
     raw.execute("CREATE TRIGGER gone AFTER DELETE ON kept_p BEGIN SELECT 1; END")
-    db_cli._forget_plans(path)
+    db_cli._forget_moves(file)
     assert moves("kept_p") == (True, 0, frozenset())
     raw.close()
 
@@ -388,82 +320,22 @@ def test_writes_given_up_share_a_thread(tmp_path):
     asyncio.run(after())
 
 
-async def _two_loops(db, before=None):
-    """This loop writes, one in a thread waits to: when each one's turn began."""
-    began, ready = [], threading.Event()
-
-    def _turn():
-        return db_cli._write_lock(db_cli._db_loop_state(), db._path_str).turn
-
-    async def _other():
-        mine = AsyncDB(db.db_path, "rows", _Row)
-        await mine.count()
-        ready.set()
-        async with mine.transaction() as conn:
-            began.append(_turn().since)
-            await mine.save(_Row(name="other"), conn=conn)
-        await mine.close()
-
-    async with db.transaction() as conn:
-        await db.save(_Row(name="this"), conn=conn)
-        thread = threading.Thread(target=asyncio.run, args=(_other(),))
-        thread.start()
-        while not (ready.is_set() and _turn_of(db).baton._waiting):
-            await asyncio.sleep(0.001)
-        # As if just taken: the wait above is longer than a turn.
-        _turn().since = time.monotonic()
-        began.append(_turn().since)
-        if before is not None:
-            before(_turn_of(db).baton)
-    await asyncio.to_thread(thread.join)
-    assert await db.count() == 2
-    return began
-
-
 def _turn_of(db):
-    return db_cli._write_lock(db_cli._db_loop_state(), db._path_str)
-
-
-@linux
-async def test_the_turn_goes_to_the_next_loop_of_the_process(db):
-    first, second = await _two_loops(db)
-    assert first == second
-
-
-@linux
-async def test_the_turn_does_not_go_to_a_loop_slow_to_answer(db):
-    """Guard: the file would lie idle until it did."""
-    first, second = await _two_loops(db, lambda baton: setattr(baton, "_answer", 0.005))
-    assert first < second
-
-
-@linux
-async def test_a_turn_nobody_takes_is_let_go():
-    """Guard: the loop it was for has closed."""
-    baton, fd = db_cli._Baton(), os.open("/dev/null", os.O_RDONLY)
-    db_cli._turn_fds.add(fd)
-    me, gone = object(), asyncio.new_event_loop()
-    assert baton.try_take(me)
-    baton._waiting.append((object(), gone, None))
-    gone.close()
-    baton.give(me, (fd, db_cli._generation(0), 0.0))
-    with pytest.raises(OSError):
-        os.fstat(fd)
-    assert baton.try_take(me) and baton.turn() is None
+    return db._file.here().lock
 
 
 async def test_a_queued_save_that_fails_leaves_no_noise(db, monkeypatch):
     monkeypatch.setattr(db_cli, "_WRITE_LOCK_TIMEOUT", 0.05)
     said = []
     asyncio.get_running_loop().set_exception_handler(lambda loop, what: said.append(what))
-    another = object()
-    baton = _turn_of(db).baton
-    assert baton.try_take(another)
+    await db.count()
+    another = sqlite3.connect(db.db_path, isolation_level=None)
+    another.execute("BEGIN IMMEDIATE")
     with pytest.raises(sa_exc.OperationalError, match="database is locked"):
         await db.save(_Row(name="a"), skip_errors=False)
     await asyncio.sleep(0)
     gc.collect()
-    baton.give(another)
+    another.close()
     assert await db.save(_Row(name="b"), skip_errors=False)
     assert said == []
 

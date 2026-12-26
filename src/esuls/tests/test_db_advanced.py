@@ -41,9 +41,8 @@ from esuls.db_cli import (
     _B64_PREFIX,
     _is_bytes_field,
     _json_encode_default as _json_default,  # renamed in the refactor
-    _engines_by_path,
-    _initialized_dbs,
 )
+from esuls.tests._common import as_after_a_restart
 
 
 # ────────────────────────────────────────────────────────────────────────
@@ -909,7 +908,7 @@ async def test_schema_migration_adds_columns_and_indexes():
             await db1.close()
 
         # Phase 2: reopen with V2 schema — should ALTER TABLE the new columns
-        _initialized_dbs.clear()
+        as_after_a_restart()
 
         db2 = AsyncDB(p, "items", V2)
         try:
@@ -939,8 +938,8 @@ async def test_write_lock_shared_across_instances_same_path():
         db_a = AsyncDB(p, "items", WithNaturalKey)
         db_b = AsyncDB(p, "items", WithNaturalKey)
         try:
-            lock_a = await db_a._get_write_lock()
-            lock_b = await db_b._get_write_lock()
+            lock_a = db_a._file.here().lock
+            lock_b = db_b._file.here().lock
             assert lock_a is lock_b
         finally:
             await db_a.close()
@@ -954,8 +953,8 @@ async def test_write_lock_distinct_across_different_paths():
         db_a = AsyncDB(Path(d) / "a.db", "items", WithNaturalKey)
         db_b = AsyncDB(Path(d) / "b.db", "items", WithNaturalKey)
         try:
-            lock_a = await db_a._get_write_lock()
-            lock_b = await db_b._get_write_lock()
+            lock_a = db_a._file.here().lock
+            lock_b = db_b._file.here().lock
             assert lock_a is not lock_b
         finally:
             await db_a.close()
@@ -990,17 +989,13 @@ async def test_wal_pragmas_applied():
 
 async def test_context_manager_closes_connection():
     """`async with AsyncDB(...) as db:` disposes the engines on exit."""
-    from esuls.db_cli import _db_state_by_loop
     with tempfile.TemporaryDirectory() as d:
         p = Path(d) / "x.db"
-        key = str(p.resolve())
         async with AsyncDB(p, "items", WithNaturalKey) as db:
             await db.save(WithNaturalKey(external_id="x", payload="v"))
-            state = _db_state_by_loop[asyncio.get_running_loop()]
-            assert key in _engines_by_path
+            assert db._file.opened.reader is not None
         # After __aexit__, the engine pair has been removed.
-        state = _db_state_by_loop[asyncio.get_running_loop()]
-        assert key not in _engines_by_path
+        assert db._file.opened.reader is None
 
 
 # ────────────────────────────────────────────────────────────────────────

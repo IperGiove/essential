@@ -19,6 +19,7 @@ import time
 from dataclasses import dataclass, field
 
 import pytest
+import sqlalchemy.exc as sa_exc
 
 import esuls.db_cli as db_cli
 from esuls.db_cli import AsyncDB, IdModel
@@ -108,8 +109,7 @@ async def _heartbeat():
 
 
 def _task(db):
-    cp = db_cli._db_loop_state()["checkpoints"].get(str(db.db_path))
-    return cp.task if cp else None
+    return db._file.here().checkpoint
 
 
 async def _write_until_checkpoint(db, spy, writes=400):
@@ -305,6 +305,31 @@ async def test_the_wal_starts_over_with_another_process_writing(db, spy):
     )
 
 
+async def test_a_wal_emptied_while_waiting_for_the_file_is_left_alone(db, spy, monkeypatch):
+    """Every process and event loop that finds the WAL long queues for the file to
+    checkpoint it: with three processes, half of the checkpoints were for nothing."""
+    file = db._file
+    real, waited = db_cli._begin_immediate, []
+
+    async def _begin_immediate(lock, dbapi, deadline):
+        if not waited:
+            waited.append(True)
+            with contextlib.closing(sqlite3.connect(file.path, isolation_level=None)) as other:
+                other.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                other.execute("CREATE TABLE theirs (n)")        # the WAL starts over
+        await real(lock, dbapi, deadline)
+
+    monkeypatch.setattr(db_cli, "_after_commit", lambda file, writer: None)
+    async with db.transaction() as conn:
+        for i in range(200):
+            await db.save(_Row(name=f"{i}" * 1000), conn=conn, skip_errors=False)
+    assert db_cli._wal_salts_at(file.path, FRAMES) is not None
+    monkeypatch.setattr(db_cli, "_begin_immediate", _begin_immediate)
+    await db_cli._run_checkpoint(file)
+    assert waited and not spy.results
+    assert not file.here().lock.writer().dbapi.in_transaction
+
+
 async def test_an_old_snapshot_does_not_cause_a_checkpoint_per_write(db, spy):
     """A reader that stays open keeps the WAL from starting over: try again as it
     grows, not at every look — each try holds the write lock."""
@@ -329,6 +354,70 @@ async def test_an_old_snapshot_does_not_cause_a_checkpoint_per_write(db, spy):
         assert spy.results[-1][1] < pages, "the WAL never started over"
     finally:
         reader.close()
+
+
+def test_nor_one_per_loop(tmp_path, spy):
+    """With an `asyncio.run()` for each write: 600 checkpoints for 600 saves."""
+    db = AsyncDB(tmp_path / "x.db", "rows", _Row)
+    asyncio.run(db.count())
+    reader = sqlite3.connect(db.db_path, isolation_level=None)
+    reader.execute("BEGIN")
+    reader.execute("SELECT count(*) FROM rows").fetchone()
+    i = 0
+    while not spy.results:
+        i += 1
+        assert i < 400
+        asyncio.run(db.save(_Row(name="x" * 2000), skip_errors=False))
+    for _ in range(12):                                 # less than FRAMES pages
+        asyncio.run(db.save(_Row(), skip_errors=False))
+    assert len(spy.results) == 1
+    reader.close()
+    asyncio.run(db.close())
+
+
+def test_the_rows_of_every_loop_count_for_the_next_look(tmp_path, monkeypatch):
+    """Eight loops that wrote each looked every 32 rows of its own: the fsync that bounds
+    what a power cut undoes began up to 256 rows late."""
+    looks, real = [], db_cli._wal_reaches
+
+    def _wal_reaches(path, *frames):
+        looks.append(frames)
+        return real(path, *frames)
+    monkeypatch.setattr(db_cli, "_wal_reaches", _wal_reaches)
+    db = AsyncDB(tmp_path / "x.db", "rows", _Row)
+    loops = [asyncio.new_event_loop() for _ in range(4)]
+    loops[0].run_until_complete(db.save(_Row(), skip_errors=False))
+    monkeypatch.setattr(db_cli, "_LOOK_EVERY", 8)
+    looks.clear()
+    db._file.opened.not_looked_at = 0
+    for _ in range(4):
+        for loop in loops:
+            loop.run_until_complete(db.save(_Row(), skip_errors=False))
+    assert len(looks) == 2
+    loops[0].run_until_complete(db.close())
+    for loop in loops:
+        loop.close()
+
+
+def test_the_error_of_a_checkpoint_the_loop_did_not_wait_for_is_kept(tmp_path, spy):
+    """`asyncio.run()` cancels it as the write ends: what a failed fsync may have lost
+    was confirmed by the next."""
+    db = AsyncDB(tmp_path / "x.db", "rows", _Row, synchronous="FULL")
+    asyncio.run(db.count())
+    spy.error = sqlite3.OperationalError("disk I/O error")
+    spy.error.sqlite_errorcode = 10 | (4 << 8)          # SQLITE_IOERR_FSYNC
+    spy.hold = 0.1
+    for _ in range(400):
+        has_failed = bool(spy.threads)
+        try:
+            asyncio.run(db.save(_Row(name="x" * 2000), skip_errors=False))
+        except sa_exc.OperationalError as e:
+            assert "fsync" in str(e)
+            break
+        assert not has_failed           # this one was confirmed after it
+    assert has_failed and db._file.fsync_failed is not None
+    spy.error = None
+    asyncio.run(db.close())
 
 
 async def test_writes_that_never_yield_are_caught_by_the_backstop(tmp_path, monkeypatch, spy):
@@ -427,7 +516,7 @@ async def test_close_waits_for_the_checkpoint_and_folds_the_wal(tmp_path, spy):
     wal = tmp_path / "closing.db-wal"
     assert not wal.exists() or wal.stat().st_size == 0
     assert _in_main_file(tmp_path / "closing.db") == rows
-    assert str(db.db_path) not in db_cli._engines_by_path
+    assert db._file.opened.reader is None
 
 
 async def test_close_does_not_freeze_the_loop_behind_another_process(tmp_path):

@@ -104,7 +104,7 @@ async def test_checkpoint_waits_for_the_one_in_the_background(tmp_path, monkeypa
     while not running.is_set():
         await asyncio.sleep(0.001)
     await asyncio.sleep(0.05)
-    cp = db_cli._db_loop_state()["checkpoints"][db._path_str].task
+    cp = db._file.here().checkpoint
     assert not cp.done()
     busy, log, done = await db.checkpoint("TRUNCATE")
     assert cp.done()
@@ -551,7 +551,7 @@ async def test_a_list_of_decimals_is_one_statement(vals):
     await vals.save_batch([_Val(id=str(i), price=D(i) / 4) for i in range(9)])
     assert await vals.count(price__in=[D("0.250"), D(1), D(7)]) == 2
     assert await vals.count(price__not_in=[D("0.250"), D(1)]) == 7
-    cache = vals._engines[1]._compiled_cache
+    cache = vals._reader._compiled_cache
     before = len(cache)
     for n in range(1, 30):
         await vals.count(price__in=[D(i) for i in range(n)])

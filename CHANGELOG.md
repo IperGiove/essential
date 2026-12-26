@@ -1,11 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.34.0 — 2026-12-26
 
 ### Requests: what a caller has to check
 
 Each of these changes what a call does.
-[Upgrading from 0.32](https://github.com/IperGiove/essential/blob/main/docs/requests.md#upgrading-from-032)
+[Upgrading from 0.33](https://github.com/IperGiove/essential/blob/main/docs/requests.md#upgrading-from-033)
 says how to get the old behaviour back.
 
 - **POST and PATCH are sent once**: after a 500 or a lost connection they could
@@ -75,6 +75,226 @@ says how to get the old behaviour back.
   says how requests work now; its examples are run by the tests.
 - `request_cli` is a package: import from `esuls.request_cli`, as before; the
   private names are in its modules.
+
+## 0.33.0 — 2026-12-26
+
+### Writes told True and lost, after an event loop closed at once (0.31.0, 0.32.0)
+
+A program with one loop for all it does was never touched, nor one that calls
+`asyncio.run()` each time, but for a task that saves a long batch as it is cancelled.
+It takes `loop.run_until_complete(...)` and `loop.close()`, then another loop:
+
+- after a batch long enough to start a checkpoint, the checkpoint went on in its
+  thread, on the connection the next loop was writing with, and ended its
+  transactions: 18 saves of 48,000 told True were not in the file, and transactions
+  were committed in part. Now 0 of 48,000;
+- a task left inside `transaction()` was undone when the garbage collector destroyed
+  it, and with it the transaction another loop had open then: 148 saves of 316,000.
+  Until then it kept the file locked, for every process. It is undone at once now, by
+  the next loop that uses the file or by one that waits to write;
+- a migration left halfway made every later write fail with "not authorized".
+
+`loop.shutdown_asyncgens()` was taken for the end of the loop, and is not: tasks may run
+after it, in `asyncio.run()` those that a cancelled task starts to save what is left.
+After it
+
+- a `transaction()` still open was told saved with nothing in the file;
+- a `save_batch()` at work was saved in part (8 of 150 runs), and could leave the file
+  locked for the rest of the process.
+
+A loop has ended when it is closed.
+
+### Each event loop writes on a connection of its own
+
+They shared one, and what a loop left halfway was on the connection the next one wrote
+with: hence the losses above. Two loops of a process now meet in SQLite and in the
+queue, as two processes do. A program with one loop at a time sees no difference.
+
+With several that write at once, in rows or transactions a second, in memory:
+
+| | 0.32.0 | now |
+|---|---|---|
+| 1 loop, a `save()` at a time | 65,000 | 72,000 |
+| 2 loops, a `save()` at a time | 11,600 | 65,000 |
+| 4 loops, a `save()` at a time | 10,300 | 55,000 |
+| 4 loops, a `transaction()` at a time | 6,600 | 15,700 |
+| 2 processes of 2 loops, a `save()` at a time | 10,600 | 44,000 |
+| 4 processes, a `save()` at a time | 15,300 | 45,000 |
+
+A writer goes on for 4 ms while others wait, and not for one write: the longest wait of
+the four loops is 23 ms, and was 2. Under `synchronous="FULL"` the loops of a process
+share their fsyncs: on a disk that does 500 a second, 4 loops of 2 tasks commit 1,450
+transactions a second, and were 590.
+
+A write costs 10% less than in 0.32.0 (`save()` 18.1 µs, was 20.2; plain sqlite3 8.7), a
+read by key or index 0.3 to 0.6 µs more (`get_by_id()` 4.3 µs, was 4.0; sqlite3 2.7).
+
+### Checkpoints for nothing, and one whose error was lost
+
+- With `asyncio.run()` around each write, an fsync that failed in a checkpoint was not
+  recorded: under `synchronous="FULL"` the next writes were confirmed as durable.
+- With a reader that keeps the WAL from starting over, each of those writes ran a
+  checkpoint: 600 for 600 saves. Now none.
+- Processes that found the WAL long together each ran one: more than half of those of
+  three processes were for nothing. Now none.
+
+### Wrong results in 0.32.0: `await conn.execute()` in a `transaction()`
+
+0.32.0 moved it to a thread. A review of that version found that it
+
+- **lost rows**: the first of a `select()` with `yield_per` or `stream_results`,
+  and all those of an `insert().returning()` of more than 1000 rows;
+- **wrote wrong data after `changes()`**: `INSERT ... WHERE changes() = 0` after an
+  UPDATE inserted although rows had been updated, the first time each SQL ran;
+- **undid saves told True**: 5-13 of 600, when another task of the block rolled
+  back a `begin_nested()` around its own `execute()`.
+
+It runs on the loop again, as up to 0.31.0, and does not suspend. A long scan
+holds the loop as it did then: `find`, `update_many` and `stream()` do not.
+
+Its rows are read at once, all of them, unless they are asked for little by little
+(`yield_per`, `stream_results`). Up to 0.31.0, and in migrations until now, they were read
+as the program went through them: a loop over a SELECT that updated the rows it was
+reading met them again, and one that added rows to the table never ended.
+
+### Wrong rows deleted or updated, by the first call on an old table
+
+A column of numbers under a `NewType`, a `type X = ...` alias or an `IntEnum` is TEXT
+in a table made by an older esuls (up to 0.23 for the aliases). Since 0.29.0 it is
+compared as numbers, but not when the process had not used the table yet: then
+`delete_many(c__lt=50)` of 9, 10 and 100 deleted 10 and 100. The same for
+`update_many`, `aggregate`, `stream` and `find_columns`, and for an `__in` of more than
+1000 values. Up to 0.28 every call compared them as text. Tables made since, and
+`find`, `count`, `get_by_id` and the writes of single rows, were never touched by it.
+
+On such a column `find(order_by="c", limit=10)` sorted the table on the event loop,
+46 ms for 300,000 rows; now in a thread.
+
+### Also new in 0.32.0, and fixed
+
+- Every `delete()` on a table failed ("no such table") once a table that referred
+  to it had been dropped or renamed, until the process restarted; and always, if
+  the name of that table had a `"` in it.
+- A cancellation or a timeout that came while a failed block waited for another
+  task's statement was swallowed.
+- The tasks of a block did not take turns: a `save` could wait behind any number of
+  later batches, and the first write after a pause of 10 ms went behind the others. In
+  order of arrival now, whatever they write.
+- A second `AsyncDB` of a table, first used beside a running batch, raised.
+- A CHECK with a string in double quotes (`status IN ("in progress")`) was added
+  again at every start. One that is NULL for some rows (`age >= 0`, of no age) was
+  never added.
+- A column with a bare word for a default (`DEFAULT EUR`) made the table unusable.
+- A write could wait 4-7 s when the turn on the file came to it from another event
+  loop of its process. That is gone, as is what it was for: a process with several
+  loops beside one that writes all the time gets few turns again, as in 0.31.0.
+
+### Older
+
+- **A forked child lost rows it had been told were saved**, if the parent had closed the
+  file with a read still running: a `find()` given up by a timeout, a `stream()` left
+  halfway. `close()` does not wait for those, and the child took the file for closed: of
+  1500 saves told True 205 were in it. It refuses the file now, with the same
+  `RuntimeError` as for one not closed; and one the parent has open with `sqlite3`.
+- **`delete_many(n__not_in=...)` with more than 1000 values deleted the rows that were in
+  the list**, on a field of numbers whose column is TEXT in the file (a field that has
+  changed type; the log says "type drift"). `__in` found none of them.
+- Every start added the indexes of a table once more, if its columns are written in the
+  file with other capitals than in the dataclass; and a foreign key was said to be
+  missing. Two tables whose index names differ only so could not be used together.
+- `update_many` raised "need a single primary key column" on a table with a primary key of
+  two, if another refers to it with a foreign key that names no columns.
+- A table with a generated column that the dataclass declares can be read.
+- **Four processes writing transactions of 20 ms or more one after the other**: one
+  of them could wait 10-30 s, up to "database is locked", with nobody stopped. Now
+  0.12 s at most.
+- `close()` beside a long read of another process (a `stream()`, a report) held the
+  write lock while it waited for it: the others' writes waited up to 5 s, now 2 ms,
+  and `close()` itself 0.1 s. With SQLite 3.51.2 or older it is as before.
+- `checkpoint("TRUNCATE")`, and `"RESTART"` and `"FULL"`, did the same for up to 30 s, and
+  the writes of other processes failed. Now 10 s at most, and they do not.
+- **A forked child deleted rows that others had written**, as it ended, though it had never
+  used the file: if the parent had it open at the fork and nobody else did any more, and
+  what was written last was still in the `-wal`. Not one of `multiprocessing`, which ends
+  another way. Nor, now, if a read was open across `close()` and the fork: 400 rows of 700.
+- **After a failed fsync, a power cut could leave the file unreadable** ("database disk image
+  is malformed"), in either mode. Linux forgets what it could not write, and the next
+  checkpoint, or `close()`, copied the newest pages into the file with a hole in the WAL
+  that SQLite reads again after the cut: 2 of 17 cuts simulated around a checkpoint, none
+  now. The WAL is written again first, whichever process on the file met the error, and
+  no COMMIT nor the end of the program moves it before. On a disk that refuses that too,
+  it is tried again after 1 s, then 2, up to 60. A background fsync that fails is an error
+  in the log, no longer a debug line.
+- Under `synchronous="FULL"` writes were confirmed with no fsync once another program had
+  deleted the `-wal` of the open file. They are refused now, until `close()`, which moves
+  into the file what they had written.
+- **A `save_batch()` or a `transaction()` could be saved in part after two Ctrl-C** close
+  together under `asyncio.run()`: the second came as the task waited for its thread, and
+  the ROLLBACK ran under the INSERTs, which went on by themselves: 36,361 rows of 60,000.
+  Whatever is interrupted now, and however often, the ROLLBACK waits for the thread.
+- **Under anyio (Starlette, FastAPI, httpx) a timeout or a client gone could hold the event
+  loop for seconds**, and end more than its own scope. anyio cancels again at each step of
+  the loop until the task ends, and esuls, waiting for its thread, left no step without
+  one; then it raised a cancellation that anyio did not know for its own. A `cancel()` of
+  another that comes in the meantime goes on past the scope.
+- A `close()` cancelled as it closed the file kept what the process holds of it for good.
+- A Ctrl-C at the first use of a file could crash the process, now and then.
+- **A child forked while another thread was using SQLite could wait for ever** at its first
+  use of an AsyncDB: 7 of 34, beside three threads that opened, wrote and closed other
+  files. SQLite cannot be used in such a child, nor with `sqlite3`: it raises
+  `RuntimeError` after 30 s now, and then at once.
+- **After a Ctrl-C, another event loop could wait for ever**, in a write or in `close()`: if
+  it came as a lock was being taken, or in a comprehension while one was held (a defect of
+  CPython 3.14), nobody gave that back. Not with `asyncio.run()`, unless pressed twice.
+- The rows of an `insert().returning()` of many, first read after the block, were
+  lost.
+- `save_batch(..., max_retries=0)` and `save_each(..., max_retries=0)` saved nothing and
+  raised "exceptions must derive from BaseException". Now one attempt, as with 1.
+- **A process could stop writing for good**, with two or more event loops (one per
+  thread) on the same file. The garbage collector, destroying a write left waiting in
+  a loop already closed, could need a lock held by the very thread it was running in:
+  that loop froze, then every other one that wrote to the file. Rare, and never seen
+  outside a stress test; nothing already saved was lost.
+- `save_batch()` of a generator failed with an SQL syntax error (`near "ON"`), while
+  `save_each()` took it. And a list the caller went on filling or emptying while the
+  batch waited for the file was saved as it was by then, not as it was at the call.
+- **A write told failed and saved all the same**: one of another task of a
+  `transaction()`, begun while the block was ending, with `synchronous="FULL"` or a
+  slow disk. Tried again, it was there twice: 3,850 batches of 18,669 made so on
+  purpose. Refused now, before it writes.
+- With `synchronous="FULL"` and two event loops on a file, **a write was confirmed
+  just after an fsync had failed**, if the two loops' fsyncs came together: Linux
+  tells the error once. The writes after it were refused, as they should be.
+- With `synchronous="FULL"`, a commit made as another program emptied the `-wal` could
+  be told failed ("not confirmed on disk"), being safe.
+- `find`, `count` or `get_by_id` as another task closed the same `AsyncDB`: `TypeError:
+  'NoneType' object is not subscriptable`. It opens the file again.
+- Two tasks, each inside a `transaction()` on one file and writing to the other's,
+  **waited for each other for ever**, with both files locked for every process.
+  "database is locked" after 30 s now, as `save` already said.
+- On a file kept locked by another program, the 30 s of a table's first use began when
+  those of the call before it had passed: 240 s for the eighth of eight together. And
+  `save_batch`, `update_many` and `delete_many` tried again when theirs had passed.
+- `aggregate()` with a `group_by` column that has the name of an aggregate (`count`)
+  says so, in place of SQLAlchemy's "Ambiguous column name"; a column given twice is
+  taken once.
+
+### `esuls.db_cli` is made of parts
+
+The code is in `esuls._db`, a module for each concern; `esuls.db_cli` gives the same
+names, but for some that it only imported (`Optional`, `timezone`, `DateTime`, `and_` and
+the like) and private ones. What a program could notice:
+
+- the log's messages come from `esuls._db.tables`, `esuls._db.drift` and so on: a loguru
+  `filter="esuls.db_cli"`, or `logger.disable("esuls.db_cli")`, misses them, the
+  warnings about the schema too. Use `esuls`;
+- `mock.patch("esuls.db_cli.utcnow")`, or of any other name there, does nothing: patch
+  it in its own module, `esuls._db.writing.utcnow`;
+- `from esuls.db_cli import *` gives the ten public names, not all of them.
+
+`aiosqlite` is not installed with esuls any more: nothing in it has used it since 0.6. Nor
+is SQLAlchemy asked for with its `asyncio` extra, which brings `greenlet`. A program that
+uses them must ask for them itself.
 
 ## 0.32.0 — 2026-12-24
 
