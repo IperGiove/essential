@@ -1,0 +1,380 @@
+# Requests
+
+`make_request`, `AsyncRequest`, `make_request_cffi` and `make_request_playwright`.
+All are async and return a `Response`, or `None` when the request fails.
+
+- [Which client](#which-client)
+- [When a request is repeated](#when-a-request-is-repeated)
+- [When it fails](#when-it-fails)
+- [Cookies and sessions](#cookies-and-sessions)
+- [Limits](#limits)
+- [Parameters](#parameters)
+- [Upgrading from 0.32](#upgrading-from-032)
+
+## Which client
+
+| Client | Use it for | Install |
+|---|---|---|
+| `make_request` | Any request. Start here | `esuls[http]` |
+| `AsyncRequest` | Many requests that share cookies: a site with a login | `esuls[http]` |
+| `make_request_cffi` | A site that blocks `make_request` by its TLS fingerprint (Cloudflare, Akamai): it looks like Chrome | `esuls[scraping]` |
+| `make_request_playwright` | A page that needs JavaScript. GET only | `esuls[scraping]`, then `playwright install chromium` |
+
+```python
+import asyncio
+from esuls import make_request
+from esuls.request_cli import close_shared_client
+
+async def main():
+    response = await make_request("https://api.example.com/users/1")
+    if response is None:
+        raise RuntimeError("request failed")
+    assert response.status_code == 200
+    assert response.json()["name"] == "Alice"
+    await close_shared_client()
+
+asyncio.run(main())
+```
+
+A `Response` has `status_code`, `text`, `content` (bytes), `json()`, `headers`
+(names in lowercase) and `url` (after redirects).
+
+`AsyncRequest` is used with `async with`; `.request()` takes the URL and the
+parameters of each call:
+
+```python
+import asyncio
+from esuls import AsyncRequest
+
+async def main():
+    async with AsyncRequest() as client:
+        await client.request("https://api.example.com/login", method="POST",
+                             form_data={"user": "alice", "password": "secret"})
+        account = await client.request("https://api.example.com/account")
+        assert account.json()["user"] == "alice"
+
+asyncio.run(main())
+```
+
+`make_request_cffi` is called like `make_request`, with fewer
+[parameters](#parameters):
+
+```python
+import asyncio
+from esuls import make_request_cffi
+from esuls.request_cli import close_shared_client
+
+async def main():
+    response = await make_request_cffi("https://api.example.com/users/1")
+    assert response.json()["name"] == "Alice"
+    await close_shared_client()
+
+asyncio.run(main())
+```
+
+With `make_request_playwright`, `text` is the HTML after the scripts have run.
+It waits up to `wait_seconds` for the network to be quiet.
+
+```python
+import asyncio
+from esuls import make_request_playwright
+from esuls.request_cli import close_shared_client
+
+async def main():
+    response = await make_request_playwright("https://api.example.com/app")
+    assert "Rendered by JavaScript" in response.text
+    await close_shared_client()
+
+asyncio.run(main())
+```
+
+## When a request is repeated
+
+`max_attempt` (3) counts all the attempts, the first one included.
+
+| What happens | Repeated |
+|---|---|
+| Network error or timeout | yes |
+| 408, 429, any 5xx | yes |
+| Any other status: 404, 403, a redirect not followed | no, unless in `retry_status_codes` |
+| A status in `no_retry_status_codes` | no, even if it is 5xx |
+| A failed status whose body contains `skip_response` | no |
+| A 2xx without the JSON asked with `json_response` | no |
+| A body larger than `max_body_bytes` | no |
+| Unsupported scheme (`ftp://`), redirect loop | `make_request`, `AsyncRequest`: no. The other two: yes |
+
+**POST and PATCH are sent once**, whatever happens: after a 500 or a lost
+connection nobody knows whether the server did it, and a second one could do it
+twice. When repeating is harmless (a search, a query), pass `retry_post=True`.
+
+Between attempts it waits `exception_sleep` seconds: 10 for `make_request` and
+`AsyncRequest`, 5 for the other two. After a 429 the wait grows,
+`exception_sleep` × 1, 2, 4 ... by attempt, up to 120 s. `jitter` (0.1) adds up
+to 10% at random. The `Retry-After` header is not read.
+
+```python
+import asyncio
+from esuls import make_request
+from esuls.request_cli import close_shared_client
+
+async def main():
+    # /flaky answers 503 once, then 200
+    response = await make_request("https://api.example.com/flaky")
+    assert response.status_code == 200
+
+    # A search sent as a POST: safe to repeat. 403 is repeated too.
+    response = await make_request(
+        "https://api.example.com/search", method="POST", json_data={"q": "shoes"},
+        retry_post=True, retry_status_codes=[403])
+    assert response.json()["results"] == ["shoes"]
+    await close_shared_client()
+
+asyncio.run(main())
+```
+
+## When it fails
+
+A failed request does not raise: the call returns `None`. The reason is only in
+the log (loguru, mostly at DEBUG, with the start of the body of a failed
+status).
+
+`force_response=True` returns the `Response` of a failed status instead of
+`None`. Check `status_code`: a `Response` is always true, a 404 too. You still
+get `None` when there is no such response to give:
+
+- the last attempt ended in a network error;
+- `total_timeout` ran out and no attempt got a status;
+- the body was larger than `max_body_bytes`;
+- it was a 2xx without the JSON asked for.
+
+`json_response=True` (`make_request`, `AsyncRequest`) returns `None` for a 2xx
+whose body is not JSON. `json_response_check="key"` also wants that key at the
+top of the object; it works only with `json_response=True`. Use it only where
+the body is a JSON object: a bare number raises `TypeError`.
+
+`skip_response` (a string or a list, `make_request` and `AsyncRequest`) is for a
+failed status that will not change: if the body contains one of the strings, it
+is not repeated. It does not look at a 2xx.
+
+What does raise: a missing extra (`ModuleNotFoundError`), and mistakes in the
+call, such as `json_data` that cannot be made into JSON (`make_request_cffi`
+returns `None` for this one).
+
+```python
+import asyncio
+from esuls import make_request
+from esuls.request_cli import close_shared_client
+
+async def main():
+    url = "https://api.example.com/missing"
+    assert await make_request(url) is None
+
+    response = await make_request(url, force_response=True)
+    assert response.status_code == 404
+
+    # /users/1 is a 200 with JSON, but without the key "orders"
+    response = await make_request(
+        "https://api.example.com/users/1",
+        json_response=True, json_response_check="orders")
+    assert response is None
+    await close_shared_client()
+
+asyncio.run(main())
+```
+
+## Cookies and sessions
+
+**Within a call**, the cookies a site sets are sent back after a redirect or a
+retry. When the call ends they are forgotten: two calls never share a session by
+accident.
+
+**Across calls** there are two ways:
+
+- `AsyncRequest` keeps the cookies received until the end of its `async with`.
+  Use one for each login.
+- `keep_cookies=True` (`make_request`, `make_request_cffi`) keeps them for all
+  the later calls of the same function that pass it too, until
+  `close_shared_client`. `make_request` and `make_request_cffi` do not share
+  them, and neither do `verify_ssl=True` and `False`.
+
+The `cookies=` you pass:
+
+| | `make_request`, `AsyncRequest` | `make_request_cffi` |
+|---|---|---|
+| Sent again after a redirect | no | yes, to the same site |
+| Kept for the next calls | no | only with `keep_cookies=True` |
+
+```python
+import asyncio
+from esuls import make_request
+from esuls.request_cli import close_shared_client
+
+async def main():
+    await make_request("https://api.example.com/login", method="POST",
+                       form_data={"user": "alice", "password": "secret"},
+                       keep_cookies=True)
+    account = await make_request("https://api.example.com/account", keep_cookies=True)
+    assert account.json()["user"] == "alice"
+
+    # Without keep_cookies the session is not sent.
+    assert await make_request("https://api.example.com/account") is None
+    await close_shared_client()
+
+asyncio.run(main())
+```
+
+**Proxy** (`make_request`, `AsyncRequest`): pass `proxy=`. Each such call opens
+its own connection and closes it. Cookies work as without a proxy. Without
+`proxy=`, `HTTP_PROXY` and `HTTPS_PROXY` of the environment are used by
+`make_request` and `make_request_cffi`.
+
+```python
+import asyncio
+from esuls import make_request
+
+async def main():
+    response = await make_request("https://api.example.com/users/1",
+                                  proxy="http://proxy.example.com:8080")
+    assert response.json()["name"] == "Alice"
+
+asyncio.run(main())
+```
+
+## Limits
+
+**Time**
+
+- `total_timeout` (300 s): the whole call, waits included. An attempt still
+  running is cancelled, and a wait that would end later is not started. Raise it,
+  or pass `None`, for a long download or many attempts.
+- `timeout_request`: one attempt.
+  - `make_request`, `AsyncRequest` (60 s): each connection, read or write, not
+    the sum. A slow download can last longer.
+  - `make_request_cffi` (30 s): the whole attempt.
+  - `make_request_playwright` (15 s): each step of the browser. An attempt that
+    hangs is cut after `2 × (timeout_request + wait_seconds) + 15` s.
+
+**Size**: `max_body_bytes` (100 MB, `None` for no limit). A larger body gives
+`None`. `make_request` and `AsyncRequest` stop the download;
+`make_request_cffi` downloads it all first. `make_request_playwright` has no
+limit.
+
+**Calls at the same time**: more calls wait for their turn.
+
+- `make_request`: 20 connections for each domain. A call that waits longer than
+  `timeout_request` for one fails that attempt.
+- `AsyncRequest`: 20 connections in all.
+- `make_request_cffi`: 10 requests in all.
+
+```python
+import asyncio
+from esuls import make_request, run_parallel
+from esuls.request_cli import close_shared_client
+
+async def main():
+    urls = [f"https://api.example.com/users/{i}" for i in range(1, 51)]
+    responses = await run_parallel(
+        *[lambda url=url: make_request(url, total_timeout=30, max_body_bytes=1_000_000)
+          for url in urls],
+        limit=20)
+    assert [r.status_code for r in responses] == [200] * 50
+    await close_shared_client()
+
+asyncio.run(main())
+```
+
+**Closing**: `make_request` keeps a pool of clients, one for each domain, and
+closes by itself those not used for 30 s or beyond the last 100. Call
+`await close_shared_client()` (from `esuls.request_cli`) before your event loop
+ends: it closes the clients, the sessions and the browser of that loop, and
+forgets the cookies of `keep_cookies=True`. `AsyncRequest` closes itself.
+`close_domain_client(url)` closes the pooled client of one domain.
+
+## Parameters
+
+Pass `url` first and everything else by name. **R** `make_request`,
+**A** `AsyncRequest.request`, **C** `make_request_cffi`,
+**P** `make_request_playwright`.
+
+| Parameter | Default | R | A | C | P | |
+|---|---|---|---|---|---|---|
+| `url` | | x | x | x | x | |
+| `method` | `"GET"` | x | x | x | | |
+| `headers` | | x | x | x | | |
+| `cookies` | | x | x | x | | Dict. See [Cookies](#cookies-and-sessions) |
+| `params` | | x | x | x | | Added to the query, see below |
+| `json_data` | | x | x | x | | JSON body |
+| `data` | | x | x | x | | Raw body, `str` or `bytes` |
+| `form_data` | | x | x | | | Form fields. Wins over `data` |
+| `files` | | x | x | | | `{field: (filename, content, content_type)}` |
+| `add_user_agent` | `False` | x | x | | | A random browser `User-Agent`; a fixed one without `esuls[scraping]` |
+| `follow_redirects` | `True` | x | x | | | The other two always follow |
+| `proxy` | | x | x | | | Proxy URL |
+| `verify_ssl` | `True` | x | | x | | `False`: no certificate check, never with secrets. `AsyncRequest(verify_ssl=)` |
+| `http2` | `True` | x | | | | `AsyncRequest(http2=)` |
+| `keep_cookies` | `False` | x | | x | | |
+| `timeout_request` | 60, 60, 30, 15 | x | x | x | x | Seconds, see [Limits](#limits) |
+| `total_timeout` | 300 | x | x | x | x | Seconds, or `None` |
+| `max_attempt` | 3 | x | x | x | x | |
+| `exception_sleep` | 10, 10, 5, 5 | x | x | x | x | Seconds between attempts |
+| `jitter` | 0.1 | x | x | x | x | |
+| `retry_status_codes` | | x | x | x | x | More statuses to repeat |
+| `no_retry_status_codes` | | x | x | x | x | Statuses not to repeat |
+| `retry_post` | `False` | x | x | x | | Repeat POST and PATCH too |
+| `force_response` | `False` | x | x | x | x | |
+| `json_response` | `False` | x | x | | | |
+| `json_response_check` | | x | x | | | |
+| `skip_response` | | x | x | | | |
+| `max_body_bytes` | 100 MB | x | x | x | | |
+| `wait_seconds` | 2 | | | | x | |
+
+### How `params` are sent
+
+- Only `None` values are left out. `0`, `False` (as `false`) and `""` are sent.
+- A list repeats the key (`tag=a&tag=b`); a dict is sent as JSON.
+- The query already in `url` stays as written, so a signed URL stays valid. A
+  key given again in `params` replaces it; `None` does not remove it.
+- `make_request_cffi` may rewrite percent-encoding that is not needed (`%41`
+  becomes `A`).
+
+**Secrets**: the standard `logging` of httpx, at INFO, prints the whole URL,
+`params` included. Silence it with
+`logging.getLogger("httpx").setLevel(logging.WARNING)`, or send the key in a
+header. esuls's own log lines print `url` as you wrote it, without `params`.
+
+```python
+import asyncio
+import logging
+from esuls import make_request
+from esuls.request_cli import close_shared_client
+
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
+async def main():
+    # /echo answers with the query it received
+    response = await make_request(
+        "https://api.example.com/echo?page=1&sort=name",
+        params={"page": 2, "active": False, "q": "", "cursor": None})
+    assert response.text == "sort=name&page=2&active=false&q="
+    await close_shared_client()
+
+asyncio.run(main())
+```
+
+## Upgrading from 0.32
+
+| Before | Now | For the old behaviour |
+|---|---|---|
+| POST and PATCH were repeated | Sent once | `retry_post=True` |
+| Every status that was not 2xx was repeated | Only 408, 429 and 5xx (and network errors) | `retry_status_codes=list(range(300, 600))` |
+| With `json_response=True`, a 2xx without the expected JSON was repeated | `None` at once | Call again yourself |
+| Playwright repeated a page left on a 3xx | It waits for the cookie challenge, up to `timeout_request` more, and does not repeat | `retry_status_codes=[301, 302, 303, 307, 308]` |
+| Playwright waited the same after a 429 | The wait grows | No option |
+| `make_request`, `AsyncRequest`: `max_attempt` 10 | 3 | `max_attempt=10` |
+| No limit for the whole call | `total_timeout` 300 s | `total_timeout=None` |
+| `make_request`, `AsyncRequest` dropped `0`, `False`, `""` and other empty values from `params` | Only `None` is left out | Leave those keys out |
+| `make_request_cffi` sent `None` as `"None"` | Left out | `params={"key": "None"}` |
+| With `params`, the query already in `url` was lost or rewritten | Kept | Remove it from `url` |
+| Cookies passed to the next calls, with `make_request_cffi` also those in `cookies=` | Forgotten at the end of the call | `keep_cookies=True`, or `AsyncRequest` |
+| `AsyncRequest` calls with `proxy` did not share cookies | They do | Use `make_request` for those calls |
+| Private names (`_...`) could be imported or patched on `esuls.request_cli` | They are in its modules: `_httpx`, `_cffi`, `_playwright`, `_retry`, `_state`, `_url`, `_response` | Import or patch them there. `_get_domain_client` is now `_domain_client`, `_reset_playwright_browser` is `_discard_playwright_browser` |

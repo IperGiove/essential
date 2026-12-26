@@ -375,74 +375,19 @@ print(await db.list_migrations())
 
 ```python
 import asyncio
-from esuls import AsyncRequest, make_request
+from esuls import make_request
 
-# Using context manager (recommended for multiple requests)
-async def example1():
-    async with AsyncRequest() as client:
-        response = await client.request(
-            url="https://api.example.com/data",
-            method="GET",
-            add_user_agent=True,
-            max_attempt=3,
-            timeout_request=30
-        )
-        if response:
-            data = response.json()
-            print(data)
+async def main():
+    response = await make_request("https://api.example.com/users/1")
+    if response is not None:    # None: the request failed
+        print(response.json())
 
-# Using standalone function (uses shared connection pool)
-async def example2():
-    response = await make_request(
-        url="https://api.example.com/users",
-        method="POST",
-        json_data={"name": "Alice", "email": "alice@example.com"},
-        headers={"Authorization": "Bearer token"},
-        force_response=True  # Return response even on error
-    )
-    if response:
-        print(response.status_code)
-        print(response.text)
-
-asyncio.run(example1())
+asyncio.run(main())
 ```
 
-**Request Parameters:**
-- `url` - Request URL
-- `method` - HTTP method (GET, POST, PUT, DELETE, etc.)
-- `headers` - Request headers
-- `cookies` - Cookies dict
-- `keep_cookies` - Keep the cookies received for the next calls that pass it too (default: False: they last for the call, redirects and retries included). `AsyncRequest` always keeps its own: use it for a login
-- `params` - URL parameters, added to the query already in `url`. Only `None` values are left out
-- `json_data` - JSON body
-- `files` - Multipart file upload
-- `proxy` - Proxy URL
-- `timeout_request` - Timeout in seconds of each connection, read or write (default: 60)
-- `total_timeout` - Seconds the whole call can last, waits between attempts included (default: 300). Pass a larger one, or `None`, for a long download or many attempts
-- `max_attempt` - Max attempts (default: 3). Retried: network errors, 408, 429 and 5xx
-- `retry_status_codes` - Other statuses to retry, e.g. `[403]`
-- `no_retry_status_codes` - Statuses not to retry
-- `retry_post` - Retry POST and PATCH too (default: False). They are sent once, as they could act twice; pass True for a search or a query
-- `force_response` - Return response even on error (default: False)
-- `json_response` - Validate JSON response (default: False). A 2xx with another body gives None, without retrying
-- `json_response_check` - Check for key in JSON response, in the same way
-- `skip_response` - Skip if text contains pattern(s)
-- `exception_sleep` - Delay between retries in seconds (default: 10); on 429 it doubles each time, up to 120
-- `add_user_agent` - Add random User-Agent header (default: False)
-
-### CloudFlare Bypass
-
-```python
-import asyncio
-from esuls import make_request_cffi
-
-async def fetch_protected_page():
-    html = await make_request_cffi("https://protected-site.com")
-    if html:
-        print(html)
-
-asyncio.run(fetch_protected_page())
-```
+Which client to use (httpx, curl_cffi for CloudFlare and the like, Playwright),
+retries, failures, cookies, limits and all the parameters:
+[docs/requests.md](https://github.com/IperGiove/essential/blob/main/docs/requests.md).
 
 ## Probe (`esuls-probe`)
 
@@ -613,15 +558,6 @@ class User(BaseModel):
         "CHECK (age >= 0)"
     ]
 ```
-
-### Connection Pooling & Performance
-
-The HTTP client uses:
-- Shared connection pool (prevents "too many open files" errors)
-- Automatic retry of what can succeed the next time, with exponential backoff on 429
-- SSL optimization
-- Random User-Agent rotation
-- Cookie and header persistence
 
 ## License
 
