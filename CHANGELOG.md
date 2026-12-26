@@ -38,16 +38,20 @@ With several that write at once, in rows or transactions a second, in memory:
 
 | | 0.32.0 | now |
 |---|---|---|
-| 2 loops, a `save()` at a time | 7,500 | 37,000 |
-| 4 loops, a `save()` at a time | 6,100 | 37,000 |
-| 4 loops, a `transaction()` at a time | 4,700 | 12,000 |
-| 2 processes of 2 loops, a `save()` at a time | 6,800 | 36,000 |
-| 4 processes, a `save()` at a time | 12,000 | 37,000 |
+| 1 loop, a `save()` at a time | 65,000 | 72,000 |
+| 2 loops, a `save()` at a time | 11,600 | 65,000 |
+| 4 loops, a `save()` at a time | 10,300 | 55,000 |
+| 4 loops, a `transaction()` at a time | 6,600 | 15,700 |
+| 2 processes of 2 loops, a `save()` at a time | 10,600 | 44,000 |
+| 4 processes, a `save()` at a time | 15,300 | 45,000 |
 
 A writer goes on for 4 ms while others wait, and not for one write: the longest wait of
-the four loops is 18 ms, and was 4. Under `synchronous="FULL"` the loops of a process
-share their fsyncs: on a disk that does 180 a second, 4 of them commit 310 transactions
-a second and 8 about 600, and were 180 however many.
+the four loops is 23 ms, and was 2. Under `synchronous="FULL"` the loops of a process
+share their fsyncs: on a disk that does 500 a second, 4 loops of 2 tasks commit 1,450
+transactions a second, and were 590.
+
+A write costs 10% less than in 0.32.0 (`save()` 18.1 µs, was 20.2; plain sqlite3 8.7), a
+read by key or index 0.3 to 0.6 µs more (`get_by_id()` 4.3 µs, was 4.0; sqlite3 2.7).
 
 ### Checkpoints for nothing, and one whose error was lost
 
