@@ -445,6 +445,31 @@ async def test_others_write_while_a_checkpoint_waits_for_a_reader(db):
     assert os.path.getsize(f"{path}-wal") == 0
 
 
+# ─── a file closed by two loops, or as it is opened ──────────────────────
+
+async def test_close_waits_for_the_one_of_another_loop(tmp_path, monkeypatch):
+    """It found nothing open, and returned with the rows in the -wal alone."""
+    path = tmp_path / "a.db"
+    db = await _save(path, 1)
+    there = asyncio.new_event_loop()
+    await asyncio.to_thread(there.run_until_complete, db.save(_Row(name="2", n=2)))
+    real, closing = db_cli._File.let_go_in_other_loops, threading.Event()
+
+    def slowly(*args):
+        closing.set()
+        time.sleep(0.2)
+        real(*args)
+    monkeypatch.setattr(db_cli._File, "let_go_in_other_loops", slowly)
+    other = asyncio.create_task(asyncio.to_thread(there.run_until_complete, db.close()))
+    await asyncio.to_thread(closing.wait)
+    await db.close()
+    copy = tmp_path / "copy.db"
+    copy.write_bytes(path.read_bytes())
+    await other
+    there.close()
+    assert _rows_in(copy) == [1, 2]
+
+
 # ─── what `conn.execute()` gives, in a block that writes ─────────────────
 
 async def test_the_rows_of_a_statement_are_those_of_when_it_ran(db):

@@ -43,7 +43,7 @@ class _Opened:
         "ready", "in_wal", "moves",
         "dates_checked", "dates_looks", "dates_tasks",
         "wal_fd", "wal_sync", "flushing", "disk_fast", "off_loop_until",
-        "not_looked_at", "checkpointed", "emptied",
+        "not_looked_at", "checkpointed", "emptied", "disposed",
     )
 
     def __init__(self, path: str) -> None:
@@ -87,6 +87,8 @@ class _Opened:
         self.checkpointed: tuple[bytes | None, int] = (None, 0)
         # `close()` has moved the whole WAL into the file, and synced it.
         self.emptied = False
+        # `close()` is done with it, one way or the other.
+        self.disposed = threading.Event()
 
 
 class _InLoop:
@@ -179,7 +181,7 @@ class _File:
     `AsyncDB`, open or closed, or the write lock of an event loop.
     """
     __slots__ = ("path", "opened", "users", "metadata", "owners", "fsync_failed",
-                 "generation", "given_up", "__weakref__")
+                 "generation", "given_up", "disposed", "__weakref__")
 
     def __init__(self, path: str) -> None:
         self.path = path
@@ -207,6 +209,8 @@ class _File:
         # process stopped inside a transaction every `asyncio.run(db.save())` that
         # timed out left one more thread and descriptor.
         self.given_up: list[_Place] = []
+        # The last `_Opened.disposed`.
+        self.disposed: threading.Event | None = None
 
     def here(self) -> _InLoop:
         """What the running event loop keeps of it."""
@@ -267,6 +271,8 @@ class _File:
         with _db_state_guard:
             was, self.opened = self.opened, _Opened(self.path)
             was.shut = True
+            if was.reader is not None:
+                self.disposed = was.disposed
         return was
 
     def let_go(self) -> None:

@@ -56,7 +56,7 @@ def _forget_the_parents_connections() -> None:
         _kept.clear()
     for file in files:
         file.opened.wal_fd.drop()       # the child's copy of the parent's
-        file.opened, file.fsync_failed = _Opened(file.path), None
+        file.opened, file.fsync_failed, file.disposed = _Opened(file.path), None, None
         users, file.users = list(file.users), weakref.WeakSet()
         for db in users:
             db._reader = None

@@ -2,9 +2,11 @@
 """
 import asyncio
 import contextlib
+import functools
 import os
 import sqlite3
 import urllib.parse
+from collections.abc import Callable
 from time import monotonic, sleep
 from types import TracebackType
 from typing import Any, Self
@@ -25,6 +27,10 @@ from .old_json import _end_date_checks
 from .schema import _Schema
 from .state import _db_state_guard, _refuse_if_open_in_the_parent, _this_loop
 from .threads import _YIELD_EVERY, _own_thread_to_the_end, _wait_out, _yielded
+
+# How long `close()` waits for a reader that keeps the WAL from being emptied, when an
+# fsync has failed.
+_PATIENCE = 5.0
 
 
 class _Lifecycle(_Schema[SchemaType]):
@@ -135,6 +141,11 @@ class _Lifecycle(_Schema[SchemaType]):
         finally:
             lock.release()
         _this_loop().forget(file)
+        if was.reader is None and file.disposed is not None and not file.disposed.is_set():
+            # Another loop is closing it: until it has done, the rows may be in the -wal
+            # alone, and the file open.
+            await self._off_loop(functools.partial(
+                file.disposed.wait, _WRITE_LOCK_TIMEOUT + _PATIENCE))
 
     async def _dispose(self, was: _Opened, reader: Engine) -> bool:
         """Whether the WAL was emptied into the file."""
@@ -147,6 +158,12 @@ class _Lifecycle(_Schema[SchemaType]):
         loop = asyncio.get_running_loop()
 
         def _teardown() -> bool:
+            try:
+                return _empty()
+            finally:
+                was.disposed.set()
+
+        def _empty() -> bool:
             was.wal_sync.wait()                 # it has the -wal open
             self._file.let_go_in_other_loops(loop, was)
             _drop_wal_fd(was)
@@ -161,7 +178,7 @@ class _Lifecycle(_Schema[SchemaType]):
             try:
                 # A reader keeps the WAL from being emptied, perhaps for long (a stream()
                 # left open). Worth waiting for after an fsync failed (`_File.fsync_failed`).
-                patience = 5.0 if self._file.fsync_failed is not None else 1.0
+                patience = _PATIENCE if self._file.fsync_failed is not None else 1.0
                 raw = sqlite3.connect(uri, uri=True, timeout=patience)
             except sqlite3.Error as e:
                 logger.debug(f"close(): {self.db_path} not reopened: {e}")
@@ -194,10 +211,14 @@ class _Lifecycle(_Schema[SchemaType]):
             finally:
                 raw.close()
 
+        return await self._off_loop(_teardown)
+
+    @staticmethod
+    async def _off_loop(fn: Callable[[], bool]) -> bool:
         try:
-            fut = loop.run_in_executor(None, _teardown)
+            fut = asyncio.get_running_loop().run_in_executor(None, fn)
         except RuntimeError:
-            return _teardown()          # interpreter exiting (atexit): no new threads
+            return fn()                 # interpreter exiting (atexit): no new threads
         if await _wait_out(fut):
             raise asyncio.CancelledError()
         return fut.result()
