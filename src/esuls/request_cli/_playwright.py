@@ -9,7 +9,7 @@ from loguru import logger
 
 from ._response import Response, _check_size, _missing
 from ._retry import _DEFAULT_TOTAL_TIMEOUT, Retry, _or_none, _with_retry
-from ._state import _Owner, _req_loop_state
+from ._state import _Owner, _req_loop_state, _take_cookies
 from ._url import _check_url, _split_proxy
 
 if TYPE_CHECKING:
@@ -206,15 +206,6 @@ async def _wait_network_idle(page, wait_seconds: float) -> None:
         logger.debug(f"networkidle wait expired, proceeding: {wait_err}")
 
 
-def _take_cookies(jar: dict[tuple, Any], sent: dict[tuple, Any], now: list) -> None:
-    """Take to `jar` what a page did to the cookies it was `sent`, and not the
-    others: another page may have changed them in the meantime."""
-    left = {(c["name"], c["domain"], c["path"], c.get("partitionKey")): c for c in now}
-    for key in sent.keys() - left.keys():
-        jar.pop(key, None)
-    jar.update((key, cookie) for key, cookie in left.items() if sent.get(key) != cookie)
-
-
 async def _request_playwright(
     owner: _Owner,
     url: str,
@@ -329,7 +320,9 @@ async def _request_playwright(
                         doc_resp = final_doc["resp"]
 
                 if keep_cookies:
-                    _take_cookies(jar, sent, await page.context.cookies())
+                    left: list = await page.context.cookies()
+                    _take_cookies(jar, sent, {
+                        (c["name"], c["domain"], c["path"], c.get("partitionKey")): c for c in left})
                 page_source = await page.content()  # the last thing awaited
                 final_url = page.url
                 status_code = doc_resp.status if doc_resp else 200

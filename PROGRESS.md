@@ -8,9 +8,10 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
   checkout, none reproduced yet for icon and probe; the discovery on `request_cli/` is still to do.
 
 ## Next steps
-- Audit, `request_cli/`: curl_cffi 0.17.1 keeps a cookie that the site deleted (lock has 0.13.0); redirects to a URL that
-  cannot be requested are not treated alike in every client; `make_request` 3% and `AsyncRequest` 9% slower per call than
-  before the owner; socks5 proxies with httpx (no `socksio` in the extras, a socket left open).
+- Audit, `request_cli/`: redirects to a URL that cannot be requested are not treated alike in every client;
+  `make_request` 3% and `AsyncRequest` 9% slower per call than before the owner; socks5 proxies with httpx (no `socksio`
+  in the extras, a socket left open, httpcore's debug log shows the password); a proxy of the environment that is
+  written wrong: the errors show its password.
 - Audit, `download_icon.py` (no tests today): downloads up to 100 MB before its 10 MB limit; a name with `../` from the
   URL; image checks on the event loop.
 - Audit, `probe/`: no time limit for a whole response; checks one after another, each with new connections.

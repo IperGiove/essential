@@ -15,6 +15,15 @@
   need to percent-encode them.
 - `Client(proxy=)` refused proxies that work: with `[`, `]`, `/`, `?` or `#` in
   the password, and `socks://` with `"cffi"` and `"playwright"`.
+- `Client("cffi")` and `make_request_cffi(keep_cookies=True)` kept sending a
+  cookie that the site had deleted: always with curl_cffi 0.16 or later, that a
+  new install gets, and with the others if it was in a redirect. A request in
+  progress during the deletion no longer puts it back.
+
+### Tests
+
+- They run on httpx 0.29.0 and curl_cffi 0.17.1, that a new install gets. The
+  minimums are the same, and the tests of the requests pass on those too.
 
 ## 0.34.0 — 2026-12-26
 

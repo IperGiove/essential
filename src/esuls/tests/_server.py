@@ -87,10 +87,10 @@ class Server:
                     name = name.lower()
                     headers[name] = f"{headers[name]}, {value}" if name in headers else value
                 await reader.readexactly(int(headers.get("content-length", 0)))
-                self.requests.append(Request(method, target, headers))
+                self.requests.append(request := Request(method, target, headers))
                 if self.hold is not None:
                     await self.hold.wait()
-                status, extra, body = self._answer(self.requests[-1])
+                status, extra, body = self._answer(request)
                 if status == DROP:
                     break
                 if status == DRIP:

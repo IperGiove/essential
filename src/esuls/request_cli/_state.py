@@ -106,6 +106,15 @@ class _Owner:
             await asyncio.wait(self.background)
 
 
+def _take_cookies(jar: dict[tuple, Any], sent: dict[tuple, Any], left: dict[tuple, Any]) -> None:
+    """Take to `jar` what a request did to the cookies it was `sent`, given
+    those `left` at its end: one that is not there was deleted. The others are
+    not touched: another request may have changed them in the meantime."""
+    for key in sent.keys() - left.keys():
+        jar.pop(key, None)
+    jar.update((key, cookie) for key, cookie in left.items() if sent.get(key) != cookie)
+
+
 _owner_by_loop: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _Owner]" = weakref.WeakKeyDictionary()
 _owner_guard = threading.Lock()
 

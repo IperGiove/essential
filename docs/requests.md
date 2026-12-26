@@ -344,6 +344,8 @@ ASCII.
   `close_shared_client`. `make_request` and `make_request_cffi` do not share
   them, and neither do `verify_ssl=True` and `False`.
 
+A cookie that the site deletes is no longer sent.
+
 The `cookies=` you pass:
 
 | | `make_request`, `AsyncRequest` | `make_request_cffi` |
