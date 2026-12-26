@@ -13,7 +13,7 @@ from sqlalchemy import text
 from sqlalchemy.engine import Connection, CursorResult
 
 from .block import ConnLike, _AwaitableConn, _read_at_once
-from .connections import _BEFORE_SQL
+from .connections import _BEFORE_SQL, _ROLLBACK
 
 # ─── file-based migrations ───────────────────────────────────────────────
 #
@@ -168,7 +168,7 @@ class _Ran:
 
 
 _ENDS_TRANSACTION = re.compile(
-    _BEFORE_SQL + r"(COMMIT|END|ROLLBACK(?!\s+(TRANSACTION\s+)?TO\b)|BEGIN)\b",
+    rf"{_BEFORE_SQL}(COMMIT|END|{_ROLLBACK}|BEGIN)\b",
     re.IGNORECASE | re.DOTALL,
 )
 

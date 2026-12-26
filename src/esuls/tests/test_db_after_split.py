@@ -2129,10 +2129,12 @@ async def test_update_fields_always_sets_updated_at(tmp_path):
 
 
 @pytest.mark.parametrize("sql", [
-    ";COMMIT", " ; ;\n END", ";/* a */;-- b\n ; ROLLBACK", "/**/;/* COMMIT */COMMIT", "; rollback transaction"])
-async def test_no_semicolon_hides_the_end_of_a_block(db, sql):
-    """SQLite skips the empty statements in front. The row was in the file, and the block
-    raised that it had been rolled back."""
+    ";COMMIT", " ; ;\n END", ";/* a */;-- b\n ; ROLLBACK", "/* COMMIT */;COMMIT", "; rollback transaction",
+    "\ufeffCOMMIT", " \ufeffEND", ";\ufeffROLLBACK", "\ufeff;COMMIT", "ROLLBACK -- TO s", "ROLLBACK /* TO s */",
+    "ROLLBACK TRANSACTION TO$", "ROLLBACK TRANSACTION TO\ufeff", "ROLLBACK TRANSACTION \xa0TO"])
+async def test_nothing_hides_the_end_of_a_block(db, sql):
+    """SQLite skips empty statements and U+FEFF in front; and `TRANSACTION` takes a name,
+    `TO$` say. The row was in the file, and the block raised that it had been rolled back."""
     with pytest.raises(sa_exc.InvalidRequestError, match="conn.commit"):
         async with db.transaction() as conn:
             await db.save(_Row("1"), conn=conn)
@@ -2140,29 +2142,45 @@ async def test_no_semicolon_hides_the_end_of_a_block(db, sql):
     assert await db.count() == 0
 
 
+TO_A_SAVEPOINT = [
+    "ROLLBACK TO s", ";ROLLBACK TO s", " /* a */ ROLLBACK TRANSACTION TO s", "ROLLBACK /* c */ TO s",
+    "ROLLBACK/**/TO s", "ROLLBACK -- c\n TO SAVEPOINT s", "rollback/**/transaction -- c\n \ufeffto s"]
+
+
+@pytest.mark.parametrize("sql", TO_A_SAVEPOINT)
+async def test_a_rollback_to_a_savepoint_goes_through(db, sql):
+    """With a comment inside it was taken for a ROLLBACK."""
+    async with db.transaction() as conn:
+        await db.save(_Row("1"), conn=conn)
+        await conn.execute(text("SAVEPOINT s"))
+        await db.save(_Row("2"), conn=conn)
+        await conn.execute(text(sql))
+    assert await db.fetch_all() == [_Row("1")]
+
+
 async def test_sql_with_the_indentation_of_the_code(db):
     """Each space in front of a statement doubled the time to look at it: with 26 of them the
-    loop stood still for 3.6 s."""
+    loop stood still for 3.6 s. Looked at after each, or the last ones would never end."""
     async with db.transaction() as conn:
-        start = time.thread_time()
-        for sql in (" " * 26 + "SELECT 1", ("\n" + " " * 20) * 3 + "SELECT 1", "-- a\n" * 26 + "SELECT 1"):
-            assert (await conn.execute(text(sql))).scalar_one() == 1
-        for sql in (";ROLLBACK TO s", " /* a */ ROLLBACK TRANSACTION TO s"):
-            await conn.execute(text("SAVEPOINT s"))
-            await conn.execute(text(sql))
-        assert time.thread_time() - start < 1
+        for before in (*[" " * n for n in range(18, 28)], ("\n" + " " * 20) * 3, "-- a\n" * 100,
+                       "/* a */ " * 100, "\ufeff; " * 1000):
+            start = time.thread_time()
+            assert (await conn.execute(text(before + "SELECT 1"))).scalar_one() == 1
+            assert time.thread_time() - start < 0.2, before
 
 
 @pytest.mark.parametrize("sql, refused", [
     ("; COMMIT", "may not run COMMIT"), ("/* a */ rollback", "may not run ROLLBACK"),
-    (" " * 26 + "UPDATE rows SET n = 1", None)])
+    ("\ufeffBEGIN", "may not run BEGIN"), (" " * 26 + "UPDATE rows SET n = 1", None),
+    ("SAVEPOINT s; UPDATE rows SET n = 1; SAVEPOINT s; UPDATE rows SET n = 2; ROLLBACK /* c */ TO s", None)])
 async def test_the_same_in_a_migration(tmp_path, sql, refused):
     async with AsyncDB(tmp_path / "a.db", "rows", _Row) as db:
         await db.save(_Row("1"))
     (tmp_path / "migrations").mkdir()
     (tmp_path / "migrations" / "001_x.py").write_text(
         "from sqlalchemy import text\nversion = 1\ndescription = 'x'\n"
-        f"async def upgrade(conn):\n    await conn.execute(text({sql!r}))\n")
+        f"async def upgrade(conn):\n    for sql in {[sql] if refused else sql.split('; ')!r}:\n"
+        f"        await conn.execute(text(sql))\n")
     async with AsyncDB(tmp_path / "a.db", "rows", _Row) as db:
         start = time.process_time()             # it runs in a thread
         if refused:

@@ -26,13 +26,18 @@ if TYPE_CHECKING:
     from .threads import _WriterThread
 
 
-# What SQLite skips before the first word of a statement: spaces, comments, `;`. `*+` never
-# goes back: with `*` each space of an indented one doubled the time to look at it.
-_BEFORE_SQL = r"(?:[\s;]|--[^\n]*|/\*.*?\*/)*+"
+# What SQLite skips between two words: spaces, U+FEFF, comments. Not `\s`: any other
+# character past ASCII is part of a name. `++` never goes back: with `+` each space of an
+# indented statement doubled the time to look at it.
+_GAP = r"(?:[ \t-\r\ufeff]|--[^\n]*|/\*.*?\*/)++"
+# And before the first word: `;` too.
+_BEFORE_SQL = rf"(?:;|{_GAP})*+"
+# Not ROLLBACK TO, of a savepoint. TRANSACTION takes a name, so `TO$` is no TO.
+_ROLLBACK = rf"ROLLBACK(?!{_GAP}(?:TRANSACTION{_GAP})?TO(?![\w$]|[^\x00-\x7f]))"
 
-# SQL that ends a transaction: COMMIT, END, ROLLBACK but not ROLLBACK TO, of a savepoint.
+# SQL that ends a transaction.
 _ENDS_IT = re.compile(
-    _BEFORE_SQL + r"(COMMIT|END|ROLLBACK(?!\s+(TRANSACTION\s+)?TO\b))\b",
+    rf"{_BEFORE_SQL}(COMMIT|END|{_ROLLBACK})\b",
     re.IGNORECASE | re.DOTALL,
 )
 
