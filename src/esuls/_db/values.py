@@ -258,8 +258,10 @@ class _EnumDecorator(TypeDecorator):
 
 def _whole(value: Any) -> Any:
     """For an `int` in a TEXT column, where SQLite keeps 9.0 as '9.0': not equal to '9'."""
-    if isinstance(value, (float, Decimal)) and math.isfinite(value):
-        return int(value) if value == int(value) else float(value)
+    if isinstance(value, (float, Decimal)):
+        # Not past 64 bits: SQLite has no such integer, and compares the float.
+        whole = math.isfinite(value) and -2**63 < value < 2**63 and value == int(value)
+        return int(value) if whole else float(value)
     return value
 
 

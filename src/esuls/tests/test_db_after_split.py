@@ -1897,7 +1897,7 @@ def text_columns(tmp_path):
                             created_at TEXT, updated_at TEXT);
             INSERT INTO t (id, flag, n, x) VALUES
                 ('a', 'false', '9', '9.5'), ('b', 'true', '10', '10.0'),
-                ('c', '0', '100', '100.25'), ('d', '1', '5', '5.0'), ('e', NULL, NULL, NULL);
+                ('c', '0', '100', '100.25'), ('d', '1', '5', '5'), ('e', NULL, NULL, NULL);
         """)
     return path
 
@@ -1943,6 +1943,10 @@ async def test_a_text_column_stores_and_compares_as_the_declared_type(text_colum
         with pytest.raises(sa_exc.StatementError, match="Not a boolean value"):
             await db.save(_Plain(id="h", flag="no"), skip_errors=False)
         assert await db.count(x__like="10%") == 2                   # 10.0 and 100.25
+        # Past 64 bits, or not finite: no integer of SQLite's.
+        for far in (1e20, Decimal("1e30"), float("inf"), Decimal("Infinity")):
+            assert await db.count(n__lt=far) == await db.count(n__gt=-far) == 6
+            assert await db.count(n=far) == 0
         assert await db.count(flag__between=(0.5, 2)) == 2
     finally:
         await db.close()

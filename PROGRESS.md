@@ -25,6 +25,8 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
 - Known and not fixed: `Retry-After` ignored; charset of the HTML meta tag ignored; `make_request_cffi` and
   `make_request_playwright` take no `proxy` (`Client` does); `--no-sandbox` always on; httpx drops the caller's
   `cookies=` after a redirect.
+- db, known and not fixed: class A, then B, then A again on one table in a process: the last one does not see that a
+  column of numbers is TEXT (False reads True). The fix tried checks the table again each time two classes alternate.
 - Guides for db, pdf and probe, each the next time that part is modified.
 - Projects that move to 0.34: `profilazione` first (6 POST calls to check), `avascan` last (40). Both need anyio 4.16.0.
 
