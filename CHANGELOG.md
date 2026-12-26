@@ -5,9 +5,8 @@
 ### Fixed
 
 - `close_shared_client`, `close_domain_client` and the end of an `AsyncRequest`
-  close every connection there is: they left open, until the end of its call,
-  one through a proxy that had failed, and one that a call had opened after an
-  earlier closing.
+  no longer leave open, until the end of its call, a connection through a proxy
+  that had failed, or one that a call had opened after an earlier closing.
 - Calls at once, more than the 20 connections, through a proxy whose TLS
   handshakes fail: some waited `timeout_request` for a connection that nobody
   would give them. They go on with a new client. And one handshake that fails
