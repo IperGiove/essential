@@ -487,7 +487,9 @@ async def test_a_queued_write_waits_behind_an_open_transaction(db):
 # ---- 4. unbounded bulk writes leave the loop ------------------------------
 
 
-async def test_unbounded_bulk_writes_run_in_a_thread(db):
+async def test_unbounded_bulk_writes_run_in_a_thread(db, monkeypatch):
+    # On a disk that has just been slow, those of one row too.
+    monkeypatch.setattr(db_cli, "_commits_off_loop", lambda file: False)
     first = _Row(name="a", other="x")
     await db.save(first, skip_errors=False)
     row_id = first.id
