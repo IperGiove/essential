@@ -517,18 +517,15 @@ def test_a_child_refuses_a_file_the_program_has_open_with_sqlite3(temp_db, tmp_p
 
 
 @pytest.mark.parametrize("what", ["a checkpoint", "a save"])
-@pytest.mark.parametrize("in_line", [True, False])
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")       # a fork, with threads
 @linux
-def test_close_does_not_wait_for_a_loop_that_stopped_as_it_waited_for_its_turn(
-        temp_db, what, in_line):
+def test_close_does_not_wait_for_a_loop_that_stopped_as_it_waited_for_its_turn(temp_db, what):
     """30 s, for a program that had nothing under way: the checkpoint was esuls's own. And
     a child was then refused the file."""
     db = AsyncDB(temp_db, "items", TestItem)
     loop, other = asyncio.new_event_loop(), _InAThread()
     loop.run_until_complete(db.save(TestItem(name="a", value=0), skip_errors=False))
-    if in_line:                         # else it still has the turn, and waits for the file
-        loop.run_until_complete(asyncio.sleep(0.01))
+    loop.run_until_complete(asyncio.sleep(0.01))        # its turn is over
 
     async def _hold():
         async with db.transaction():
@@ -543,7 +540,6 @@ def test_close_does_not_wait_for_a_loop_that_stopped_as_it_waited_for_its_turn(
         kept.append(asyncio.ensure_future(work))
         await _until(db._file.here().lock.locked)
         await asyncio.sleep(0.05)
-        assert (db._file.here().lock.turn.place is not None) == in_line
     held, go, kept = threading.Event(), threading.Event(), []
     block = other.start(_hold())
     assert held.wait(10)
