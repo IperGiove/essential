@@ -9,7 +9,7 @@ import weakref
 from collections.abc import Iterable
 
 from .files import _files, _kept, _Opened
-from .state import _db_state_guard, _loops, _open_in_the_parent
+from .state import _db_state_guard, _loops, _open_in_the_parent, _sqlite_here
 from .turns import _TURNS, _detach, _open_turns, _turn_fds, _turn_fds_guard
 
 # What a forked child inherited and must never use nor close: SQLite's
@@ -49,6 +49,7 @@ def _forget_the_parents_connections() -> None:
     # Made anew, not waited for: another thread of the parent may have held
     # it at the fork, and nobody in the child would ever release it.
     _db_state_guard._at_fork_reinit()           # type: ignore[attr-defined]
+    _sqlite_here.answers = _sqlite_here.given_up = False
     with _db_state_guard:
         _open_in_the_parent.update(_open_files())
         files = list(_files.values())

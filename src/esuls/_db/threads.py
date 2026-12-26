@@ -247,6 +247,24 @@ class _OwnThread(threading.Thread):
         self.loop = loop
 
 
+async def _ends_within(fn: Callable[[], None], timeout: float) -> bool:
+    """Run `fn`, which may never end, in a thread that keeps nobody waiting. Whether it ended
+    in time, however it did."""
+    loop = asyncio.get_running_loop()
+    ended = loop.create_future()
+
+    def _run() -> None:
+        try:
+            with contextlib.suppress(Exception):
+                fn()
+        finally:
+            with contextlib.suppress(RuntimeError):         # the loop is closed
+                loop.call_soon_threadsafe(_wake, ended)
+    threading.Thread(target=_run, name="esuls-try", daemon=True).start()
+    await asyncio.wait((ended,), timeout=timeout)
+    return ended.done()
+
+
 def _start_thread(fn: Callable[[], None]) -> None:
     """`fn()` in a thread that nobody waits for; here if there can be none."""
     try:

@@ -22,8 +22,8 @@ from .connections import (
 )
 from .errors import _in_transaction, _is_sqlite_busy, _is_stale_connection, _wrap_db_error
 from .fsync import _timed_fsync
-from .state import _forget_closed_loops, _migrating, _this_loop
-from .threads import _Guard, _own_thread_to_the_end, _WriterThread
+from .state import _forget_closed_loops, _migrating, _sqlite_here, _this_loop
+from .threads import _ends_within, _Guard, _own_thread_to_the_end, _WriterThread
 from .turns import _AGAIN, _WAIT, _Turn
 
 if TYPE_CHECKING:
@@ -396,6 +396,19 @@ async def _ensure_wal(file: _File) -> None:
             # that can be a large one, and nobody has asked for it.
             probe.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
             probe.execute("PRAGMA journal_mode=WAL").fetchone()
+
+    def _try() -> None:
+        try:
+            _switch()                   # what it raises, it raises again below
+        finally:
+            _sqlite_here.answers = True             # however late
+    if not (_sqlite_here.answers or _sqlite_here.given_up):
+        _sqlite_here.given_up = not await _ends_within(_try, _WRITE_LOCK_TIMEOUT)
+    if not _sqlite_here.answers:
+        raise RuntimeError(
+            f"{file.path} cannot be opened: SQLite does not answer in this process, forked "
+            f"while another thread was using it. Fork with no thread at work on a "
+            f"database, or start processes with 'spawn'")
     deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
     try:
         # In a thread: a new file's switch to WAL takes four fsyncs.

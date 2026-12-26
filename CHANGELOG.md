@@ -140,6 +140,10 @@ On such a column `find(order_by="c", limit=10)` sorted the table on the event lo
   deleted the `-wal` of the open file. They are refused now, until `close()`, which moves
   into the file what they had written.
 - A Ctrl-C at the first use of a file could crash the process, now and then.
+- **A child forked while another thread was using SQLite could wait for ever** at its first
+  use of an AsyncDB: 7 of 34, beside three threads that opened, wrote and closed other
+  files. SQLite cannot be used in such a child, nor with `sqlite3`: it raises
+  `RuntimeError` after 30 s now, and then at once.
 - **After a Ctrl-C, another event loop could wait for ever**, in a write or in `close()`: if
   it came as a lock was being taken, nobody gave that back. Not with `asyncio.run()`, unless
   pressed twice. 1 of 450 interrupts at random instants, none of 1,050 now.

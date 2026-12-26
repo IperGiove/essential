@@ -516,6 +516,63 @@ def test_a_child_that_ends_does_not_delete_what_others_wrote(tmp_path, read):
     assert _rows_in(path) == [1, 2]
 
 
+def test_a_child_forked_as_a_thread_is_inside_sqlite_does_not_hang(tmp_path):
+    """It inherits a mutex of SQLite's that nobody gives back."""
+    code = """if True:
+        import asyncio, os, sqlite3, sys, threading, time
+        from dataclasses import dataclass, field
+        import esuls._db.locks as locks
+        from esuls.db_cli import AsyncDB
+        @dataclass
+        class Row:
+            n: int = field(metadata={"primary_key": True})
+        def work():
+            conn = sqlite3.connect(":memory:", cached_statements=0)
+            for n in range(60):
+                conn.execute(f"CREATE TABLE t{n} (a, b, c UNIQUE)")
+            tables = ",".join(f"(SELECT count(*) FROM t{n} WHERE a = b)" for n in range(60))
+            while not stop:
+                conn.execute("SELECT " + tables).fetchall()
+        async def save(n):
+            await AsyncDB(f"{sys.argv[1]}/{n}.db", "rows", Row).save(Row(1), skip_errors=False)
+        def child(n):
+            locks._WRITE_LOCK_TIMEOUT = 0.5
+            for again in range(2):
+                start = time.monotonic()
+                try:
+                    asyncio.run(save(n))
+                except RuntimeError as e:
+                    assert "SQLite does not answer" in str(e)
+                    assert not again or time.monotonic() - start < 0.4
+        stop, bad = False, []
+        threads = [threading.Thread(target=work) for _ in range(3)]
+        for thread in threads:
+            thread.start()
+        for n in range(3):
+            pid = os.fork()
+            if not pid:
+                code = 1
+                try:
+                    child(n)
+                    code = 0
+                finally:
+                    os._exit(code)
+            end = time.monotonic() + 10
+            while not (ended := os.waitpid(pid, os.WNOHANG))[0] and time.monotonic() < end:
+                time.sleep(0.01)
+            if not ended[0]:
+                os.kill(pid, 9)
+                os.waitpid(pid, 0)
+            if ended != (pid, 0):
+                bad.append(ended)
+        stop = True
+        for thread in threads:
+            thread.join()
+        sys.exit(f"hung or failed: {bad}" if bad else 0)
+    """
+    subprocess.run([sys.executable, "-W", "ignore", "-c", code, str(tmp_path)], check=True)
+
+
 # ─── a file closed by two loops, or as it is opened ──────────────────────
 
 async def test_close_waits_for_the_one_of_another_loop(tmp_path, monkeypatch):

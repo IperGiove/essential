@@ -125,6 +125,17 @@ def _forget(loop: asyncio.AbstractEventLoop) -> None:
 _open_in_the_parent: set[tuple[int, int]] = set()
 
 
+class _SQLiteHere:
+    """Whether SQLite can be used in this process. Forked while another thread was inside
+    it, a child inherits a mutex of SQLite's that nobody will give back, and its first use
+    would wait for ever (`_ensure_wal`)."""
+    answers = True                      # not known in a forked child, until it does
+    given_up = False                    # waited for, for as long as one waits
+
+
+_sqlite_here = _SQLiteHere()
+
+
 def _refuse_if_open_in_the_parent(path: str) -> None:
     if not _open_in_the_parent:
         return

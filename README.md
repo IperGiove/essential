@@ -353,6 +353,9 @@ print(await db.list_migrations())
   had open raises `RuntimeError` instead of losing what it writes. The same if the
   parent had it open with `sqlite3`, or a read was still running: one given up by a
   timeout, or a `stream()`, keeps the file open after `close()` until it ends.
+  A child forked while another thread is inside SQLite, on any file and with any
+  library, may find SQLite blocked for good: its first use of an AsyncDB raises
+  `RuntimeError` after 30 s, and the next ones at once.
 - A write cancelled while its COMMIT runs (`task.cancel()`, `asyncio.timeout`)
   raises `CancelledError` or `TimeoutError`, and may be in the file all the same:
   whole, never in part. As with `sqlite3` in a thread, only the file tells;
