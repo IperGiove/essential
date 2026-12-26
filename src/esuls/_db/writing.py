@@ -449,12 +449,12 @@ class _Writing(_Reading[SchemaType]):
         `save()`.
         """
         if conn is not None:
-            await self._ready_on(conn)
-            key = {_PK_BIND: record_id}
-            if self._last_moves.deleting and self._is_long_delete(record_id, conn):
+            await self._ready_on(conn, turn=not self._last_moves.deleting)
+            run = functools.partial(self._run_on, conn, self._fast_delete, {_PK_BIND: record_id})
+            if self._last_moves.deleting:
                 return await self._on_conn(
-                    conn, lambda: self._run_on(conn, self._fast_delete, key), True) > 0
-            return self._run_on(conn, self._fast_delete, key) > 0
+                    conn, lambda: (run, self._is_long_delete(record_id, conn))) > 0
+            return run() > 0
 
         await self._ensure_open()
         stmt = self._fast_delete(self._dialect())
@@ -520,12 +520,13 @@ class _Writing(_Reading[SchemaType]):
         params = {**values, _PK_BIND: record_id}
 
         if conn is not None:
-            await self._ready_on(conn)
-            build = functools.partial(self._fast_update, values)
-            if self._last_moves.columns and self._is_long_update(values):
+            await self._ready_on(conn, turn=not self._last_moves.columns)
+            run = functools.partial(
+                self._run_on, conn, functools.partial(self._fast_update, values), params)
+            if self._last_moves.columns:
                 return await self._on_conn(
-                    conn, lambda: self._run_on(conn, build, params), True) > 0
-            return self._run_on(conn, build, params) > 0
+                    conn, lambda: (run, self._is_long_update(values))) > 0
+            return run() > 0
 
         await self._ensure_open()
         stmt = self._fast_update(values, self._dialect())

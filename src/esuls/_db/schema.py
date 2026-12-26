@@ -356,14 +356,19 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
             added.add(col.name)
         return added
 
-    def _ready_on(self, conn: ConnLike) -> Awaitable[None]:
+    def _ready_on(self, conn: ConnLike, turn: bool = True) -> Awaitable[None]:
         """`_ensure_schema_initialized(conn)`, as an awaitable that costs
         nothing in the usual case: an esuls transaction on this file, with
         the table ready. A coroutine made and awaited at every write of a
-        transaction is a good part of what esuls adds to SQLite there."""
+        transaction is a good part of what esuls adds to SQLite there.
+
+        With `turn`, nobody else uses the connection until the caller's next `await`;
+        without, it is for `_on_conn` to wait."""
         if (self._schema_ready and conn.__class__ is _TransactionConn
                 and conn.path == self._path_str):
-            if conn._keeping is not None and conn._keeping.locked():
+            if not turn:
+                return _DONE
+            if conn.awaited:
                 return conn.free()
             if monotonic() - _yielded.t <= _YIELD_EVERY:
                 return _DONE

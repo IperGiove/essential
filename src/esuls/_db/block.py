@@ -133,7 +133,7 @@ class _TransactionConn(_AwaitableConn):
     connection and transaction. From then on the point writes use it as well, so it
     knows of everything that happens on it.
 
-    One statement at a time: while a long batch runs in the thread (`off_loop`), the
+    One statement at a time: while a long batch runs in the thread (`in_turn`), the
     block's other tasks wait, in order of arrival. A `save(conn=)` beside it would
     land in the batch's SAVEPOINT, and be undone with it.
     """
@@ -226,10 +226,17 @@ class _TransactionConn(_AwaitableConn):
             self.sqlite.ours = False
             self._sa.close()
 
+    @property
+    def awaited(self) -> bool:
+        """Kept by a task, or about to be: one that waited has been woken, and has not
+        run yet."""
+        keeping = self._keeping
+        return keeping is not None and (keeping.locked() or bool(keeping._waiters))
+
     async def free(self) -> None:
-        """Wait until nobody keeps the connection. The caller must do what it
-        has to without another `await`."""
-        if self._keeping is not None and self._keeping.locked():
+        """Wait for those who keep the connection, or came before. The caller must do what
+        it has to without another `await`."""
+        if self._keeping is not None and self.awaited:
             async with self._keeping:
                 pass
 
@@ -249,26 +256,38 @@ class _TransactionConn(_AwaitableConn):
             self._keeping = asyncio.Lock()
         return _Alone(self, self._keeping)
 
-    async def off_loop[T](self, fn: Callable[[], T]) -> T:
-        """`fn()` in the writer thread, alone on the connection."""
-        def _run() -> T:
+    async def in_turn[T](self, ready: Callable[[], tuple[Callable[[], T], bool]]) -> T:
+        """Once nobody else uses the connection, what `ready()` gives: run here or, if it
+        is long, in the writer thread.
+
+        One turn for all of it. A batch that waited for the others, and then queued to use
+        the thread, went behind what had come after it: it wrote over newer values."""
+        async with self.alone():
             self._user = threading.get_ident()
             try:
-                return fn()
+                fn, long = ready()
+                if not long:
+                    return fn()
             finally:
                 self._user = None
-        async with self.alone():
+
+            def _run() -> T:
+                self._user = threading.get_ident()
+                try:
+                    return fn()
+                finally:
+                    self._user = None
             return await self._thread.run(_run)
 
     async def execute(self, *args: Any, **kwargs: Any) -> CursorResult[Any]:
         # On the loop, whatever it reads: at an `await`, other tasks would write in
         # a savepoint opened by this statement.
-        if self.busy:
+        if self.awaited:
             await self.free()
         return self._kept(self._conn.execute(*args, **kwargs))
 
     async def run_sync[T](self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
-        if self.busy:
+        if self.awaited:
             await self.free()
         return fn(self._conn, *args, **kwargs)
 

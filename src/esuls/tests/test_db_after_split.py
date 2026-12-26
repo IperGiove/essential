@@ -978,6 +978,56 @@ async def test_a_table_with_a_generated_column_can_be_read(tmp_path):
         assert await db.find(b=10) == [Row(1, 5, 10)]
 
 
+# ─── the order of a block's writes ───────────────────────────────────────
+
+@dataclass
+class _Child(IdModel):
+    parent: str | None = field(default=None, metadata={
+        "foreign_key": "rows.id", "on_delete": "CASCADE"})
+
+
+@pytest.mark.parametrize("beside", [True, False])
+@pytest.mark.parametrize("first", ["save_batch", "save_each", "update_many"])
+async def test_the_tasks_of_a_block_write_in_order_of_arrival(tmp_path, first, beside):
+    """A long write waited for the one under way, and then queued again to have the thread,
+    behind what had come after it: the older value was the one that stayed."""
+    from esuls._db.threads import _yielded
+    db, other = (AsyncDB(tmp_path / "a.db", t, _Row) for t in ("rows", "others"))
+    await other.count()
+    await db.save(_Row(id="0", n=0))
+    old = [_Row(id=str(i), n=1) for i in range(1500)]
+    async with db.transaction() as conn:
+        writes = {
+            "save_batch": lambda: db.save_batch(old, conn=conn),
+            "save_each": lambda: db.save_each(old, conn=conn),
+            "update_many": lambda: db.update_many({"n": 1}, n__lt=5, conn=conn),
+        }
+        batch = [_Row(id=str(i)) for i in range(2000)]
+        _yielded.t = time.monotonic() if beside else 0      # a step of the loop is due
+        await asyncio.gather(
+            *([other.save_batch(batch, conn=conn)] if beside else []),
+            writes[first](), db.update_fields("0", n=2, conn=conn),
+            db.save(_Row(id="last", n=3), conn=conn))
+    assert (await db.get_by_id("0")).n == 2
+    await db.close()
+
+
+async def test_a_delete_that_takes_others_with_it_keeps_its_place(tmp_path):
+    db, children, other = (AsyncDB(tmp_path / "a.db", t, c) for t, c in (
+        ("rows", _Row), ("children", _Child), ("others", _Row)))
+    for table in db, children, other:
+        await table.count()
+    await db.save(_Row(id="p"))
+    await children.save_batch([_Child(parent="p") for _ in range(1500)])
+    async with db.transaction() as conn:
+        await asyncio.gather(
+            other.save_batch([_Row(id=str(i)) for i in range(2000)], conn=conn),
+            db.delete("p", conn=conn), db.save(_Row(id="p", n=2), conn=conn))
+    assert (await db.get_by_id("p")).n == 2
+    assert await children.count() == 0
+    await db.close()
+
+
 # ─── a lock a Ctrl-C leaves held ─────────────────────────────────────────
 
 def _held_by_this_thread(lock) -> bool:

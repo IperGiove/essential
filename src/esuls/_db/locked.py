@@ -4,6 +4,7 @@ import asyncio
 import functools
 import random
 from collections.abc import Awaitable, Callable
+from time import monotonic
 from typing import Any
 
 import sqlalchemy.exc as sa_exc
@@ -19,6 +20,7 @@ from .fsync import _commits_off_loop, _ticket_after_commit, _timed, _until_durab
 from .locks import _refuse_to_wait_for_itself, _transaction_here, _TransactionToTakeOver
 from .models import SchemaType
 from .statements import _FastStmt
+from .threads import _YIELD_EVERY, _a_step, _yielded
 
 
 class _LockedWrites(_Core[SchemaType]):
@@ -36,13 +38,22 @@ class _LockedWrites(_Core[SchemaType]):
         tx = _transaction_here(self._path_str)
         return None if tx is None else _raw_conn(tx)
 
-    async def _on_conn[T](self, conn: ConnLike, fn: Callable[[], T], long: bool) -> T:
-        """`fn()` for a `conn=` write: in the writer thread if `long`, as the
-        same write without `conn=` runs. Inline, a batch of 50,000 held the
-        loop 959 ms, `save_each` of 20,000 5.7 s. The transaction holds the
-        lock, so the thread is free."""
-        if long and conn.__class__ is _TransactionConn:
-            return await conn.off_loop(fn)
+    async def _on_conn[T](
+        self, conn: ConnLike, ready: Callable[[], tuple[Callable[[], T], bool]],
+        long: bool = False,
+    ) -> T:
+        """A `conn=` write: `ready()` gives it, and whether it is long. Then it runs in the
+        writer thread, as the same write without `conn=` does. Inline, a batch of 50,000
+        held the loop 959 ms, `save_each` of 20,000 5.7 s. The transaction holds the
+        lock, so the thread is free.
+
+        `long`, if known already: it gives the loop its step by itself, and what came
+        after it would go first during one."""
+        if conn.__class__ is _TransactionConn:
+            if not (long or conn.awaited) and monotonic() - _yielded.t > _YIELD_EVERY:
+                await _a_step()
+            return await conn.in_turn(ready)
+        fn, _ = ready()
         return fn()
 
     async def _retried_until[T](
@@ -126,7 +137,8 @@ class _LockedWrites(_Core[SchemaType]):
         """`fn` on the caller's connection, or in a transaction of its own; in a thread
         if `long`."""
         if conn is not None:
-            return await self._on_conn(conn, functools.partial(fn, _raw_conn(conn)), long)
+            return await self._on_conn(
+                conn, lambda: (functools.partial(fn, _raw_conn(conn)), long), long)
         return await self._locked_write(fn, max_retries=max_retries, in_thread=long)
 
     def _run_on(

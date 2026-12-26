@@ -98,7 +98,7 @@ On such a column `find(order_by="c", limit=10)` sorted the table on the event lo
 - A cancellation or a timeout that came while a failed block waited for another
   task's statement was swallowed.
 - The tasks of a block did not take turns: a `save` could wait behind any number of
-  later batches. In order of arrival now.
+  later batches. In order of arrival now, whatever they write.
 - A second `AsyncDB` of a table, first used beside a running batch, raised.
 - A CHECK with a string in double quotes (`status IN ("in progress")`) was added
   again at every start. One that is NULL for some rows (`age >= 0`, of no age) was

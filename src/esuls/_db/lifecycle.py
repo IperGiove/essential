@@ -324,7 +324,7 @@ class _Lifecycle(_Schema[SchemaType]):
         if conn is None:
             await self._ensure_open()
         else:
-            await self._ready_on(conn)
+            await self._ready_on(conn, turn=False)      # `_write` waits
 
     async def list_migrations(self) -> list[dict[str, Any]]:
         """The migrations next to this db: `{version, description, source, applied}`.
