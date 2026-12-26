@@ -472,6 +472,46 @@ async def test_a_checkpoint_gives_up_before_the_writes_that_wait_for_it(db, monk
         assert (await db.checkpoint("TRUNCATE"))[0] == 1
 
 
+@pytest.mark.parametrize("read", [False, True])
+def test_a_child_that_ends_does_not_delete_what_others_wrote(tmp_path, read):
+    """Python closed the connections the child had inherited: SQLite took itself for the
+    last one on the file, and deleted the -wal."""
+    code = """if True:
+        import asyncio, os, subprocess, sys
+        from dataclasses import dataclass, field
+        from esuls.db_cli import AsyncDB
+        @dataclass
+        class Row:
+            n: int = field(metadata={"primary_key": True})
+        db = AsyncDB(sys.argv[1], "rows", Row)
+        async def use():
+            await db.save(Row(1), skip_errors=False)
+            if sys.argv[2] == "True":
+                await db.count()
+        asyncio.run(use())
+        go_on, tell = os.pipe()
+        child = os.fork()
+        if not child:
+            os.close(tell)
+            os.read(go_on, 1)
+            sys.exit()
+        asyncio.run(db.close())
+        subprocess.run([sys.executable, "-c", sys.argv[3], sys.argv[1]], check=True)
+        os.close(tell)
+        os.waitpid(child, 0)
+    """
+    other = """if True:
+        import os, sqlite3, sys
+        conn = sqlite3.connect(sys.argv[1], isolation_level=None)
+        conn.execute("INSERT INTO rows VALUES (2)")
+        os._exit(0)
+    """
+    path = tmp_path / "a.db"
+    subprocess.run([sys.executable, "-W", "ignore", "-c", code, str(path), str(read), other],
+                   check=True)
+    assert _rows_in(path) == [1, 2]
+
+
 # ─── a file closed by two loops, or as it is opened ──────────────────────
 
 async def test_close_waits_for_the_one_of_another_loop(tmp_path, monkeypatch):

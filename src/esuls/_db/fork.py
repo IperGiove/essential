@@ -3,6 +3,7 @@
 Imported for what it registers with `os.register_at_fork`.
 """
 import contextlib
+import ctypes
 import os
 import weakref
 from collections.abc import Iterable
@@ -13,7 +14,9 @@ from .turns import _TURNS, _detach, _open_turns, _turn_fds, _turn_fds_guard
 
 # What a forked child inherited and must never use nor close: SQLite's
 # connections do not survive a fork, and closing them in the child may undo the
-# parent's locks. Kept here so that they are never garbage collected.
+# parent's locks. Kept here so that they are never garbage collected; nor as the child
+# ends, when Python frees what the modules hold: SQLite took itself for the last one on
+# the file, and deleted a -wal with rows that others had written since.
 _inherited_at_fork: list = []
 
 
@@ -52,6 +55,7 @@ def _forget_the_parents_connections() -> None:
         _inherited_at_fork.append((
             [file.opened for file in files], list(_loops.values()),
         ))
+        ctypes.pythonapi.Py_IncRef(ctypes.py_object(_inherited_at_fork))
         _loops.clear()
         _kept.clear()
     for file in files:
