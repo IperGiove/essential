@@ -8,6 +8,7 @@ import uuid
 import warnings
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import asdict
+from time import monotonic
 from typing import Any
 
 import sqlalchemy.exc as sa_exc
@@ -28,7 +29,7 @@ from .models import SchemaType
 from .moves import _Moves, _moves
 from .reading import _Reading
 from .statements import _PK_BIND, _FastStmt, _remember
-from .threads import _INLINE_LIMIT
+from .threads import _INLINE_LIMIT, _YIELD_EVERY, _a_step, _yielded
 from .values import _is_integer_type
 from .writes import _NOT_NOW, _drain_writes, _Queued, _try_inline_write
 
@@ -303,6 +304,8 @@ class _Writing(_Reading[SchemaType]):
                 await self._ready_on(conn)
                 self._run_on(conn, functools.partial(
                     self._fast_upsert, conflict_target, row), row)
+                if monotonic() - _yielded.t > _YIELD_EVERY:
+                    await _a_step()
                 return True
             except (sa_exc.SQLAlchemyError, sqlite3.Error) as e:
                 if skip_errors:
@@ -454,7 +457,10 @@ class _Writing(_Reading[SchemaType]):
             if self._last_moves.deleting:
                 return await self._on_conn(
                     conn, lambda: (run, self._is_long_delete(record_id, conn))) > 0
-            return run() > 0
+            deleted = run() > 0
+            if monotonic() - _yielded.t > _YIELD_EVERY:
+                await _a_step()
+            return deleted
 
         await self._ensure_open()
         stmt = self._fast_delete(self._dialect())
@@ -526,7 +532,10 @@ class _Writing(_Reading[SchemaType]):
             if self._last_moves.columns:
                 return await self._on_conn(
                     conn, lambda: (run, self._is_long_update(values))) > 0
-            return run() > 0
+            updated = run() > 0
+            if monotonic() - _yielded.t > _YIELD_EVERY:
+                await _a_step()
+            return updated
 
         await self._ensure_open()
         stmt = self._fast_update(values, self._dialect())

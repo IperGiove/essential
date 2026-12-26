@@ -47,12 +47,12 @@ class _LockedWrites(_Core[SchemaType]):
         held the loop 959 ms, `save_each` of 20,000 5.7 s. The transaction holds the
         lock, so the thread is free.
 
-        `long`, if known already: it gives the loop its step by itself, and what came
-        after it would go first during one."""
+        `long`, if known already: it gives the loop its step by itself (`_a_step`)."""
         if conn.__class__ is _TransactionConn:
-            if not (long or conn.awaited) and monotonic() - _yielded.t > _YIELD_EVERY:
+            result = await conn.in_turn(ready)
+            if not long and monotonic() - _yielded.t > _YIELD_EVERY:
                 await _a_step()
-            return await conn.in_turn(ready)
+            return result
         fn, _ = ready()
         return fn()
 

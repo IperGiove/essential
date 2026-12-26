@@ -140,8 +140,14 @@ class _WriteBlock(contextlib.AbstractAsyncContextManager[_AwaitableConn]):
 
     async def _undo(self, error: BaseException) -> None:
         cancelled = await self.conn.undo()
-        if cancelled is not None and not isinstance(error, asyncio.CancelledError):
-            raise asyncio.CancelledError(*cancelled.args) from error
+        if cancelled is None or (
+                isinstance(error, asyncio.CancelledError) and (cancelled.args or not error.args)):
+            return
+        new = asyncio.CancelledError(*cancelled.args)
+        try:
+            raise new from error
+        finally:
+            new.__context__ = None      # see `_WriterThread.run`
 
     def _let_go(self, error: BaseException | None) -> None:
         self.here.owner = None

@@ -12,10 +12,7 @@ import queue
 import threading
 from collections.abc import Callable
 from time import monotonic, sleep
-from typing import TYPE_CHECKING, Any
-
-if TYPE_CHECKING:
-    from .block import _TransactionConn
+from typing import Any
 
 
 class _Guard(_thread.RLock):            # type: ignore[misc]    # it can be
@@ -47,11 +44,12 @@ class _Guard(_thread.RLock):            # type: ignore[misc]    # it can be
             raise
 
 
-async def _a_step(conn: _TransactionConn | None = None) -> None:
+async def _a_step() -> None:
+    """For the loop, after a write in a block: 10,000 save(conn=) held it 185 ms. Before
+    it, the write went behind those that other tasks began meanwhile, or in the savepoint
+    of one."""
     _yielded.t = monotonic()
     await asyncio.sleep(0)
-    if conn is not None:
-        await conn.free()
 
 
 # How long inline work may keep the event loop before giving it a step
@@ -105,32 +103,48 @@ async def _in_thread_to_the_end[T](fn: Callable[..., T], *args: Any) -> T:
     return fut.result()
 
 
-async def _wait_out(fut: asyncio.Future) -> asyncio.CancelledError | None:
+async def _wait_out(
+    fut: asyncio.Future, came: _Cancellations | None = None,
+) -> asyncio.CancelledError | None:
     """Wait for `fut` even if the caller is cancelled meanwhile: a thread working on the
     writer connection cannot be stopped, and must not lose the write lock. Returns the
     cancellation, if one came, for the caller to raise one like it.
     """
-    cancelled = None
+    came = came or _Cancellations()
     while not fut.done():
         try:
             await asyncio.wait((fut,))
         except asyncio.CancelledError as e:
-            cancelled = _cancelled_again(cancelled, e)
-    return cancelled
+            came.add(e)
+    return came.error
 
 
-def _cancelled_again(
-    first: asyncio.CancelledError | None, e: asyncio.CancelledError,
-) -> asyncio.CancelledError:
-    """The one to raise, once what is waited for has ended: with the message of the first,
-    by which an anyio scope knows its own.
+class _Cancellations:
+    """Those that come as a task waits for something to its end, and the one to raise then.
 
-    That scope cancels again at every step of the loop. Without a pause those steps left
-    no time to the thread: 600 requests took 20-90 s, for 1."""
-    if first is None:
-        return asyncio.CancelledError(*e.args)      # with no traceback, which refers here
-    sleep(0.001)
-    return first
+    An anyio scope knows its own by the message, and cancels again at every step of the
+    loop. Without a pause those steps left no time to the thread: 600 requests took 20-90 s,
+    for 1. A `cancel()` of somebody else's among them, a timeout or a server that stops, has
+    another message, or comes in the same step: raised with none, the scope lets it go on.
+    """
+    __slots__ = ("task", "count", "error")
+
+    def __init__(self) -> None:
+        self.task = asyncio.current_task()
+        self.count = self._asked()
+        self.error: asyncio.CancelledError | None = None
+
+    def _asked(self) -> int:
+        return 0 if self.task is None else self.task.cancelling()
+
+    def add(self, e: asyncio.CancelledError) -> None:
+        first, before, self.count = self.error, self.count, self._asked()
+        if first is not None:
+            sleep(0.001)
+        if self.count - before > 1 or (first is not None and first.args != e.args):
+            self.error = asyncio.CancelledError()
+        elif first is None:             # not `e`: its traceback refers here
+            self.error = asyncio.CancelledError(*e.args)
 
 
 # Raised by a signal in the code that is running, not at an `await` alone. What waits for a
@@ -210,14 +224,17 @@ class _WriterThread:
     async def run(self, fn: Callable[[], Any]) -> Any:
         """`fn()` in the thread, waited for to its end even by a cancelled caller:
         for why, see `_wait_out`."""
-        fut = self.submit(fn)
+        fut, came = self.submit(fn), _Cancellations()
         try:
             return await fut
-        except asyncio.CancelledError:
-            # The future was cancelled with its caller, the job cannot be. The
-            # next one starts when it is over.
-            await _wait_out(self.submit(lambda: None))
-            raise
+        except asyncio.CancelledError as e:
+            came.add(e)
+        # The future was cancelled with its caller, the job cannot be. The next one starts
+        # when it is over. Not raised in the handler: a scope takes for its own what is
+        # raised while one of its own is handled.
+        cancelled = await _wait_out(self.submit(lambda: None), came)
+        assert cancelled is not None
+        raise asyncio.CancelledError(*cancelled.args)
 
     def wait(self) -> None:
         """Block until the job under way, if there is one, has ended. Not in the job."""

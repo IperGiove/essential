@@ -98,7 +98,8 @@ On such a column `find(order_by="c", limit=10)` sorted the table on the event lo
 - A cancellation or a timeout that came while a failed block waited for another
   task's statement was swallowed.
 - The tasks of a block did not take turns: a `save` could wait behind any number of
-  later batches. In order of arrival now, whatever they write.
+  later batches, and the first write after a pause of 10 ms went behind the others. In
+  order of arrival now, whatever they write.
 - A second `AsyncDB` of a table, first used beside a running batch, raised.
 - A CHECK with a string in double quotes (`status IN ("in progress")`) was added
   again at every start. One that is NULL for some rows (`age >= 0`, of no age) was
@@ -154,7 +155,8 @@ On such a column `find(order_by="c", limit=10)` sorted the table on the event lo
 - **Under anyio (Starlette, FastAPI, httpx) a timeout or a client gone could hold the event
   loop for seconds**, and end more than its own scope. anyio cancels again at each step of
   the loop until the task ends, and esuls, waiting for its thread, left no step without
-  one; then it raised a cancellation that anyio did not know for its own.
+  one; then it raised a cancellation that anyio did not know for its own. A `cancel()` of
+  another that comes in the meantime goes on past the scope.
 - A `close()` cancelled as it closed the file kept what the process holds of it for good.
 - A Ctrl-C at the first use of a file could crash the process, now and then.
 - **A child forked while another thread was using SQLite could wait for ever** at its first

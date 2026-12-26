@@ -19,7 +19,7 @@ from sqlalchemy.engine.cursor import (
 
 from .connections import _changes, _dbapi_of, _rollback_quietly, _Writer, _WriterConnection
 from .errors import _LOST, _in_transaction, _wrap_db_error
-from .threads import _cancelled_again
+from .threads import _Cancellations
 
 if TYPE_CHECKING:
     from .threads import _WriterThread
@@ -244,13 +244,13 @@ class _TransactionConn(_AwaitableConn):
 
     async def settled(self) -> asyncio.CancelledError | None:
         """`free()` to its end: the cancellation that came meanwhile, if one did."""
-        cancelled = None
+        came = _Cancellations()
         while self.busy:
             try:
                 await self.free()
             except asyncio.CancelledError as e:
-                cancelled = _cancelled_again(cancelled, e)
-        return cancelled
+                came.add(e)
+        return came.error
 
     def alone(self) -> _Alone:
         """Keep the connection from the block's other tasks, over an `await`."""

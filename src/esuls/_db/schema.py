@@ -6,7 +6,6 @@ import functools
 import sqlite3
 from collections.abc import Awaitable
 from pathlib import Path
-from time import monotonic
 
 import sqlalchemy.exc as sa_exc
 from loguru import logger
@@ -26,7 +25,7 @@ from .old_json import _OLD_JSON, _aliases_of, _has_old_json_list, _list_old_json
 from .state import _db_state_guard, _migrating
 from .stored import _StoredValues
 from .tables import _unclash_index_names
-from .threads import _YIELD_EVERY, _a_step, _own_thread_to_the_end, _yielded
+from .threads import _own_thread_to_the_end
 
 
 class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
@@ -367,14 +366,7 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
                 and conn.path == self._path_str):
             if not turn:
                 return _DONE
-            if conn.awaited:
-                return conn.free()
-            if monotonic() - _yielded.t <= _YIELD_EVERY:
-                return _DONE
-            # A step for the loop every `_YIELD_EVERY`, as `_ensure_open`
-            # gives one: 10,000 save(conn=) held it 185 ms. Nothing else writes
-            # meanwhile: the block holds the lock.
-            return _a_step(conn)
+            return conn.free() if conn.awaited else _DONE
         return self._ensure_schema_initialized(conn)
 
     def _check_same_file(self, conn: ConnLike) -> None:

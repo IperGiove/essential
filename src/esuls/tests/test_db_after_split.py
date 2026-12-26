@@ -1249,6 +1249,40 @@ async def test_a_delete_that_takes_others_with_it_keeps_its_place(tmp_path):
     await db.close()
 
 
+@pytest.mark.parametrize("second", ["save", "update_fields", "batch"])
+@pytest.mark.parametrize("first", ["save", "update_fields", "update_many", "short batch"])
+async def test_the_first_writes_after_a_pause_keep_their_order(db, first, second):
+    """The loop is due a step then: the first write took it outside its turn."""
+    async def _write(how, name, conn):
+        if how == "update_fields":
+            await db.update_fields("1", name=name, conn=conn)
+        elif how == "update_many":
+            await db.update_many({"name": name}, id="1", conn=conn)
+        elif how == "save":
+            await db.save(_Row(id="1", name=name), conn=conn)
+        else:
+            await db.save_batch([_Row(id="1", name=name)], conn=conn)
+    await db.save(_Row(id="1"))
+    for _ in range(3):
+        async with db.transaction() as conn:
+            await asyncio.sleep(0.012)
+            await asyncio.gather(_write(first, "first", conn), _write(second, "second", conn))
+        assert (await db.get_by_id("1")).name == "second"
+
+
+async def test_a_save_as_the_loop_is_due_a_step_is_not_in_the_savepoint_of_another(db):
+    async with db.transaction() as conn:
+        await conn.execute(text("SELECT 1"))
+        await asyncio.sleep(0.012)
+        task = asyncio.create_task(db.save(_Row(id="1"), conn=conn))
+        await asyncio.sleep(0)
+        savepoint = conn.begin_nested()
+        await conn.execute(text("SELECT 1"))
+        savepoint.rollback()
+        assert await task
+    assert await db.get_by_id("1") is not None
+
+
 def _uncovered_jumps(code, path=()):
     """Lines where a loop jumps back out of the handlers its head is under: there CPython
     3.14 looks for signals, and what a `with` took is not given back."""
@@ -1454,6 +1488,42 @@ async def test_the_cancellation_raised_is_the_one_that_came(tmp_path, monkeypatc
     assert e.value.args == ("of the scope",)
     monkeypatch.undo()
     await db.close()
+
+
+@pytest.mark.parametrize("message", [(), ("of another",)])
+@pytest.mark.parametrize("together", [True, False])
+@pytest.mark.parametrize("what", ["thread", "own thread", "block"])
+async def test_a_cancel_after_that_of_a_scope_is_not_taken_for_the_scopes(
+        db, monkeypatch, what, together, message):
+    """A server that stops, or a timeout around: the scope knew the message, and the task
+    went on."""
+    loop, go = asyncio.get_running_loop(), threading.Event()
+    thread = db._file.here().lock.thread
+
+    async def _block():
+        async with db.transaction() as conn:
+            batch = asyncio.create_task(conn.in_turn(lambda: (go.wait, True)))
+            await asyncio.sleep(0)
+            try:
+                raise ValueError
+            finally:
+                del batch
+    await db.count()
+    task = asyncio.create_task(
+        thread.run(go.wait) if what == "thread"
+        else db_cli._own_thread_to_the_end(go.wait) if what == "own thread" else _block())
+    await asyncio.sleep(0.02)
+    task.cancel("of the scope")
+    if not together:
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+    task.cancel(*message)
+    if together:
+        task.cancel("of the scope")
+    loop.call_later(0.01, go.set)
+    with pytest.raises(asyncio.CancelledError) as e:
+        await task
+    assert e.value.args == ()
 
 
 async def test_a_close_that_is_cancelled_leaves_nothing_of_the_file(tmp_path, monkeypatch):
