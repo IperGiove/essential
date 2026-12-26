@@ -154,7 +154,7 @@ class _Drift(_Core[SchemaType]):
             if row[4]:
                 continue        # partial: it covers some of the rows
             indexed = conn.execute(text(f'PRAGMA index_info("{row[1]}")')).fetchall()
-            present.add((tuple(str(r[2]).lower() for r in indexed), bool(row[2])))
+            present.add((tuple((r[2] or "").lower() for r in indexed), bool(row[2])))
         taken = _index_owners(conn)
 
         skipped: list[str] = []

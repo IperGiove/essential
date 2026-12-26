@@ -443,6 +443,21 @@ async def test_names_in_another_case_are_the_same_names(tmp_path, caplog):
         await parents.close()
 
 
+async def test_an_index_on_an_expression_is_not_one_on_a_column(tmp_path):
+    @dataclass
+    class Row:
+        id: int = field(metadata={"primary_key": True})
+        none: int = field(default=0, metadata={"index": True})
+    path = tmp_path / "a.db"
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        conn.execute("CREATE TABLE rows (id INTEGER PRIMARY KEY, none INTEGER NOT NULL)")
+        conn.execute("CREATE INDEX by_expression ON rows (none + 1)")
+    async with AsyncDB(path, "rows", Row) as db:
+        await db.count()
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        assert len(conn.execute("PRAGMA index_list(rows)").fetchall()) == 2
+
+
 async def test_two_index_names_that_differ_only_in_case(tmp_path):
     """`idx_User_group_code` and `idx_user_group_code` are one name for SQLite: the second
     table could not be used."""
