@@ -12,7 +12,7 @@ response. All take `http://` and `https://` URLs.
 - [Cookies and sessions](#cookies-and-sessions)
 - [Limits](#limits)
 - [Parameters](#parameters)
-- [Upgrading from 0.32](#upgrading-from-032)
+- [Upgrading from 0.33](#upgrading-from-033)
 
 ## Which client
 
@@ -155,7 +155,7 @@ win over those of the client.
 
 | Parameter | Default | One request | |
 |---|---|---|---|
-| `proxy` | | | URL of the proxy for every request, `http://user:password@host:port`. One that cannot be a proxy of that kind raises `ValueError` here |
+| `proxy` | | | URL of the proxy for every request, `http://user:password@host:port`. Percent-encode the user and the password (`urllib.parse.quote(password, safe="")`): with `"cffi"` the error for a space or an `@` left as it is shows the password. A wrong port, no host or a scheme that the kind does not have raises `ValueError` here |
 | `verify_ssl` | `True` | | `False`: no certificate check, never with secrets |
 | `http2` | `True` | | `"httpx"` only |
 | `retry` | `Retry()` | x | What is repeated, below |
@@ -528,7 +528,9 @@ async def main():
 asyncio.run(main())
 ```
 
-## Upgrading from 0.32
+## Upgrading from 0.33
+
+Or from 0.32, whose requests were the same.
 
 | Before | Now | For the old behaviour |
 |---|---|---|

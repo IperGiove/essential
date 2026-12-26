@@ -1,5 +1,5 @@
 """
-"Upgrading from 0.32" of docs/requests.md: what the last column says gives the
+"Upgrading from 0.33" of docs/requests.md: what the last column says gives the
 old behaviour does, and without it there is the new one.
 
 Rows proved elsewhere:
