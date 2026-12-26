@@ -1,10 +1,36 @@
 """A local HTTP server for the request tests, that remembers what it was asked."""
 import asyncio
+import datetime
+import ssl
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
 DROP = 0  # the server closes the connection without answering
 DRIP = -1  # it answers 200, and sends the body a byte at a time, without end
+
+
+def _own_certificate() -> ssl.SSLContext:
+    """A certificate that nobody signed."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "localhost")])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    certificate = (
+        x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+        .serial_number(1).not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=1)).sign(key, hashes.SHA256()))
+    pem = (certificate.public_bytes(serialization.Encoding.PEM) + key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    with tempfile.NamedTemporaryFile() as file:
+        file.write(pem)
+        file.flush()
+        context.load_cert_chain(file.name)
+    return context
 
 
 @dataclass
@@ -32,11 +58,11 @@ class Server:
     def seen(self) -> list[str]:
         return [r.method for r in self.requests]
 
-    async def listen(self) -> str:
+    async def listen(self, tls: bool = False) -> str:
         """Listen on one more port, for a client one more domain; its URL."""
-        listener = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        listener = await asyncio.start_server(self._handle, "127.0.0.1", 0, ssl=_own_certificate() if tls else None)
         self._listeners.append(listener)
-        return f"http://127.0.0.1:{listener.sockets[0].getsockname()[1]}/"
+        return f"http{'s' if tls else ''}://127.0.0.1:{listener.sockets[0].getsockname()[1]}/"
 
     def close(self) -> None:
         for listener in self._listeners:

@@ -5,7 +5,10 @@ of the network. Chromium is a real one, as Playwright tells its errors apart
 only by their text; without it those tests are skipped.
 """
 import asyncio
+import gc
+import os
 import sys
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -19,8 +22,8 @@ from esuls.request_cli._state import _req_loop_state
 from esuls.tests._server import DRIP, DROP
 
 
-async def _async_request(url, **kwargs):
-    async with AsyncRequest() as client:
+async def _async_request(url, verify_ssl=True, **kwargs):
+    async with AsyncRequest(verify_ssl) as client:
         return await client.request(url, **kwargs)
 
 
@@ -223,6 +226,51 @@ async def test_a_call_that_waits_for_a_place_when_everything_is_closed(client, s
             await asyncio.sleep(0.01)
         await close_shared_client()
         assert await asyncio.gather(*calls) == [None] * 25
+
+
+def open_sockets():
+    names = []
+    for link in Path("/proc/self/fd").iterdir():
+        try:
+            names.append(os.readlink(link))
+        except OSError:  # the one of the folder itself
+            pass
+    return sum(name.startswith("socket:") for name in names)
+
+
+@no_browser
+@pytest.mark.parametrize("tls", [False, True], ids=["http", "https"])
+async def test_a_call_that_ends_while_it_connects(client, server, tls):
+    """After each step of the event loop: it ends at once, and with no help from
+    the garbage collector its socket is closed. anyio lost the end of the call
+    or the socket, httpcore the socket when it was in the TLS handshake."""
+    server.answers = [DRIP]
+    url = await server.listen(tls)
+    wrong = {}
+    gc.collect()
+    gc.disable()
+    try:
+        before = open_sockets()
+        for steps in range(40):
+            call = asyncio.create_task(client(url, verify_ssl=False))
+            for _ in range(steps):
+                await asyncio.sleep(0)
+            call.cancel()
+            if not (await asyncio.wait([call], timeout=0.5))[0]:
+                wrong[steps] = "it goes on"
+                call.cancel()
+            await asyncio.wait([call])
+            await close_shared_client()
+            for _ in range(100):
+                if open_sockets() <= before:
+                    break
+                await asyncio.sleep(0.005)
+            else:
+                wrong.setdefault(steps, "a socket is open")
+                before = open_sockets()
+    finally:
+        gc.enable()
+    assert not wrong
 
 
 @pytest.mark.parametrize("client, module", [(make_request_cffi, "curl_cffi"), (_playwright, "playwright.async_api"),

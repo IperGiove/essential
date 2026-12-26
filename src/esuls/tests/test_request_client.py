@@ -8,11 +8,8 @@ test_request_browser.py. Chromium is a real one, but where its launch or its
 driver is what is tested; without it its tests are skipped.
 """
 import asyncio
-import datetime
-import gc
 import inspect
 import os
-import ssl
 import subprocess
 import sys
 from pathlib import Path
@@ -67,9 +64,7 @@ def children():
 
 
 async def no_connection(server):
-    """The server sees them closed a moment later. The collection is for anyio:
-    it loses the connection of a request cancelled just as it is made."""
-    gc.collect()
+    """The server sees them closed a moment later."""
     async with asyncio.timeout(2):
         while server.connections:
             await asyncio.sleep(0.01)
@@ -319,37 +314,14 @@ async def test_every_request_goes_through_the_proxy(server, kind):
         assert "[http://site.test/b seen=1]" in (await client.get("http://site.test/b")).text
 
 
-@pytest.fixture
-async def own_certificate(server, tmp_path):
-    """The URL of the server over TLS, with a certificate that nobody signed."""
-    from cryptography import x509
-    from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric import ec
-
-    key = ec.generate_private_key(ec.SECP256R1())
-    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "localhost")])
-    now = datetime.datetime.now(datetime.timezone.utc)
-    certificate = (
-        x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
-        .serial_number(1).not_valid_before(now - datetime.timedelta(days=1))
-        .not_valid_after(now + datetime.timedelta(days=1)).sign(key, hashes.SHA256()))
-    pem = tmp_path / "pem"
-    pem.write_bytes(certificate.public_bytes(serialization.Encoding.PEM) + key.private_bytes(
-        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(pem)
-    listener = await asyncio.start_server(server._handle, "127.0.0.1", 0, ssl=context)
-    server._listeners.append(listener)
-    return f"https://127.0.0.1:{listener.sockets[0].getsockname()[1]}/"
-
-
 @every
-async def test_a_certificate_that_is_not_valid(own_certificate, kind):
+async def test_a_certificate_that_is_not_valid(server, kind):
+    url = await server.listen(tls=True)
     async with client_of(kind) as client:
         with pytest.raises(NetworkError):
-            await client.get(own_certificate, retry=Retry(attempts=1))
+            await client.get(url, retry=Retry(attempts=1))
     async with client_of(kind, verify_ssl=False) as client:
-        assert (await client.get(own_certificate)).status_code == 200
+        assert (await client.get(url)).status_code == 200
 
 
 # ─── closing ──────────────────────────────────────────────────────────────

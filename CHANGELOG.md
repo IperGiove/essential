@@ -56,6 +56,10 @@ says how to get the old behaviour back.
   `make_request_cffi` that waited for its turn never ended.
 - Closing gets to the end if it is cancelled: connections and Chromium stayed
   open.
+- `make_request` and `AsyncRequest` end when `total_timeout` says, or when they
+  are cancelled, also if that is while they connect: some went on for ever, some
+  left the connection open. The `http` extra now needs anyio 4.16.0, where the
+  first of the two is fixed.
 - Calls that give up while Chromium starts, or cannot start, no longer leave a
   queue of launches, one after the other, that closing had to wait for.
 

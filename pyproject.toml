@@ -40,7 +40,9 @@ dependencies = [
 # OmegaConf config loader (esuls.utils.load_config / generate_example_files).
 config = ["omegaconf>=2.3.0"]
 # HTTP client: make_request / AsyncRequest (httpx transport only).
-http = ["httpx[http2]>=0.28.1"]
+# anyio, that httpx connects with: up to 4.15.1 a call cancelled, or out of time,
+# just as its connection was made went on for ever, or left the connection open.
+http = ["httpx[http2]>=0.28.1", "anyio>=4.16.0"]
 # Browser-grade scraping on top of `http`: curl_cffi TLS impersonation +
 # Playwright JS rendering (make_request_cffi / make_request_playwright).
 scraping = [

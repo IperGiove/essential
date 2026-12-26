@@ -546,4 +546,5 @@ asyncio.run(main())
 | With `params`, the query already in `url` was lost or rewritten | Kept | Remove it from `url` |
 | `make_request` and `make_request_cffi` passed cookies to the next calls, cffi also those in `cookies=` | Forgotten at the end of the call | `keep_cookies=True`, or `AsyncRequest` |
 | `AsyncRequest` calls with `proxy` did not share cookies | They do | Use `make_request` for those calls |
+| `esuls[http]` took any version of anyio | 4.16.0 or later: with the others a call could go on after `total_timeout` | No option |
 | Private names (`_...`) could be imported or patched on `esuls.request_cli` | They are in its modules: `_httpx`, `_cffi`, `_playwright`, `_client`, `_errors`, `_retry`, `_state`, `_url`, `_response`. `_req_loop_state()` returns an object, not a dict | Import or patch them there. `_get_domain_client` is now `_domain_client`; `_reset_playwright_browser` is gone |

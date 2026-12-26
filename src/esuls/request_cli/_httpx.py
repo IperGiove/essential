@@ -1,7 +1,7 @@
 """The httpx client: `make_request` and `AsyncRequest`."""
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
@@ -245,6 +245,21 @@ async def close_domain_client(url: str, http2: Optional[bool] = None) -> None:
         await asyncio.wait(closings)
 
 
+def _close_if_tls_fails() -> Callable[..., Coroutine[Any, Any, None]]:
+    """For the `trace` that httpcore calls at each step: up to 1.0.9, the last, a
+    request cancelled during the TLS handshake leaves its connection open."""
+    connection: Any = None
+
+    async def trace(event: str, info: Dict[str, Any]) -> None:
+        nonlocal connection
+        if event == "connection.connect_tcp.complete":
+            connection = info["return_value"]
+        elif event == "connection.start_tls.failed":
+            await connection.aclose()
+
+    return trace
+
+
 async def _stream_with_body_cap(
     client: httpx.AsyncClient,
     method: HttpMethod,
@@ -259,7 +274,8 @@ async def _stream_with_body_cap(
 
     `params` comes apart from `url`, which is logged: it can hold an API key.
     """
-    async with client.stream(method, _with_params(url, params), **request_kwargs) as resp:
+    async with client.stream(method, _with_params(url, params), **request_kwargs,
+                             extensions={"trace": _close_if_tls_fails()}) as resp:
         try:
             declared = int(resp.headers.get("content-length") or 0)
         except ValueError:
