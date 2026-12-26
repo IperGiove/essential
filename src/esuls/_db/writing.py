@@ -245,8 +245,8 @@ class _Writing(_Reading[SchemaType]):
         "database is locked".
 
         `skip_errors=True`, the default without `conn=`, logs the errors of the
-        database and returns False. Mistakes of the caller (`TypeError`,
-        `ValueError`) are always raised.
+        database and returns False, and so for an object of another class. Other mistakes
+        of the caller (`ValueError`) are always raised.
 
         `conn=`: write inside the caller's `transaction()`, also that of another
         AsyncDB on the same file. Errors are then raised by default, so that the

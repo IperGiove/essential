@@ -4,7 +4,8 @@ Statements of docs/db.md that its examples do not show, in the order of the guid
 Proved elsewhere:
 - one connection for all the AsyncDB of a file: test_db_files.py,
   test_every_asyncdb_of_a_file_meets_at_one_object;
-- `to_dict` and `from_dict`: test_db_audit_values.py, test_to_dict_from_dict_survive_json;
+- a full disk is no error of one item for `save_each`: test_db_audit.py,
+  test_a6_save_each_on_a_full_disk_keeps_nothing_it_did_not_say;
 - writes that wait together are written together, and a bad one fails alone:
   test_db_write_path.py, test_writes_that_queue_share_one_commit and
   test_a_bad_write_fails_alone_inside_its_group;
@@ -192,6 +193,40 @@ async def test_many_rows_without_a_unique_value(db):
     assert await db.count(email=None) == 2
 
 
+async def test_what_is_unique_of_a_decimal(path):
+    @dataclass
+    class Price(IdModel):
+        amount: Decimal | None = field(default=None, metadata={"unique": True})
+        shop: str = ""
+        net: Decimal | None = None
+        __unique_together__ = [("shop", "net")]
+    async with AsyncDB(path, "prices", Price) as db:
+        assert await db.save(Price("1", Decimal("9.5"), "a", Decimal("9.5")))
+        assert await db.save(Price("2", Decimal("9.50"), "a", Decimal("9.50")))
+        assert await db.save(Price("3", Decimal("9.500"), "b"), on_conflict="amount")
+        assert await db.count(amount=Decimal("9.5")) == 3
+        cents = Decimal("0.01")
+        assert not await db.save(Price("4", Decimal("9.5").quantize(cents)))
+        assert not await db.save(Price("4", None, "a", Decimal("9.500").quantize(cents)))
+
+
+async def test_the_other_table_of_a_foreign_key(path):
+    """Its `AsyncDB` has to be there when this one is created, also if that table already is."""
+    Child = make_dataclass("Child", [("parent", str | None, field(default=None, metadata={
+        "foreign_key": "rows.id"}))], bases=(IdModel,))
+    with contextlib.closing(sqlite3.connect(path)) as other:
+        other.execute("CREATE TABLE rows (id TEXT PRIMARY KEY NOT NULL, n INTEGER, name TEXT, email TEXT)")
+    async with AsyncDB(path, "children", Child) as children:
+        for call in (children.count, lambda: children.save(Child())):
+            with pytest.raises(sa_exc.NoReferencedTableError):
+                await call()
+        rows = AsyncDB(path, "rows", _Row)                      # made is enough
+        assert await children.count() == 0
+        assert not await children.save(Child(parent="1"))
+        await rows.save(_Row("1"))
+        assert await children.save(Child(parent="1"))
+
+
 @pytest.mark.parametrize("on_delete, left", [
     ("SET NULL", None), ("SET DEFAULT", None), ("RESTRICT", "refused"), (None, "refused")])
 async def test_what_deleting_the_other_row_does(path, on_delete, left):
@@ -252,7 +287,12 @@ TYPES = [
     (str, "TEXT", "a", "a", "a"),
     (str | None, "TEXT", "a", "a", "a"),
     (int, "INTEGER", 5, 5, 5),
-    (int, "INTEGER", "5x", "5x", "5x"),                         # not checked
+    # Not checked against the annotation
+    (int, "INTEGER", "5x", "5x", "5x"), (int, "INTEGER", "", "", ""),
+    (int, "INTEGER", "05", 5, 5), (int, "INTEGER", " 5 ", 5, 5), (int, "INTEGER", "5.0", 5, 5),
+    (str, "TEXT", 5, "5", "5"), (float, "FLOAT", "5", 5.0, 5.0),
+    (bool, "BOOLEAN", 1, 1, True), (bool, "BOOLEAN", 0, 0, False),
+    (date, "DATE", datetime(2026, 1, 1, 23, 30, tzinfo=UTC), "2026-01-01", date(2026, 1, 1)),
     (float, "FLOAT", 1.5, 1.5, 1.5),
     (float, "FLOAT", math.nan, None, None),
     (float, "FLOAT", math.inf, math.inf, math.inf),
@@ -303,7 +343,9 @@ async def test_how_a_type_is_stored(path, type_, sql, value, stored, back):
     (_Word, "z", ValueError), (uuid.UUID, "z", ValueError),
     (Decimal, "z", sa_exc.StatementError), (date, "2026-01-01", sa_exc.StatementError),
     (datetime, "2026-01-01", sa_exc.StatementError), (int, 2**63, sa_exc.StatementError),
-    (list, [object()], sa_exc.StatementError)])
+    (list, [object()], sa_exc.StatementError), (time, "10:00", sa_exc.StatementError),
+    (float, "z", sa_exc.StatementError), (float, "", sa_exc.StatementError),
+    (bool, "true", sa_exc.StatementError), (bool, 2, sa_exc.StatementError)])
 async def test_what_a_type_refuses(path, type_, value, error):
     Typed = _of(type_)
     async with AsyncDB(path, "typed", Typed) as db:
@@ -315,6 +357,13 @@ async def test_what_a_type_refuses(path, type_, value, error):
         else:
             assert await db.save(Typed("1", value)) is False
         assert await db.count() == 0
+
+
+async def test_nan_where_null_is_not_allowed(path):
+    Typed = make_dataclass("Typed", [("v", float)], bases=(IdModel,), kw_only=True)
+    async with AsyncDB(path, "typed", Typed) as db:
+        with pytest.raises(sa_exc.IntegrityError, match="NOT NULL"):
+            await db.save(Typed(v=math.nan), skip_errors=False)
 
 
 @pytest.mark.parametrize("type_, in_order", [
@@ -346,6 +395,16 @@ async def test_equal_values_written_in_two_ways(path):
         assert not await db.exists(id="2", key=key)
 
 
+def test_what_to_dict_and_from_dict_do_not_do():
+    """Of the rest: test_db_audit_values.py, test_to_dict_from_dict_survive_json."""
+    Typed = make_dataclass("Typed", [("some", set[int], None), ("pair", tuple[int, date], None)],
+                           bases=(IdModel,))
+    data = Typed("1", {1}, (1, date(2026, 1, 1))).to_dict()
+    assert data == {"id": "1", "some": [1], "pair": [1, "2026-01-01"]}
+    assert Typed.from_dict(data) == Typed("1", [1], [1, date(2026, 1, 1)])
+    assert not hasattr(_Point, "from_dict") and not hasattr(_Point(), "to_dict")
+
+
 # ─── Reading ─────────────────────────────────────────────────────────────
 
 async def test_a_row_is_a_new_object(db):
@@ -370,6 +429,52 @@ async def test_a_row_is_a_new_object(db):
 async def test_what_a_filter_finds(db, filters, found):
     await db.save_batch([_Row("1", 1, "ab"), _Row("2", 2, "AC"), _Row("3", 3, "Éd"), _Row("4", 4)])
     assert await _ids(db, **filters) == list(found)
+
+
+@pytest.mark.parametrize("type_, value, pattern", [
+    (int, 15, "1%"), (float, 1.5, "1.%"), (date, date(2026, 12, 3), "2026-12%"),
+    (uuid.UUID, uuid.UUID(int=10), "%-%a"), (_Word, _Word.A, "A"), (list[str], ["ab"], '%"ab"%')])
+async def test_like_reads_the_text_of_the_file(path, type_, value, pattern):
+    Typed = _of(type_)
+    async with AsyncDB(path, "typed", Typed) as db:
+        await db.save(Typed("1", value))
+        assert await db.count(v__like=pattern) == 1 and await db.count(v__like="x" + pattern) == 0
+
+
+@pytest.mark.parametrize("type_, pattern", [
+    (datetime, "2026-12%"), (time, "10%"), (Decimal, "9%"), (bytes, "a%")])
+async def test_where_like_is_an_error(path, type_, pattern):
+    Typed = _of(type_)
+    async with AsyncDB(path, "typed", Typed) as db:
+        with pytest.raises(sa_exc.StatementError):
+            await db.find(v__like=pattern)
+
+
+async def test_a_month(path):
+    Typed = make_dataclass("Typed", [("at", datetime, None)], bases=(IdModel,))
+    async with AsyncDB(path, "typed", Typed) as db:
+        await db.save_batch([Typed(str(n), at) for n, at in enumerate([
+            datetime(2026, 11, 30, 23, 59), datetime(2026, 12, 1), datetime(2026, 12, 31, 23, 59),
+            datetime(2027, 1, 1)])])
+        assert await _ids(db, at__gte=datetime(2026, 12, 1), at__lt=datetime(2027, 1, 1)) == ["1", "2"]
+
+
+async def test_how_many_values_in_takes(path):
+    """Of any type but `bytes`, more than SQLite takes variables: 32766 if nobody raised it."""
+    Typed = make_dataclass("Typed", [("raw", bytes, None), ("n", int, None), ("name", str, None),
+                                     ("at", datetime, None), ("money", Decimal, None)], bases=(IdModel,))
+    with contextlib.closing(sqlite3.connect(":memory:")) as other:
+        most = other.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+    start = datetime(2026, 1, 1)
+    async with AsyncDB(path, "typed", Typed) as db:
+        await db.save(Typed("1", b"1", 1, "1", start, Decimal(1)))
+        assert await db.count(raw__in=[b"%d" % n for n in range(32766)]) == 1
+        with pytest.raises(sa_exc.OperationalError, match="too many SQL variables"):
+            await db.count(raw__in=[b"1"] * (most + 1))
+        many = range(most + 1)
+        for filters in ({"n__in": many}, {"name__in": [str(n) for n in many]},
+                        {"at__in": [start] * (most + 1)}, {"money__in": [Decimal(1)] * (most + 1)}):
+            assert await db.count(**filters) == 1
 
 
 async def test_what_a_filter_refuses(db):
@@ -403,6 +508,8 @@ async def test_what_aggregate_gives(db):
         {"name": "a", "count": 2, "count_distinct_n": 2, "sum_n": 3, "avg_n": 1.5, "min_n": 1, "max_n": 2}]
     assert await db.aggregate(group_by="name", count=True, name="zz") == []
     assert await db.aggregate(count=True, sum="n", name="zz") == [{"count": 0, "sum_n": None}]
+    assert await db.aggregate(count=True, having={"count__gt": 3}) == []
+    assert await db.aggregate(count=True, limit=0) == []
     with pytest.raises(ValueError):
         await db.aggregate(group_by="name")
     with pytest.raises(ValueError):
@@ -421,14 +528,15 @@ async def test_a_stream_gives_the_rows_of_when_it_began(db):
 
 
 async def test_a_read_only_block_is_one_moment_of_the_file(db):
-    await db.save(_Row("1"))
     async with db.transaction(read_only=True) as conn:
-        assert (await conn.execute(text("SELECT count(*) FROM rows"))).scalar_one() == 1
-        await db.save(_Row("2"))
-        assert (await conn.execute(text("SELECT count(*) FROM rows"))).scalar_one() == 1
+        await db.save(_Row("1"))                                # before the first read
+        for n in range(1, 4):
+            assert (await conn.execute(text("SELECT count(*) FROM rows"))).scalar_one() == 1
+            assert await db.count() == len(await db.find()) == n
+            await db.save(_Row(str(n + 1)))
         with pytest.raises(sa_exc.OperationalError, match="readonly"):
             await conn.execute(text("DELETE FROM rows"))
-    assert await db.count() == 2
+    assert await db.count() == 4
 
 
 async def test_sql_gives_the_values_of_the_file(path):
@@ -527,6 +635,33 @@ async def test_which_calls_hold_the_event_loop(path, held):
             assert await held(lambda: conn.execute(text("SELECT count(*) FROM indexed WHERE other = 'a'")))
 
 
+WRITES_OF_ONE_ROW = {
+    "save": lambda db, **k: db.save(_Indexed("1"), **k),
+    "update_fields": lambda db, **k: db.update_fields("1", rank=1, **k),
+    "update_many": lambda db, **k: db.update_many({"rank": 1}, id="1", **k),
+    "delete": lambda db, **k: db.delete("1", **k),
+    "delete_many": lambda db, **k: db.delete_many(id="1", **k),
+}
+
+
+@pytest.mark.parametrize("mode", ["NORMAL", "FULL"])
+async def test_where_the_writes_run(path, held, mode):
+    def _rows(many):
+        return [_Indexed(str(n)) for n in range(many)]
+    writes = "INSERT", "UPDATE", "DELETE"
+    async with AsyncDB(path, "indexed", _Indexed, synchronous=mode) as db:
+        await db.save(_Indexed("1"))
+        for name, call in WRITES_OF_ONE_ROW.items():
+            assert await held(lambda call=call: call(db), *writes) is (mode == "NORMAL"), name
+            async with db.transaction() as conn:
+                assert await held(lambda call=call, conn=conn: call(db, conn=conn), *writes), name
+        async with db.transaction() as conn:
+            for write, most in ((db.save_batch, 1000), (db.save_each, 10)):
+                assert await held(lambda write=write, most=most: write(_rows(most), conn=conn), *writes)
+                assert not await held(
+                    lambda write=write, most=most: write(_rows(most + 1), conn=conn), *writes)
+
+
 async def test_a_delete_that_looks_for_what_refers_to_it(path, held):
     """In a thread if it has to read a table, or if it takes many rows with it."""
     def _child(**metadata):
@@ -544,20 +679,40 @@ async def test_a_delete_that_looks_for_what_refers_to_it(path, held):
 
 
 async def test_a_loop_of_short_calls_lets_the_others_run(db):
-    others = done = 0
+    """But for one of `conn.execute()`, that has to do it by itself."""
+    others = 0
 
     async def _other():
         nonlocal others
-        while not done:
-            await asyncio.sleep(0)
+        while True:
             others += 1
+            await asyncio.sleep(0)
+
+    async def _steps(call):
+        """How many the other task takes in 40 calls, of 40 ms at least."""
+        before = others
+        for n in range(40):
+            clock.sleep(0.001)
+            await call(n)
+        return others - before
+    await db.save(_Row("0"))            # the table is prepared in a thread: that is a step too
     task = asyncio.create_task(_other())
-    for n in range(40):
-        clock.sleep(0.001)
-        await db.save(_Row(str(n)))
-    seen, done = others, 1
-    await task
-    assert seen >= 2
+    await asyncio.sleep(0)
+    try:
+        assert await _steps(lambda n: db.save(_Row(str(n)))) >= 2
+        assert await _steps(lambda n: db.get_by_id("1")) >= 2
+        async with db.transaction() as conn:
+            async def _select(n):
+                await conn.execute(text("SELECT 1"))
+
+            async def _select_and_step(n):
+                await _select(n)
+                await asyncio.sleep(0)
+            assert await _steps(lambda n: db.save(_Row(str(n)), conn=conn)) >= 2
+            assert await _steps(_select) == 0
+            assert await _steps(_select_and_step) == 40
+    finally:
+        task.cancel()
 
 
 # ─── Writing ─────────────────────────────────────────────────────────────
@@ -609,6 +764,34 @@ async def test_the_row_that_save_replaces(path):
             await db.save(Seat("1"), on_conflict="who")
 
 
+async def test_a_unique_of_the_constraints_is_no_on_conflict(path):
+    Tag = make_dataclass("Tag", [("name", str, "")], bases=(IdModel,),
+                         namespace={"__table_constraints__": ["UNIQUE (name)"]})
+    async with AsyncDB(path, "tags", Tag) as db:
+        await db.save(Tag("1", "a"))
+        assert not await db.save(Tag("2", "a"))
+        with pytest.raises(ValueError, match="on_conflict"):
+            await db.save(Tag("2", "a"), on_conflict="name")
+
+
+async def test_the_object_you_pass_is_not_changed(path):
+    """Nor its times, nor an id that is missing."""
+    @dataclass
+    class Row(BaseModel):
+        email: str | None = field(default=None, metadata={"unique": True})
+    old = datetime(2000, 1, 1, tzinfo=UTC)
+    async with AsyncDB(path, "objects", Row) as db:
+        for given in (True, False):
+            for n, write in enumerate((
+                    lambda item: db.save(item), lambda item: db.save(item, on_conflict="email"),
+                    lambda item: db.save_batch([item]), lambda item: db.save_each([item]))):
+                values = str(n) if given else None, old, old, f"{given} {n}"
+                item = Row(*values)
+                assert await write(item) and item == Row(*values)
+                row = await db.find_one(email=item.email)
+                assert row.id is not None and row.updated_at > old == row.created_at
+
+
 async def test_the_new_id_of_a_row(path):
     Row = make_dataclass("Row", [("n", int, 0)], bases=(IntIdModel,))
     async with AsyncDB(path, "numbered", Row) as db:
@@ -627,6 +810,12 @@ async def test_writing_every_row_has_to_be_said(db):
     with pytest.raises(ValueError):
         await db.delete_many()
     assert await db.update_many({"n": 1}, id__neq=None) == 1
+
+
+async def test_a_write_of_no_values(db):
+    await db.save(_Row("1"))
+    assert await db.update_fields("1") is False
+    assert await db.update_many({}, id="1") == await db.update_many({}) == 0
 
 
 async def test_no_update_is_lost(db):
@@ -1027,8 +1216,31 @@ async def test_a_power_cut_under_full(path, after_a_power_cut):
         async with db.transaction() as conn:
             await db.save(_Row("7"), conn=conn)
         assert after_a_power_cut() == [str(i) for i in range(8)]
-        await AsyncDB(path, "rows", _Row).save(_Row("8"))       # it takes what the file has
+        await AsyncDB(path, "rows", _Row).save(_Row("8"))       # what the other one gave
         assert after_a_power_cut() == [str(i) for i in range(9)]
+    async with AsyncDB(path, "rows", _Row) as db:               # closed since
+        await db.save(_Row("9"))
+        assert after_a_power_cut() == [str(i) for i in range(10)]
+
+
+async def test_synchronous_is_not_kept_in_the_file(path):
+    """It is of the program: another one gives it again."""
+    program = """
+import asyncio, sys
+from esuls import AsyncDB, IdModel
+async def main():
+    for given in sys.argv[2:]:
+        async with AsyncDB(sys.argv[1], "rows", IdModel, **eval(given)) as db:
+            await db.count()
+            print(db._file.opened.synchronous)
+asyncio.run(main())
+"""
+    def _run(*given):
+        done = subprocess.run([sys.executable, "-c", program, str(path), *given], capture_output=True,
+                              text=True, check=True, timeout=60)
+        return done.stdout.split()
+    assert _run("{'synchronous': 'FULL'}", "{}") == ["FULL", "FULL"]
+    assert _run("{}") == ["NORMAL"]
 
 
 async def test_a_power_cut_under_normal(path, after_a_power_cut, monkeypatch):
@@ -1271,9 +1483,12 @@ async def test_the_constructor(tmp_path, monkeypatch):
     async with AsyncDB("~/b.db", "rows", _Row) as db:
         await db.count()
     assert (tmp_path / "b.db").exists()
-    for file, name in ((":memory:", "rows"), (tmp_path / "b.db", "ro ws"), (tmp_path / "b.db", "1x")):
+    for file, name in ((":memory:", "rows"), (tmp_path / "b.db", "ro ws"), (tmp_path / "b.db", "1x"),
+                       (tmp_path / "b.db", "città")):
         with pytest.raises(ValueError):
             AsyncDB(file, name, _Row)
+    with pytest.raises(ValueError):
+        AsyncDB(tmp_path / "b.db", "rows", make_dataclass("Row", [("città", str, "")], bases=(IdModel,)))
 
 
 async def test_updated_at_given_by_hand(path):

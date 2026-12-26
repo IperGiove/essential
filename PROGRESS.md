@@ -32,8 +32,7 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
   - `strict_schema=True`: a new field without a default passes at the first start and raises at the next one;
   - an index, `unique` or CHECK removed from the class stays in the table, not reported, by `strict_schema` neither;
   - `update_fields` overwrites an `updated_at` given to it, `update_many` keeps it; a `date` field filtered with a
-    `datetime` finds nothing; an Enum of floats is compared as text; `checkpoint("FULL")` in its own block waits 10 s;
-  - docstring of `save()`: says that a TypeError is always raised, but an object of another class gives False.
+    `datetime` finds nothing; an Enum of floats is compared as text; `checkpoint("FULL")` in its own block waits 10 s.
 - At the release: the README links to the guides by tag (`blob/v<version>/docs/`), and test_db_guide.py fails if they and
   pyproject.toml differ. `v0.34.0` has no docs/db.md: that link works from the next tag.
 - Guides for pdf and probe, each the next time that part is modified.

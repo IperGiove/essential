@@ -73,9 +73,9 @@ Options of a field go in `field(metadata={...})`:
 
 | Key | |
 |---|---|
-| `"unique": True` | No two rows with the same value, `None` apart |
+| `"unique": True` | No two rows with the same value, `None` apart. For a `Decimal` [the same digits](#known-limits) |
 | `"index": True` | Faster filters and order on this field |
-| `"foreign_key": "users.id"` | The value must be there, in that table of the same file |
+| `"foreign_key": "users.id"` | The value must be there, in that table of the same file. Make the `AsyncDB` of that table too, before the first use of this one: a table to create raises `NoReferencedTableError` without it, reads too |
 | `"on_delete": "CASCADE"` | With `foreign_key`: deleting the other row deletes this one. Also `"SET NULL"`, `"SET DEFAULT"`, `"RESTRICT"`. Without it the other row cannot be deleted |
 | `"primary_key": True` | Your own key, in a class without the bases above |
 | `"required": False` | Takes None though there is no default, below |
@@ -140,11 +140,11 @@ asyncio.run(main())
 | Field | In the file | Filters and order | Comes back |
 |---|---|---|---|
 | `str` | TEXT | By character: `"Z"` before `"a"` | |
-| `int`, `float`, `bool` | INTEGER, FLOAT, BOOLEAN | As numbers | A `float` NaN is stored as NULL, comes back as `None`. Infinity is kept |
+| `int`, `float`, `bool` | INTEGER, FLOAT, BOOLEAN | As numbers | A `float` NaN is stored as NULL, comes back as `None`; where the field is NOT NULL it is an `IntegrityError`. Infinity is kept |
 | `int \| float` | NUMERIC | As numbers | `1.0` as the int `1` |
 | `Decimal` | TEXT, every digit | As numbers: 9.5 equals 9.50. Sums are exact | With the same digits |
 | `datetime` | TEXT, in UTC | As instants, whatever the zone | In UTC. One without a zone is taken as UTC |
-| `date` | DATE | | |
+| `date` | DATE | | A `datetime` saved there loses its time |
 | `time` | TEXT, with its offset | By what the clock shows, the offset apart | |
 | `UUID` | TEXT | As it is written | A `UUID` |
 | `Enum` | Its value | As the value: ints as numbers, floats as text | The member |
@@ -154,11 +154,12 @@ asyncio.run(main())
 An alias, `NewType("Money", Decimal)` or `type Money = Decimal`, is stored as the
 type it stands for. `X | None` as `X`.
 
-The values are not checked against the annotation: a `str` in an `int` field is
-saved, and comes back as a `str`. What the file cannot hold is an error when you
-save it: a value that the `Enum` does not have or text that is not a `UUID`
-(`ValueError`), text for a `Decimal` that is no number, text for a `date` or a
-`datetime`, an `int` beyond 64 bits, an object that is not JSON in a JSON field.
+The values are not checked against the annotation. A number in a `str` field comes back
+as text; text in an `int` field as the number it is, `"05"` as 5, or as text if it is none.
+What the file cannot hold is an error when you save it: a value that the `Enum` does not
+have or text that is not a `UUID` (`ValueError`), text that is no number for a `float` or a
+`Decimal`, anything but true, false, 1 and 0 for a `bool`, text for a `date`, a `datetime` or
+a `time`, an `int` beyond 64 bits, an object that is not JSON in a JSON field.
 
 ## Reading
 
@@ -188,9 +189,13 @@ true.
 | `neq` | Different. A row without a value is not found, but `neq=None` finds those that have one |
 | `gt`, `gte`, `lt`, `lte` | |
 | `between=(low, high)` | Both included |
-| `in`, `not_in` | Any number of values, in anything but a `str`. `None` among them matches no row, and makes `not_in` find nothing at all |
+| `in`, `not_in` | Any number of values, in anything but a `str`; of `bytes` no more than 32766. `None` among them matches no row, and makes `not_in` find nothing at all |
 | `like` | `%` is any text, `_` any character. A to Z in capitals or not are the same, other letters are not |
 | `is_null`, `not_null` | `True` or `False` |
+
+`like` reads the text that is in the file. With a `datetime`, `time`, `Decimal` or `bytes`
+field it raises `StatementError`: for a month write
+`at__gte=datetime(2026, 12, 1), at__lt=datetime(2027, 1, 1)`.
 
 A name or an operator that is not there raises `ValueError`. A column called like a
 parameter, `limit` say, takes `limit__eq=`. To compare with another column use
@@ -240,8 +245,9 @@ asyncio.run(main())
 `count_distinct`, `sum`, `avg`, `min`, `max`. The keys of the result are the columns
 of `group_by`, `count`, and `sum_<column>` and so on. `having` filters the groups, with
 the operators of the filters on those keys; `order_by` takes the keys too. It wants
-at least one aggregate, and gives no group when no row matches; without
-`group_by`, always one dict, with `None` for the sum of nothing.
+at least one aggregate, and gives no group when no row matches. Without `group_by` it
+gives one dict, with `None` for the sum of nothing, or none if `having` or `limit=0` leaves
+it out.
 
 ```python
 import asyncio
@@ -301,8 +307,9 @@ asyncio.run(main())
 
 ### SQL of your own
 
-`transaction(read_only=True)` gives a connection that reads: everything in the block
-sees the file as it was when it began, and a write raises `OperationalError`.
+`transaction(read_only=True)` gives a connection that reads: each `conn.execute()` of the
+block sees the file as the first that read it found it, and a write raises `OperationalError`.
+`find` and the other methods do not use it: they see what was written since.
 `await conn.execute(...)` takes `text("...")` with `:name` parameters, or the
 statements of SQLAlchemy, and gives an SQLAlchemy result. The values are those in
 the file: a `Decimal` or a `datetime` is text.
@@ -345,12 +352,15 @@ the loop:
   indexed; `exists()`;
 - `save`, `update_fields`, `delete`, and `update_many` or `delete_many` on such an `id`
   or unique column. Not a `delete` that takes many rows with it, by `CASCADE`, nor one on a
-  table with a foreign key to it that has no index;
+  table with a foreign key to it that has no index. With `synchronous="FULL"` they do so only
+  in a `transaction()`;
+- in a `transaction()`, `save_batch` of up to 1000 objects and `save_each` of up to 10;
 - **`await conn.execute(...)`, whatever it reads.** For a long one use `find`,
   `stream` or `update_many`.
 
 An index on a `Decimal` does not count: those filters read the table. A loop of short
-calls, `for x in items: await db.save(x)`, lets the other tasks run every 10 ms or so.
+calls, `for x in items: await db.save(x)`, lets the other tasks run every 10 ms or so. One of
+`await conn.execute(...)` never does: put an `await asyncio.sleep(0)` in it.
 
 ## Writing
 
@@ -358,25 +368,27 @@ calls, `for x in items: await db.save(x)`, lets the other tasks run every 10 ms 
 |---|---|---|
 | `save(item, skip_errors=None, *, on_conflict=None, max_retries=3, conn=None)` | `True`, saved | **`False`, and a warning in the log.** With `skip_errors=False`, or with `conn=`, it raises |
 | `save_batch(items, *, on_conflict=None, max_retries=3, conn=None, **deprecated_kwargs)` | How many | Raises, and saves none |
-| `save_each(items, *, on_conflict=None, max_retries=3, conn=None)` | How many it saved | Skips that item, with a warning, and saves the others |
+| `save_each(items, *, on_conflict=None, max_retries=3, conn=None)` | How many it saved | Skips that item, with a warning, and saves the others. What is not of one item, a locked file or a full disk, raises |
 | `update_fields(record_id, /, *, max_retries=…, conn=…, **values)` | Whether the row is there | Raises |
 | `update_many(values, /, *, max_retries=…, conn=…, **filters)` | How many rows matched | Raises, and changes none |
 | `delete(record_id, *, max_retries=3, conn=None)` | Whether the row was there | Raises |
 | `delete_many(*, max_retries=…, conn=…, **filters)` | How many | Raises, and deletes none |
 
-When one returns, it is in the file: other processes see it.
+When one returns, it is in the file, and other processes see it; with `conn=`, when the
+block ends.
 
 **`save` writes the whole object.** If the row is there it replaces every column but
 `created_at`, also with the defaults of the fields you did not give. To change some,
 `update_fields`. The row it replaces is the one with the same `id`, or with
-`on_conflict="email"` the one with that email, which keeps its `id`. It takes a column
-with `unique`, or a tuple of columns: one of `__unique_together__`, or a primary key of two
-columns. The object you pass is not
-changed: with an `int` id given by the file it stays `None`.
+`on_conflict="email"` the one with that email, which keeps its `id`. It takes a field
+with `"unique": True`, or a tuple of them: one of `__unique_together__`, or a primary key of
+two columns. A UNIQUE written in `__table_constraints__` raises `ValueError`. The object you
+pass is not changed: with an `int` id given by the file it stays `None`.
 
 `update_fields` and `update_many` take `db.col("n") + 1` as a value: read and written
 in one step, so that no update is lost. `update_many` and `delete_many` want at least
-one filter: for all the rows write `id__neq=None`.
+one filter: for all the rows write `id__neq=None`. With no values to write nothing is looked
+at: `update_fields(id)` gives `False`, `update_many({}, …)` 0.
 
 ```python
 import asyncio
@@ -726,10 +738,10 @@ asyncio.run(main())
 | Parameter | |
 |---|---|
 | `db_path` | The file, `str` or `Path`. `~` is your home. `":memory:"` raises `ValueError` |
-| `table_name` | Letters, digits and `_`, no digit first |
+| `table_name` | Letters without accents, digits and `_`, no digit first. The names of the fields too |
 | `schema_class` | The dataclass |
 | `strict_schema` | Raise if the table is not as the dataclass says, see [above](#when-the-dataclass-changes) |
-| `synchronous` | `"NORMAL"` or `"FULL"`, see [above](#what-a-cancellation-a-crash-or-a-power-cut-leaves). `None`: what the file already has, `"NORMAL"` if nothing |
+| `synchronous` | `"NORMAL"` or `"FULL"`, see [above](#what-a-cancellation-a-crash-or-a-power-cut-leaves). `None`: what another `AsyncDB` of the program has given for this file, closed or not, or `"NORMAL"`. It is not kept in the file |
 
 The methods that are not in the tables of [Reading](#reading) and [Writing](#writing):
 `transaction(read_only=False)`, `checkpoint(mode="PASSIVE")`, `close()`,
@@ -756,8 +768,9 @@ The methods that are not in the tables of [Reading](#reading) and [Writing](#wri
 | `name` | `col` | A column, for a filter or a value |
 
 A column called `conn` or `max_retries` can be a filter or a value like any other, `None` too: on a table
-with a column `conn`, leave `conn=` out to write without a transaction. The objects
-have `to_dict()`, with values that JSON takes, and the class `from_dict(data)`, its contrary.
+with a column `conn`, leave `conn=` out to write without a transaction. With one of the four
+[bases](#declaring-a-table) an object has `to_dict()`, with values that JSON takes, and the class
+`from_dict(data)`, its contrary, but for a set or a tuple, which come back as lists.
 
 ## Known limits
 
@@ -770,6 +783,8 @@ have `to_dict()`, with values that JSON takes, and the class `from_dict(data)`, 
   objects as they are when it writes: do not change them before it returns.
 - A `Decimal` as primary key: `get_by_id`, `update_fields` and `delete` raise
   `ProgrammingError`, and `1.5` and `1.50` are two keys. Use `find` and `update_many`.
+- For `unique`, `__unique_together__` and `on_conflict` a `Decimal` is its text: 9.5 and 9.50 are
+  two values. `quantize` it before you save it.
 - A `UUID` is compared as text: one written in capitals, or without dashes, is not found with
   the `UUID`. Give `UUID` objects, not text.
 - A `date` field compared with a `datetime` finds nothing: pass `value.date()`.
