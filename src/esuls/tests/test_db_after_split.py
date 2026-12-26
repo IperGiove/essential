@@ -470,6 +470,30 @@ async def test_close_waits_for_the_one_of_another_loop(tmp_path, monkeypatch):
     assert _rows_in(copy) == [1, 2]
 
 
+async def test_a_migration_whose_connection_was_closed_as_it_waited(tmp_path):
+    """By `close()` in another loop, while its own was stopped: "foreign keys still on:
+    migrations not run", and nothing saved."""
+    path = tmp_path / "a.db"
+    await (await _save(path, 1)).close()
+    (tmp_path / "migrations").mkdir()
+    (tmp_path / "migrations" / "001_ten.py").write_text(
+        "from sqlalchemy import text\n"
+        "version = 1\n"
+        "async def upgrade(conn):\n"
+        "    await conn.execute(text('UPDATE rows SET n = n * 10'))\n")
+    db = AsyncDB(path, "rows", _Row)
+    with contextlib.closing(sqlite3.connect(path, isolation_level=None)) as other:
+        other.execute("BEGIN IMMEDIATE")
+        there = asyncio.new_event_loop()
+        save = there.create_task(db.save(_Row(name="2", n=2), skip_errors=False))
+        await asyncio.to_thread(there.run_until_complete, asyncio.sleep(0.1))
+        await db.close()
+    await asyncio.to_thread(there.run_until_complete, save)
+    await asyncio.to_thread(there.run_until_complete, db.close())
+    there.close()
+    assert _rows_in(path) == [2, 10]
+
+
 # ─── what `conn.execute()` gives, in a block that writes ─────────────────
 
 async def test_the_rows_of_a_statement_are_those_of_when_it_ran(db):

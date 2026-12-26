@@ -15,7 +15,7 @@ from sqlalchemy.engine import Connection
 
 from .block import ConnLike, _guarded, _raw_conn, _still_open, _TransactionConn
 from .common import _DONE
-from .connections import _WRITE_LOCK_TIMEOUT, _dbapi_of
+from .connections import _WRITE_LOCK_TIMEOUT, _dbapi_of, _Writer, _WriterConnection
 from .drift import _Drift
 from .fsync import _timed_fsync
 from .locks import _transaction_here, _TransactionToTakeOver, _WriteLock
@@ -157,61 +157,15 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
         off.execute("PRAGMA foreign_keys=OFF")
         try:
             async with _TransactionToTakeOver(lock, deadline) as (writer, dbapi):
-                with _guarded(dbapi), writer.engine.begin() as conn:
-                    if conn.execute(text("PRAGMA foreign_keys")).scalar():
-                        raise RuntimeError("foreign keys still on: migrations not run")
-                    # Only new broken references fail the migrations, not those already
-                    # in the file. Nor does a key that refers to what cannot be referred
-                    # to ("foreign key mismatch"): a migration may be there to repair it.
-
-                    def _broken_keys() -> set | None:
-                        try:
-                            return set(conn.execute(text("PRAGMA foreign_key_check")).fetchall())
-                        except sa_exc.OperationalError as e:
-                            if "foreign key mismatch" not in str(e):
-                                raise
-                            logger.warning(f"{self.db_path}: foreign keys not checked: {e.orig}")
-                            return None
-
-                    before = _broken_keys()
-                    if before:
-                        logger.warning(
-                            f"{self.db_path}: {len(before)} broken foreign key "
-                            f"reference(s) already in the file, e.g. table "
-                            f"{next(iter(before))[0]!r}"
-                        )
-                    # SQLite itself refuses BEGIN/COMMIT/ROLLBACK meanwhile: through
-                    # `executescript()`, or the sqlite3 connection, a migration could
-                    # end the transaction, and run again at every start.
-                    dbapi.set_authorizer(_no_transaction_end)
-                    token = _migrating.set(self._path_str)
-                    try:
-                        applied = await _apply_pending_migrations(conn, self.migrations_dir)
-                    finally:
-                        _migrating.reset(token)
-                        dbapi.set_authorizer(None)
-                    after = _broken_keys()
-                    if after is None and before is not None:
-                        raise RuntimeError(
-                            f"migrations {applied} leave a foreign key that refers to no "
-                            f"unique column (foreign key mismatch): rolled back"
-                        )
-                    if before is None and after:
-                        # Hidden until now: whose doing they are, nobody can say.
-                        logger.warning(
-                            f"{self.db_path}: {len(after)} broken foreign key reference(s), "
-                            f"e.g. table {next(iter(after))[0]!r}, seen now that the check runs")
-                    broken = [r for r in after or () if before is not None and r not in before]
-                    if broken:
-                        raise RuntimeError(
-                            f"migrations {applied} leave {len(broken)} broken foreign "
-                            f"key reference(s), e.g. table {broken[0][0]!r} row "
-                            f"{broken[0][1]} -> {broken[0][2]!r}: rolled back"
-                        )
-                    _still_open(dbapi, writer.dialect)
+                if dbapi is off:
+                    applied = await self._migrate(writer, dbapi)
         finally:
             with contextlib.suppress(sqlite3.Error):
                 off.execute("PRAGMA foreign_keys=ON")
+        if dbapi is not off:
+            # Another loop has closed the file as this one, stopped, waited to begin
+            # (`_open_write`): the new connection has its foreign keys on.
+            return await self._run_migrations(lock, deadline)
         if applied:
             # The other tables of the file look at themselves again, those
             # already in use too: an index a rebuild dropped stayed missing.
@@ -221,6 +175,62 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
                         db._schema_ready = False
                 self._file.opened.ready.clear()
         return bool(applied)
+
+    async def _migrate(self, writer: _Writer, dbapi: _WriterConnection) -> list[int]:
+        """The versions applied, in the transaction that is open."""
+        with _guarded(dbapi), writer.engine.begin() as conn:
+            if conn.execute(text("PRAGMA foreign_keys")).scalar():
+                raise RuntimeError("foreign keys still on: migrations not run")
+            # Only new broken references fail the migrations, not those already
+            # in the file. Nor does a key that refers to what cannot be referred
+            # to ("foreign key mismatch"): a migration may be there to repair it.
+
+            def _broken_keys() -> set | None:
+                try:
+                    return set(conn.execute(text("PRAGMA foreign_key_check")).fetchall())
+                except sa_exc.OperationalError as e:
+                    if "foreign key mismatch" not in str(e):
+                        raise
+                    logger.warning(f"{self.db_path}: foreign keys not checked: {e.orig}")
+                    return None
+
+            before = _broken_keys()
+            if before:
+                logger.warning(
+                    f"{self.db_path}: {len(before)} broken foreign key "
+                    f"reference(s) already in the file, e.g. table "
+                    f"{next(iter(before))[0]!r}"
+                )
+            # SQLite itself refuses BEGIN/COMMIT/ROLLBACK meanwhile: through
+            # `executescript()`, or the sqlite3 connection, a migration could
+            # end the transaction, and run again at every start.
+            dbapi.set_authorizer(_no_transaction_end)
+            token = _migrating.set(self._path_str)
+            try:
+                applied = await _apply_pending_migrations(conn, self.migrations_dir)
+            finally:
+                _migrating.reset(token)
+                dbapi.set_authorizer(None)
+            after = _broken_keys()
+            if after is None and before is not None:
+                raise RuntimeError(
+                    f"migrations {applied} leave a foreign key that refers to no "
+                    f"unique column (foreign key mismatch): rolled back"
+                )
+            if before is None and after:
+                # Hidden until now: whose doing they are, nobody can say.
+                logger.warning(
+                    f"{self.db_path}: {len(after)} broken foreign key reference(s), "
+                    f"e.g. table {next(iter(after))[0]!r}, seen now that the check runs")
+            broken = [r for r in after or () if before is not None and r not in before]
+            if broken:
+                raise RuntimeError(
+                    f"migrations {applied} leave {len(broken)} broken foreign "
+                    f"key reference(s), e.g. table {broken[0][0]!r} row "
+                    f"{broken[0][1]} -> {broken[0][2]!r}: rolled back"
+                )
+            _still_open(dbapi, writer.dialect)
+        return applied
 
     async def _init_schema_in_own_transaction(
         self, lock: _WriteLock, deadline: float,
