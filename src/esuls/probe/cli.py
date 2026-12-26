@@ -33,7 +33,7 @@ def shared_options(fn):
         click.option("-o", "--output", "out_file", type=click.Path(dir_okay=False),
                      help="Write the report to FILE instead of stdout."),
         click.option("-c", "--concurrency", default=10, show_default=True, type=click.IntRange(min=1)),
-        click.option("--timeout", default=10.0, show_default=True, type=float, help="Per-request seconds."),
+        click.option("--timeout", default=10.0, show_default=True, type=float, help="Seconds for each connect or read; a whole request gets 3 times that."),
         click.option("--delay", default=0.0, show_default=True, type=float,
                      help="Seconds to sleep before each request."),
         click.option("-H", "--header", "headers", multiple=True, callback=_parse_header,

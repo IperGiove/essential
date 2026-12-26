@@ -16,6 +16,9 @@ from urllib.parse import urlsplit
 import httpx
 
 DEFAULT_USER_AGENT = "esuls-probe/1 (self-assessment)"
+# `timeout` bounds each connect and read, so a response that drips a byte at a
+# time never ends: a whole request is given this many times `timeout`.
+DEADLINE_FACTOR = 3
 
 
 @dataclass
@@ -109,7 +112,7 @@ class Session:
         url = self.url(path)
         self.requests += 1
         try:
-            async with self._client.stream(
+            async with asyncio.timeout(self.options.timeout * DEADLINE_FACTOR), self._client.stream(
                 method, url, headers=self._headers(headers), content=data,
                 timeout=self.options.timeout,
             ) as r:

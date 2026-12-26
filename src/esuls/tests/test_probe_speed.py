@@ -1,9 +1,11 @@
 """What a run of the probe costs, counted on a local server: connections, requests."""
 import threading
+import time
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from esuls.probe import ProbeOptions, check_auth, run_full_probe
+from esuls.probe._http import Session
 
 
 @contextmanager
@@ -119,3 +121,38 @@ async def test_auth_goes_on_when_only_the_first_attempts_fail():
         rep = await check_auth(url, max_attempts=8)
     assert rep.stats["auth"]["requests"] == 8
     assert [f.title for f in rep.findings][0].startswith("No login lockout")
+
+
+# ── a response that never ends ────────────────────────────────────────────
+
+def drip(h):
+    """Headers at once, then a byte every 0.1 s: no single read ever times out."""
+    h.send_response(200)
+    h.send_header("Content-Length", "1000")
+    h.end_headers()
+    for _ in range(40):
+        h.wfile.write(b".")
+        time.sleep(0.1)
+
+
+async def test_fetch_ends_a_response_that_drips():
+    with serving(drip) as (url, _):
+        async with Session(url, ProbeOptions(timeout=0.4)) as s:
+            t0 = time.monotonic()
+            r = await s.fetch("/")
+            took = time.monotonic() - t0
+    assert took < 2.5                           # 4 s of dripping
+    assert r is None and "TimeoutError" in s.errors[0]
+
+
+async def test_fetch_keeps_a_response_slower_than_one_read_timeout():
+    def slow(h):
+        for part in (b"HTTP/1.1 200 OK\r\n", b"Content-Length: 0\r\n\r\n"):
+            time.sleep(0.25)
+            h.wfile.write(part)
+        h.close_connection = True
+
+    with serving(slow) as (url, _):
+        async with Session(url, ProbeOptions(timeout=0.4)) as s:
+            r = await s.fetch("/")
+    assert r is not None and r.status == 200
