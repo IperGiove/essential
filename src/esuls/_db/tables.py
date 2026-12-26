@@ -415,9 +415,10 @@ def _class_number(cls: Any) -> int:
 
 
 def _index_owners(conn: Connection) -> dict[str, str]:
-    """The table of each index in the file, by the index's name."""
+    """The table of each index in the file, by the index's name in lower case: SQLite takes
+    `idx_User_id` and `idx_user_id` for one name."""
     return dict(conn.execute(text(
-        "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index'")).tuples().all())
+        "SELECT lower(name), tbl_name FROM sqlite_master WHERE type = 'index'")).tuples().all())
 
 
 def _clash_free_name(index: Index, table: str) -> str:
@@ -434,7 +435,7 @@ def _unclash_index_names(conn: Connection, metadata: MetaData) -> None:
     taken = _index_owners(conn)
     for table in sorted(metadata.tables.values(), key=lambda t: t.name):
         for index in table.indexes:
-            owner = taken.setdefault(str(index.name), table.name)
-            if owner != table.name:
+            owner = taken.setdefault(str(index.name).lower(), table.name)
+            if owner.lower() != table.name.lower():
                 index.name = quoted_name(_clash_free_name(index, table.name), None)
-                taken[index.name] = table.name
+                taken[index.name.lower()] = table.name

@@ -266,8 +266,8 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
         # Existing table — retrofit missing columns. SQLite's ADD COLUMN
         # cannot enforce NOT NULL retroactively, so all retrofits are
         # NULL-able regardless of `required=True` on the dataclass.
-        info = conn.execute(
-            text(f'PRAGMA table_info("{self.table_name}")')
+        info = conn.execute(            # xinfo: the generated columns too
+            text(f'PRAGMA table_xinfo("{self.table_name}")')
         )
         columns = info.fetchall()
         existing = {row[1].lower() for row in columns}

@@ -9,18 +9,17 @@ from sqlalchemy import (
     Boolean,
     Float,
     Integer,
-    Numeric,
     ScalarSelect,
     Text,
     bindparam,
     func,
     literal,
+    literal_column,
     select,
     type_coerce,
 )
 from sqlalchemy import cast as sa_cast
 from sqlalchemy.sql.elements import ColumnElement
-from sqlalchemy.types import NullType, TypeEngine
 
 from .block import ConnLike, _is_connection
 from .common import _SQLITE, _UNSET
@@ -31,12 +30,11 @@ from .values import _FromJSONText, _is_clause
 
 
 def _many_values(lhs: ColumnElement[Any], values: list) -> ScalarSelect[Any] | None:
-    """A long IN list as `SELECT CAST(value AS TEXT) FROM json_each(?)`, or None.
+    """A long IN list as `SELECT +value FROM json_each(?)`, or None.
 
-    Each value is first converted as the column stores it, and compared as text:
-    `json_each` gives its values no affinity, so a TEXT column would never equal a
-    number. A column of numbers takes them as they are, or a float could lose its
-    last digits. A column whose stored values are no JSON scalars (bytes) keeps the
+    Each value is first converted as the column stores it. With the "+" SQLite compares
+    it as it does a parameter, by the type the column has in the file: a number in a TEXT
+    column as text. A column whose stored values are no JSON scalars (bytes) keeps the
     ordinary IN.
     """
     try:
@@ -56,18 +54,7 @@ def _many_values(lhs: ColumnElement[Any], values: list) -> ScalarSelect[Any] | N
     else:
         array = json.dumps(stored)
     rows = func.json_each(literal(array, type_=Text())).table_valued("value")
-    if _holds_numbers(lhs.type):
-        return select(rows.c.value).scalar_subquery()
-    return select(sa_cast(rows.c.value, Text())).scalar_subquery()
-
-
-def _holds_numbers(sa_type: TypeEngine[Any]) -> bool:
-    """Whether what has this type is stored, or computed, as a number."""
-    if getattr(sa_type, "live_text", False):
-        return False                    # a TEXT column of an older table
-    impl = sa_type.dialect_impl(_SQLITE)
-    impl = getattr(impl, "impl_instance", impl)
-    return isinstance(impl, (Integer, Numeric, Float, Boolean, NullType))
+    return select(literal_column("+value")).select_from(rows).scalar_subquery()
 
 
 _MANY_IN = 1000

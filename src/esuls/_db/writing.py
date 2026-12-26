@@ -182,7 +182,9 @@ class _Writing(_Reading[SchemaType]):
         if not columns:
             return False
         names = {v.lower() for v in values}
-        return bool(names & columns) or "" in columns and self._pk_column().name.lower() in names
+        # "": a foreign key that names no columns refers to the primary key.
+        return bool(names & columns) or "" in columns and any(
+            c.name.lower() in names for c in self._table.primary_key)
 
     async def _point_write(self, stmt: _FastStmt, params: tuple, long: bool = False) -> int:
         """Execute one point write and return its rowcount.

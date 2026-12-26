@@ -166,7 +166,8 @@ use the public `utcnow()` clock (always timezone-aware UTC).
   as it is, offset included, and compared by what the clock shows: right between
   times with the same offset, not between different ones.
 - A `UUID` field takes a UUID or the text of one; other text is refused when
-  written (`ValueError`).
+  written (`ValueError`). Text is stored as it is given: in capitals, or without its
+  dashes, it is not equal to `str()` of the same UUID.
 - An `Enum` stores its values; a value the enum does not have is refused when
   written (`ValueError`). One whose values are ints compares as numbers, also
   when it is not an `IntEnum`.

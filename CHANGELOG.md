@@ -115,6 +115,15 @@ On such a column `find(order_by="c", limit=10)` sorted the table on the event lo
   halfway. `close()` does not wait for those, and the child took the file for closed: of
   1500 saves told True 205 were in it. It refuses the file now, with the same
   `RuntimeError` as for one not closed; and one the parent has open with `sqlite3`.
+- **`delete_many(n__not_in=...)` with more than 1000 values deleted the rows that were in
+  the list**, on a field of numbers whose column is TEXT in the file (a field that has
+  changed type; the log says "type drift"). `__in` found none of them.
+- Every start added the indexes of a table once more, if its columns are written in the
+  file with other capitals than in the dataclass; and a foreign key was said to be
+  missing. Two tables whose index names differ only so could not be used together.
+- `update_many` raised "need a single primary key column" on a table with a primary key of
+  two, if another refers to it with a foreign key that names no columns.
+- A table with a generated column that the dataclass declares can be read.
 - **Four processes writing transactions of 20 ms or more one after the other**: one
   of them could wait 10-30 s, up to "database is locked", with nobody stopped. Now
   0.12 s at most.
@@ -157,7 +166,8 @@ On such a column `find(order_by="c", limit=10)` sorted the table on the event lo
 ### `esuls.db_cli` is made of parts
 
 The code is in `esuls._db`, a module for each concern; `esuls.db_cli` gives the same
-names. What a program could notice:
+names, but for some that it only imported (`Optional`, `timezone`, `DateTime`, `and_` and
+the like) and private ones. What a program could notice:
 
 - the log's messages come from `esuls._db.tables`, `esuls._db.drift` and so on: a loguru
   `filter="esuls.db_cli"`, or `logger.disable("esuls.db_cli")`, misses them, the
@@ -166,8 +176,9 @@ names. What a program could notice:
   it in its own module, `esuls._db.writing.utcnow`;
 - `from esuls.db_cli import *` gives the ten public names, not all of them.
 
-`aiosqlite` is not installed with esuls any more: nothing in it has used it since 0.6. A
-program that imports it must ask for it itself.
+`aiosqlite` is not installed with esuls any more: nothing in it has used it since 0.6. Nor
+is SQLAlchemy asked for with its `asyncio` extra, which brings `greenlet`. A program that
+uses them must ask for them itself.
 
 ## 0.32.0 — 2026-12-24
 

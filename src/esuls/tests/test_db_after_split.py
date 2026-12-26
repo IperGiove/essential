@@ -9,7 +9,7 @@ import sqlite3
 import threading
 import time
 import typing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, make_dataclass
 
 import pytest
 import sqlalchemy.exc as sa_exc
@@ -385,3 +385,116 @@ async def test_a_migration_may_copy_a_table_into_itself(tmp_path):
     db = AsyncDB(path, "rows", _Row)
     assert await db.count() == 100
     await db.close()
+
+
+# ─── tables that differ from the dataclass ───────────────────────────────
+
+@pytest.mark.parametrize("declared, kind, values", [
+    ("TEXT", int, [9, 10, 100]), ("TEXT", float, [9.5, 10.0, 1e300]), ("TEXT", bool, [True, False]),
+    ("INTEGER", str, ["9", "10", "x"]), ("REAL", int, [9, 10, 100]), ("", float, [0.1, 2.0]),
+    ("INTEGER", int, [9, -1, 2**62])])
+async def test_a_long_list_of_values_finds_what_a_short_one_does(tmp_path, declared, kind, values):
+    """Past 1000 values, numbers in a TEXT column were all "not in" the list:
+    `delete_many(n__not_in=...)` deleted them."""
+    row = make_dataclass("Row", [("id", int, field(metadata={"primary_key": True})), ("n", kind)])
+    path = tmp_path / "a.db"
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        conn.execute(f"CREATE TABLE rows (id INTEGER PRIMARY KEY, n {declared})")
+    db = AsyncDB(path, "rows", row)
+    await db.save_batch([row(i, v) for i, v in enumerate(values)])
+    more = [kind(i) for i in range(20_000, 21_500)] if kind is not bool else [True] * 1500
+    for some in (values, values[:1], more[:1]):
+        for op in ("n__in", "n__not_in"):
+            short = await db.count(**{op: some})
+            assert await db.count(**{op: some + more}) == (
+                short if kind is not bool else await db.count(**{op: some + more[:9]})), (op, some)
+    assert await db.delete_many(n__not_in=values + more) == 0
+    await db.close()
+
+
+async def test_names_in_another_case_are_the_same_names(tmp_path, caplog):
+    """A table made by hand: each start added its indexes once more, and its foreign key
+    was said to be missing."""
+    @dataclass
+    class Parent:
+        id: int = field(metadata={"primary_key": True})
+
+    @dataclass
+    class Child:
+        id: int = field(metadata={"primary_key": True})
+        email: str = field(default="", metadata={"unique": True})
+        pid: int | None = field(default=None, metadata={
+            "foreign_key": "parent.id", "on_delete": "CASCADE", "index": True})
+    path = tmp_path / "a.db"
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        conn.execute("CREATE TABLE Parent (ID INTEGER PRIMARY KEY)")
+        conn.execute("CREATE TABLE Child (ID INTEGER PRIMARY KEY, Email TEXT, "
+                     "PID INTEGER REFERENCES Parent(ID) ON DELETE CASCADE)")
+
+    def _indexes():
+        with contextlib.closing(sqlite3.connect(path)) as conn:
+            return conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'").fetchall()
+    for _ in range(3):
+        parents = AsyncDB(path, "parent", Parent)
+        db = AsyncDB(path, "child", Child, strict_schema=True)
+        await db.count()
+        assert len(_indexes()) == 2
+        await db.close()
+        await parents.close()
+
+
+async def test_two_index_names_that_differ_only_in_case(tmp_path):
+    """`idx_User_group_code` and `idx_user_group_code` are one name for SQLite: the second
+    table could not be used."""
+    @dataclass
+    class User:
+        id: int = field(metadata={"primary_key": True})
+        group_code: int = field(default=0, metadata={"index": True})
+
+    @dataclass
+    class Group:
+        id: int = field(metadata={"primary_key": True})
+        code: int = field(default=0, metadata={"index": True})
+    for first, second in ((("User", User), ("user_group", Group)),
+                          (("user_group", Group), ("User", User))):
+        path = tmp_path / f"{first[0]}.db"
+        for table, schema in (first, second):
+            async with AsyncDB(path, table, schema) as db:
+                await db.save(schema(1), skip_errors=False)
+                assert await db.count() == 1
+
+
+async def test_an_update_where_a_foreign_key_refers_to_a_primary_key_of_two_columns(tmp_path):
+    @dataclass
+    class Parent:
+        a: int = field(metadata={"primary_key": True})
+        b: int = field(metadata={"primary_key": True})
+        x: int = 0
+        u: int = field(default=0, metadata={"unique": True})
+    path = tmp_path / "a.db"
+    async with AsyncDB(path, "par", Parent) as db:
+        await db.save_batch([Parent(1, 1, u=7)], on_conflict=["a", "b"])
+    with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("CREATE TABLE ch (id INTEGER PRIMARY KEY, a INT, b INT, "
+                     "FOREIGN KEY (a, b) REFERENCES par ON UPDATE CASCADE)")
+        conn.execute("INSERT INTO ch VALUES (1, 1, 1)")
+    async with AsyncDB(path, "par", Parent) as db:
+        assert await db.update_many({"x": 5}, u=7) == 1
+        assert await db.update_many({"b": 2}, u=7) == 1
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("SELECT a, b FROM ch").fetchall() == [(1, 2)]
+
+
+async def test_a_table_with_a_generated_column_can_be_read(tmp_path):
+    @dataclass
+    class Row:
+        id: int = field(metadata={"primary_key": True})
+        a: int = 0
+        b: int | None = None
+    path = tmp_path / "a.db"
+    with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("CREATE TABLE rows (id INTEGER PRIMARY KEY, a INTEGER NOT NULL, "
+                     "b INTEGER GENERATED ALWAYS AS (a * 2) VIRTUAL)")
+        conn.execute("INSERT INTO rows (id, a) VALUES (1, 5)")
+    async with AsyncDB(path, "rows", Row) as db:
+        assert await db.find(b=10) == [Row(1, 5, 10)]

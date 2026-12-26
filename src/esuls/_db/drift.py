@@ -154,7 +154,7 @@ class _Drift(_Core[SchemaType]):
             if row[4]:
                 continue        # partial: it covers some of the rows
             indexed = conn.execute(text(f'PRAGMA index_info("{row[1]}")')).fetchall()
-            present.add((tuple(r[2] for r in indexed), bool(row[2])))
+            present.add((tuple(str(r[2]).lower() for r in indexed), bool(row[2])))
         taken = _index_owners(conn)
 
         skipped: list[str] = []
@@ -168,23 +168,23 @@ class _Drift(_Core[SchemaType]):
             if isinstance(constraint, UniqueConstraint) and len(constraint.columns):
                 wanted.append((None, [c.name for c in constraint.columns], True))
         for index, cols, unique in wanted:
-            if (tuple(cols), unique) in present:
+            if (tuple(c.lower() for c in cols), unique) in present:
                 continue
             name = str(index.name) if index is not None else (
                 f"uq_{self.table_name}_" + "_".join(cols))
-            if name in taken:
+            if name.lower() in taken:
                 # Another table's, or this table's on other columns (a column
                 # renamed by a migration keeps its index and the index its
                 # name): IF NOT EXISTS then made nothing, and said it had.
                 base = (_clash_free_name(index, self.table_name) if index is not None
                         else f"uq{len(self.table_name)}_{self.table_name}_" + "_".join(cols))
                 name, n = base, 1
-                while name in taken:
+                while name.lower() in taken:
                     n += 1
                     name = f"{base}_{n}"
                 if index is not None:
                     index.name = quoted_name(name, None)
-            taken[name] = self.table_name
+            taken[name.lower()] = self.table_name
             quoted = ", ".join(f'"{c}"' for c in cols)
 
             if unique:
@@ -321,25 +321,28 @@ class _Drift(_Core[SchemaType]):
             )
 
     def _drift_of_foreign_keys(self, conn: Connection) -> Iterator[str]:
-        live_fks = {
+        # By their names in lower case, as SQLite compares them.
+        live = {
+            (r[3].lower(), r[2].lower(), (r[4] or "").lower(), (r[6] or "NO ACTION").upper()):
             (r[3], r[2], r[4], (r[6] or "NO ACTION").upper())
             for r in conn.execute(
                 text(f'PRAGMA foreign_key_list("{self.table_name}")')).fetchall()
         }
-        declared_fks = set()
+        declared = {}
         for col in self._table.columns:
             for fk in col.foreign_keys:
                 target_table, _, target_col = fk.target_fullname.rpartition(".")
-                declared_fks.add(
-                    (col.name, target_table, target_col, (fk.ondelete or "NO ACTION").upper())
-                )
-        for col_name, target_table, target_col, on_delete in sorted(declared_fks - live_fks):
+                one = (col.name, target_table, target_col, (fk.ondelete or "NO ACTION").upper())
+                declared[tuple(part.lower() for part in one[:3]) + one[3:]] = one
+        for col_name, target_table, target_col, on_delete in (
+                declared[key] for key in sorted(declared.keys() - live.keys())):
             yield (
                 f"column {self.table_name}.{col_name}: foreign key to "
                 f"{target_table}.{target_col} (ON DELETE {on_delete}) declared but "
                 f"not in the table, so not enforced. {_REBUILD}."
             )
-        for col_name, target_table, target_col, on_delete in sorted(live_fks - declared_fks):
+        for col_name, target_table, target_col, on_delete in (
+                live[key] for key in sorted(live.keys() - declared.keys())):
             yield (
                 f"column {self.table_name}.{col_name}: the table has a foreign key "
                 f"to {target_table}.{target_col} (ON DELETE {on_delete}) the "

@@ -68,7 +68,7 @@ def _resolve_alias(tp: Any) -> Any:
     return tp
 
 
-_VALID_IDENTIFIER = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*$")
+_VALID_IDENTIFIER = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*\Z")
 
 
 def _validate_identifier(name: str) -> str:
