@@ -253,13 +253,13 @@ async def _run_checkpoint(file: _File) -> None:
     """
     key, lock = file.path, file.here().lock
     loop = asyncio.get_running_loop()
-    cancelled = False
+    opened, cancelled = file.opened, False
     try:
         async with lock:
             if file.opened.reader is None:
                 return                  # closed meanwhile, and `close()` checkpoints
             writer = lock.writer()
-            dbapi = writer.dbapi
+            dbapi, opened = writer.dbapi, writer.opened
             await _begin_immediate(lock, dbapi, loop.time() + _WRITE_LOCK_TIMEOUT)
             if _wal_salts_at(key, _CHECKPOINT_FRAMES) is None:
                 _rollback_quietly(dbapi)
@@ -271,12 +271,12 @@ async def _run_checkpoint(file: _File) -> None:
                     _rollback_quietly(dbapi)
                 raise
             cancelled = await _wait_out(fut)
-            writer.opened.checkpointed = fut.result()
+            opened.checkpointed = fut.result()
     except Exception as e:
         if _io_error(e):
             # SQLite fsyncs the WAL before a checkpoint: an I/O error there is
             # an fsync that failed, and was then seen by no esuls round.
-            file.fsync_failed = file.fsync_failed or e
+            file.distrust(opened, e)
             logger.error(f"checkpoint of {key} failed: {e}")
         else:
             logger.debug(f"background checkpoint of {key} skipped: {e}")

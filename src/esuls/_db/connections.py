@@ -1,6 +1,7 @@
 """A file's connections, the writers and the readers, with their PRAGMAs; and a
 transaction's BEGIN and ROLLBACK on the raw connection.
 """
+import asyncio
 import contextlib
 import re
 import sqlite3
@@ -105,12 +106,8 @@ class _Writer:
             proxied = engine.raw_connection()
         except sqlite3.Error as e:
             raise _wrap_db_error(e, None, None, self.dialect) from e
-        try:
-            self.dbapi = cast(_WriterConnection, proxied.dbapi_connection)
-            # The last connection to a file checkpoints it: `close()` may be on a loop.
-            self.dbapi.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
-        finally:
-            proxied.close()             # StaticPool keeps the connection open
+        self.dbapi = cast(_WriterConnection, proxied.dbapi_connection)
+        proxied.close()                 # StaticPool keeps the connection open
 
     def connect(self) -> Connection:
         return self.engine.connect()
@@ -137,11 +134,23 @@ class _Writer:
                 self.dbapi.set_authorizer(None)     # a migration's, which refuses it
                 self.dbapi.rollback()   # first: a cursor left open keeps the file locked
         with contextlib.suppress(sqlite3.Error):
+            # The last connection to a file moves its WAL into it as it is closed, and an
+            # event loop would stand still meanwhile. Set here, not when it is opened: a
+            # program that ends without `close()` would leave its rows in the -wal.
+            if _on_a_loop():
+                self.dbapi.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
             self.dbapi.close()
         with _db_state_guard:
             self.opened.writers.discard(self)
-            if not self.opened.writers:
-                self.opened.no_writers.notify_all()
+            self.opened.fewer_writers.notify_all()
+
+
+def _on_a_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
 
 
 def _writer_of(file: _File) -> _Writer:

@@ -118,7 +118,7 @@ class _Lifecycle(_Schema[SchemaType]):
                 await asyncio.wait((rounds.task,))
             rounds.thread.stop()
             _forget_moves(file)
-            lock.close()
+            lock.leave_to_the_next()    # `_dispose` closes it, in its thread
             here.drop_read_conn()
             was = file.shut()
             if was.reader is not None and await self._dispose(was, was.reader):

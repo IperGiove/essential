@@ -40,7 +40,7 @@ async def test_close_leaves_nothing_of_what_was_true_of_the_open_file(tmp_path):
     now, new = db._file.opened, db_cli._Opened(db._file.path)
     assert now is not was and was.wal_fd.fd is None
     for name in db_cli._Opened.__slots__:
-        if name not in ("wal_fd", "wal_sync", "no_writers"):
+        if name not in ("wal_fd", "wal_sync", "fewer_writers"):
             assert getattr(now, name) == getattr(new, name), name
     assert now.wal_fd.fd is None and now.wal_sync.thread is None
     assert await db.save(_Row(id="2"), skip_errors=False) and await db.count() == 2

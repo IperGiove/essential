@@ -2,6 +2,7 @@
 """
 import asyncio
 import contextlib
+import errno
 import functools
 import math
 import os
@@ -114,7 +115,10 @@ def _fsync_wal(opened: _Opened, sync_dir: bool) -> None:
         if kept.begun == begun:
             fd = kept.keep(path + "-wal")
             if fd is None:
-                return  # no WAL: a checkpoint moved everything into the file, and synced it
+                if opened.shut:
+                    return              # `close()` moved everything into the file, and synced it
+                # SQLite leaves it there while a connection is open.
+                raise FileNotFoundError(errno.ENOENT, "deleted by another program", path + "-wal")
             kept.begun += 1             # not before: opening it may have failed
             try:
                 _sync_fd(fd)

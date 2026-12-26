@@ -38,7 +38,8 @@ class _Opened:
     clear, and a thread at its last steps writes where nobody reads any more.
     """
     __slots__ = (
-        "path", "shut", "reader", "marker", "synchronous", "writers", "no_writers", "spare",
+        "path", "shut", "reader", "marker", "synchronous", "writers", "fewer_writers",
+        "spare",
         "ready", "in_wal", "moves",
         "dates_checked", "dates_looks", "dates_tasks",
         "wal_fd", "wal_sync", "flushing", "disk_fast", "off_loop_until",
@@ -57,7 +58,7 @@ class _Opened:
         # ended loop has left, for the next that needs one: opening it costs as much
         # as `asyncio.run(db.save(x))` does.
         self.writers: set[_Writer] = set()
-        self.no_writers = threading.Condition(_db_state_guard)
+        self.fewer_writers = threading.Condition(_db_state_guard)
         self.spare: list[_Writer] = []
         # The `AsyncDB._db_key` whose table has been made and checked.
         self.ready: set[tuple] = set()
@@ -221,7 +222,8 @@ class _File:
 
     def let_go_in_other_loops(self, loop: asyncio.AbstractEventLoop, was: _Opened) -> None:
         """In a thread, while `loop` closes the file: close what the others keep of it,
-        and wait for those that are writing."""
+        and wait for those that are writing. Then the writers nobody has: the last one
+        closed moves the WAL into the file, and here no loop waits for it."""
         deadline = monotonic() + _WRITE_LOCK_TIMEOUT
         while True:
             _forget_closed_loops()
@@ -232,16 +234,16 @@ class _File:
             for there in others:
                 if there is not None and not there.close_if_shut():
                     busy = True
-            with was.no_writers:
-                while was.spare:
-                    was.spare.pop().close()
-                if not was.writers and not busy:
-                    return
+            with was.fewer_writers:
+                if was.writers.issubset(was.spare) and not busy:
+                    break
                 # A loop closed or stopped in the middle of a write wakes nobody.
-                was.no_writers.wait(0.1)
+                was.fewer_writers.wait(0.1)
             if monotonic() > deadline:
                 logger.warning(f"{self.path} closed, but another event loop still writes to it")
-                return
+                break
+        while was.spare:                # it gets no more: the file is shut
+            was.spare.pop().close()
 
     def keep(self) -> None:
         """Open: it stays, though no AsyncDB may be left to close it."""

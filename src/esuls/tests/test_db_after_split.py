@@ -6,6 +6,8 @@ import errno
 import inspect
 import os
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 import typing
@@ -332,6 +334,95 @@ async def test_a_commit_of_a_file_closed_meanwhile_leaves_no_descriptor(tmp_path
     db_cli._drop_wal_fd(was)
     was.reader.dispose()
     await db.close()
+
+
+# ─── what is written ends in the file ────────────────────────────────────
+
+def _rows_in(path) -> list[int]:
+    with contextlib.closing(sqlite3.connect(path)) as conn:
+        return [n for n, in conn.execute("SELECT n FROM rows ORDER BY n")]
+
+
+async def _save(path, *numbers, synchronous="NORMAL"):
+    db = AsyncDB(path, "rows", _Row, synchronous=synchronous)
+    for n in numbers:
+        await db.save(_Row(name=str(n), n=n), skip_errors=False)
+    return db
+
+
+def test_a_program_that_ends_without_close_leaves_its_rows_in_the_file(tmp_path):
+    """And not in the -wal alone, where a copy of the file did not have them."""
+    code = """if True:
+        import asyncio, sys
+        from dataclasses import dataclass, field
+        from esuls.db_cli import AsyncDB
+        @dataclass
+        class Row:
+            n: int = field(metadata={"primary_key": True})
+        async def save(*numbers):
+            db = AsyncDB(sys.argv[1], "rows", Row)
+            for n in numbers:
+                await db.save(Row(n))
+        asyncio.run(save(1, 2))
+        asyncio.run(save(3))
+    """
+    subprocess.run([sys.executable, "-c", code, str(tmp_path / "a.db")], check=True)
+    assert os.listdir(tmp_path) == ["a.db"]
+    assert _rows_in(tmp_path / "a.db") == [1, 2, 3]
+
+
+@pytest.mark.parametrize("other", [None, "idle", "writing"])
+async def test_close_saves_what_was_in_a_wal_that_was_deleted(tmp_path, other):
+    """By another program. The connections still have it open, and the last one that is
+    closed, not on an event loop, moves it into the file."""
+    path = tmp_path / "a.db"
+    db = await _save(path, 1)
+    there, writes = asyncio.new_event_loop(), asyncio.Event()
+
+    async def _write():
+        async with db.transaction() as conn:
+            await db.save(_Row(name="2", n=2), conn=conn, skip_errors=False)
+            here.call_soon_threadsafe(writes.set)
+            await asyncio.sleep(0.2 if other == "writing" else 0)
+    here = asyncio.get_running_loop()
+    if other:
+        writing = asyncio.create_task(asyncio.to_thread(there.run_until_complete, _write()))
+        await (writes.wait() if other == "writing" else writing)
+    os.unlink(f"{path}-wal")
+    await db.close()
+    if other:
+        await writing
+    there.close()
+    assert _rows_in(path) == ([1, 2] if other else [1])
+
+
+async def test_a_wal_that_was_deleted_confirms_nothing(tmp_path):
+    """It was taken for one that `close()` had emptied: told True with no fsync."""
+    path = tmp_path / "a.db"
+    db = await _save(path, 1, synchronous="FULL")
+    os.unlink(f"{path}-wal")
+    with pytest.raises(sa_exc.OperationalError, match="not confirmed on disk"):
+        await db.save(_Row(name="2", n=2), skip_errors=False)
+    await db.close()
+    await db.save(_Row(name="3", n=3), skip_errors=False)
+    await db.close()
+    assert _rows_in(path) == [1, 2, 3]
+
+
+async def test_an_io_error_of_a_file_closed_since_does_not_distrust_the_next(db, monkeypatch):
+    def fail(key, dbapi, lock):
+        db._file.trust(db._file.shut())         # `close()`, in another loop
+        lock.hand_over()
+        error = sqlite3.OperationalError("disk I/O error")
+        error.sqlite_errorcode = sqlite3.SQLITE_IOERR_FSYNC
+        raise error
+    monkeypatch.setattr(db_cli, "_checkpoint_and_end", fail)
+    monkeypatch.setattr(db_cli, "_wal_salts_at", lambda *_: b"")
+    await db.save(_Row(name="a"), skip_errors=False)
+    reader = db._file.opened.reader
+    await db_cli._run_checkpoint(db._file)
+    assert db._file.fsync_failed is None
+    reader.dispose()
 
 
 # ─── what `conn.execute()` gives, in a block that writes ─────────────────

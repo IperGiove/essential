@@ -308,11 +308,13 @@ print(await db.list_migrations())
   time the WAL reaches 4000 pages (~16 MB). Writers, of this and every other
   process, wait while one runs (~10-30 ms); reads and the event loop do not.
   Nobody writing meanwhile is what lets the WAL start over: it stays about
-  that long however many processes write, unless a read transaction is left
-  open. `close()` runs its final checkpoint in a thread too.
+  that long however many processes write, unless some read is always under way:
+  one left open, or short ones that overlap without a pause. `close()` runs its
+  final checkpoint in a thread too.
 - Under `"NORMAL"` the WAL is also fsynced every 1000 pages, in a thread and
   with nobody waiting. A power cut undoes what was committed after the last
-  fsync: under full load a few hundred small transactions, with little to write
+  fsync: under full load up to a thousand or two `save()`s (5,000 measured from 64
+  tasks at once, and more if the disk's fsync is slow), with little to write
   whatever Linux had not flushed by itself yet (~30 s by default). A process
   that dies, `kill -9` included, loses nothing in either mode. Copying a
   database in use means copying its `-wal` too, or using SQLite's backup.
@@ -368,7 +370,8 @@ print(await db.list_migrations())
   left) fails that write's confirmation only.
 - Inside `transaction()`: SQL that ends the transaction (`COMMIT`, `END`,
   `ROLLBACK`) is refused, as the block commits when it ends; `conn.commit()`
-  ends it early. A write without `conn=`, a nested `transaction()` or
+  ends it early (under `synchronous="FULL"` what it commits is known to be on disk
+  when the block ends without an error, not before). A write without `conn=`, a nested `transaction()` or
   `close()` of the file's last AsyncDB, from the block or a task it started
   (`gather`, `create_task`), raises instead of waiting for the block forever.
 - `db_path` is a file name: `~` is expanded, `?`, `%` and `#` are part of the
