@@ -19,7 +19,14 @@ jobs:
       # --all-extras installs every optional feature (config/http/scraping/pdf/
       # icons) so the whole suite has its deps; --group dev pulls the PEP 735
       # test tooling (pytest et al.), which is no longer shipped as an extra.
-      # Without it the tests with a real browser are skipped, and with them the
-      # Playwright examples of docs/requests.md.
-      - run: uv run --all-extras --group dev playwright install --with-deps chromium
       - run: uv run --all-extras --group dev pytest -q
+  # The tests with a real browser, that `test` skips, and with them the Playwright
+  # examples of docs/requests.md. On 24.04: the Playwright of uv.lock has no Chromium
+  # for the Ubuntu of `ubuntu-latest`.
+  browser:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv run --all-extras --group dev playwright install --with-deps chromium
+      - run: uv run --all-extras --group dev pytest -q -rs src/esuls/tests/test_request_*.py
