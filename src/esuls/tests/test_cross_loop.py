@@ -132,7 +132,7 @@ def test_request_cross_loop_domain_client():
     pooled = []
 
     async def one_call():
-        with _domain_client(_req_loop_state(), "https://example.com", CookieJar()) as client:
+        async with _domain_client(_req_loop_state(), "https://example.com", CookieJar()) as (client, _):
             await asyncio.sleep(0)
             return client._transport  # with the connections; the rest is of the call
 
@@ -185,7 +185,7 @@ def test_request_make_request_cross_loop():
     async def burst():
         with patch(
             "esuls.request_cli._httpx._domain_client",
-            return_value=nullcontext(make_mock()),
+            return_value=nullcontext((make_mock(), None)),
         ):
             results = await asyncio.gather(*[
                 make_request(

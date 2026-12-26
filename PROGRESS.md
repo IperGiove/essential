@@ -12,6 +12,8 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
   `make_request` 3% and `AsyncRequest` 9% slower per call than before the owner; socks5 proxies with httpx (no `socksio`
   in the extras, a socket left open, httpcore's debug log shows the password); a proxy of the environment that is
   written wrong: the errors show its password.
+- httpcore 1.0.9, https without a proxy and `http2=True`: of the calls that share a connection being made, one that is
+  cancelled or out of time makes the pool forget it, and no closing closes it. httpx alone does it too; as in 0.34.0.
 - Audit, `download_icon.py` (no tests today): downloads up to 100 MB before its 10 MB limit; a name with `../` from the
   URL; image checks on the event loop.
 - Audit, `probe/`: no time limit for a whole response; checks one after another, each with new connections.

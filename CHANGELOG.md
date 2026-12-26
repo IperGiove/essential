@@ -8,6 +8,10 @@
   close every connection there is: they left open, until the end of its call,
   one through a proxy that had failed, and one that a call had opened after an
   earlier closing.
+- Calls at once, more than the 20 connections, through a proxy whose TLS
+  handshakes fail: some waited `timeout_request` for a connection that nobody
+  would give them. They go on with a new client. And one handshake that fails
+  does not cost the others their connections any more: ten do.
 - No error and no line of our log shows the password of the `proxy=` you pass.
   `Client("cffi")` failed for a space or an `@` in it, and the error showed the
   whole URL; that of `make_request` and `AsyncRequest` did for a proxy that

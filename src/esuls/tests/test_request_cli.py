@@ -170,7 +170,7 @@ async def test_make_request_success():
 
     with patch(
         "esuls.request_cli._httpx._domain_client",
-        return_value=nullcontext(mock_client),
+        return_value=nullcontext((mock_client, None)),
     ):
         resp = await make_request("https://example.com", method="GET")
 
@@ -186,7 +186,7 @@ async def test_make_request_retry_on_error():
 
     with patch(
         "esuls.request_cli._httpx._domain_client",
-        return_value=nullcontext(mock_client),
+        return_value=nullcontext((mock_client, None)),
     ):
         resp = await make_request(
             "https://example.com",
@@ -208,7 +208,7 @@ async def test_make_request_force_response():
 
     with patch(
         "esuls.request_cli._httpx._domain_client",
-        return_value=nullcontext(mock_client),
+        return_value=nullcontext((mock_client, None)),
     ):
         resp = await make_request(
             "https://example.com",
@@ -231,7 +231,7 @@ async def test_make_request_no_retry_status():
 
     with patch(
         "esuls.request_cli._httpx._domain_client",
-        return_value=nullcontext(mock_client),
+        return_value=nullcontext((mock_client, None)),
     ):
         resp = await make_request(
             "https://example.com",

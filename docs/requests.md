@@ -537,8 +537,16 @@ asyncio.run(main())
 
 ## Upgrading from 0.34
 
-Only `make_request_playwright` and `Client("playwright")`: tf-playwright-stealth
-is gone. Uninstall it if nothing else of yours uses it.
+Every client but Playwright:
+
+| Before | Now | For the old behaviour |
+|---|---|---|
+| `close_shared_client`, `close_domain_client` and the end of an `AsyncRequest` left open, until the end of its call, a connection through a proxy that had failed, or opened after an earlier closing | They close them all | |
+| Through a proxy whose TLS handshakes failed, calls beyond the 20 connections waited `timeout_request` for one that never came | They go on with a new client, and it does not count as an attempt | |
+| One such failure closed, at the end of the calls in progress, the good connections of that client too | Ten do | |
+
+`make_request_playwright` and `Client("playwright")`: tf-playwright-stealth is
+gone. Uninstall it if nothing else of yours uses it.
 
 | Before | Now | For the old behaviour |
 |---|---|---|
