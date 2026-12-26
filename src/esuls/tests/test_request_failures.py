@@ -16,7 +16,7 @@ from esuls.request_cli import (
     AsyncRequest, close_shared_client, make_request, make_request_cffi, make_request_playwright,
 )
 from esuls.request_cli._state import _req_loop_state
-from esuls.tests._server import DROP
+from esuls.tests._server import DRIP, DROP
 
 
 async def _async_request(url, **kwargs):
@@ -49,7 +49,7 @@ async def chromium(request):
 
     from esuls.request_cli._playwright import _get_playwright_browser
     try:
-        await _get_playwright_browser()
+        await _get_playwright_browser(_req_loop_state())
     except Error as e:
         if "Executable doesn't exist" not in str(e):
             raise
@@ -201,6 +201,19 @@ async def test_everything_is_closed_during_the_call(client, server, during_the_w
         assert (await call).status_code == 200
 
 
+@clients(make_request, make_request_cffi)
+async def test_a_call_that_waits_for_a_place_when_everything_is_closed(client, server):
+    """httpx makes 20 requests at a time for a domain, curl_cffi 10: the place
+    the others wait for is never freed in a client that has been closed."""
+    server.answers = [DRIP]
+    calls = [asyncio.create_task(client(server.url, max_attempt=1)) for _ in range(25)]
+    async with asyncio.timeout(5):
+        while len(server.seen) < (20 if client is make_request else 10):
+            await asyncio.sleep(0.01)
+        await close_shared_client()
+        assert await asyncio.gather(*calls) == [None] * 25
+
+
 @pytest.mark.parametrize("client, module", [(make_request_cffi, "curl_cffi"), (_playwright, "playwright.async_api"),
                                             (_playwright, "playwright_stealth")])
 async def test_a_missing_extra_says_what_to_install(client, module, server):
@@ -212,10 +225,10 @@ async def test_a_missing_extra_says_what_to_install(client, module, server):
 @pytest.mark.parametrize("dead", ["browser", "driver"])
 async def test_a_crash_is_not_a_failure_of_the_page(dead, server, chromium):
     """Playwright has no type for the error of a driver that has died."""
-    state = _req_loop_state()
+    chromium = _req_loop_state().chromium
     if dead == "driver":
-        state["playwright_instance"]._impl_obj._connection._transport._proc.kill()
+        chromium.driver.result()._impl_obj._connection._transport._proc.kill()
     else:
-        session = await state["playwright_browser"].new_browser_cdp_session()
+        session = await chromium.browser.new_browser_cdp_session()
         asyncio.ensure_future(session.send("Browser.crash")).add_done_callback(lambda crash: crash.exception())
     assert (await _playwright(server.url, **AGAIN)).status_code == 200

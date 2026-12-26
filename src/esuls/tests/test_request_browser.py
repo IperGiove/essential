@@ -9,7 +9,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import pytest_asyncio
 
-from esuls.request_cli import _playwright, _state, close_shared_client, make_request_playwright
+from esuls.request_cli import _playwright, close_shared_client, make_request_playwright
+from esuls.request_cli._state import _req_loop_state
 
 forever = asyncio.Event  # its wait() never ends
 
@@ -84,11 +85,10 @@ async def browsers(monkeypatch, driver):
 
     driver.chromium.launch = launch
     monkeypatch.setattr(_playwright, "_ANSWER_SECONDS", 0.05)
-    monkeypatch.setattr(_playwright, "_CLOSE_SECONDS", 0.05)
-    monkeypatch.setattr(_state, "_CLOSE_SECONDS", 0.3)
+    monkeypatch.setattr(_playwright, "_CLOSE_SECONDS", 0.3)
     with (patch("playwright.async_api.async_playwright", lambda: MagicMock(start=AsyncMock(return_value=driver))),
           patch("playwright_stealth.stealth_async", AsyncMock())):
-        await _playwright._get_playwright_browser()
+        await _playwright._get_playwright_browser(_req_loop_state())
         yield launched
         async with asyncio.timeout(5):
             await close_shared_client()
@@ -281,3 +281,66 @@ async def test_closing_a_browser_that_hangs_ends(browsers, driver):
     async with asyncio.timeout(2):
         await close_shared_client()
     driver.stop.assert_awaited_once()
+
+
+@pytest.mark.parametrize("hangs", [True, False], ids=["hangs", "fails"])
+async def test_calls_that_give_up_leave_no_launch_behind(browsers, driver, hangs):
+    """They all wait for the same launch, and closing does not wait for it."""
+    await close_shared_client()
+    driver.stop.reset_mock()
+    launches = []
+
+    async def launch(**_):
+        launches.append(1)
+        await (forever().wait() if hangs else asyncio.sleep(0.2))
+        raise OSError("launch failed")
+
+    driver.chromium.launch = launch
+    assert await asyncio.gather(*[ask(total_timeout=0.03) for _ in range(5)]) == [None] * 5
+    async with asyncio.timeout(0.15):
+        await close_shared_client()
+    assert len(launches) == driver.stop.await_count == 1
+    assert asyncio.all_tasks() == {asyncio.current_task()}
+
+
+async def test_a_launch_that_fails_fails_for_all_who_wait(browsers, driver):
+    """Each attempt of theirs is one launch, not one each."""
+    await close_shared_client()
+    driver.stop.reset_mock()
+    launches = []
+
+    async def launch(**_):
+        launches.append(1)
+        await asyncio.sleep(0.01)
+        raise OSError("launch failed")
+
+    driver.chromium.launch = launch
+    assert await asyncio.gather(*[ask(max_attempt=2) for _ in range(5)]) == [None] * 5
+    assert len(launches) == driver.stop.await_count == 2
+
+
+async def test_a_call_that_waits_for_the_launch_when_everything_is_closed(browsers, driver):
+    """That launch is over; the next attempt has another."""
+    await close_shared_client()
+    launch, launching = driver.chromium.launch, asyncio.Event()
+
+    async def stuck(**_):
+        driver.chromium.launch = launch
+        launching.set()
+        await forever().wait()
+
+    driver.chromium.launch = stuck
+    call = asyncio.create_task(ask())
+    await launching.wait()
+    async with asyncio.timeout(1):
+        await close_shared_client()
+        assert await call == 200
+
+
+async def test_a_closing_cut_short_still_stops_the_driver(browsers, driver):
+    """The caller has a time limit, shorter than that of a browser that hangs."""
+    browsers[0].close = forever().wait
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.05):
+            await close_shared_client()
+    await until(lambda: driver.stop.await_count == 1)

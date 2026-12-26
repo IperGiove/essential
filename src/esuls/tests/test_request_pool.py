@@ -5,7 +5,9 @@ import asyncio
 
 import pytest
 
-from esuls.request_cli import _httpx, close_domain_client, close_shared_client, make_request, make_request_cffi
+from esuls.request_cli import (
+    AsyncRequest, _httpx, close_domain_client, close_shared_client, make_request, make_request_cffi,
+)
 from esuls.request_cli._state import _req_loop_state
 
 
@@ -19,7 +21,7 @@ def limits(monkeypatch):
 
 def pooled():
     """The domains that have a client, from the least recently used."""
-    return [key.removesuffix(":h2:v") + "/" for key in _req_loop_state()["domain_clients"]]
+    return [key.removesuffix(":h2:v") + "/" for key in _req_loop_state().domain_clients]
 
 
 async def open_connections(server, expected):
@@ -102,7 +104,7 @@ async def test_kept_cookies_outlive_the_client(server, limits):
 async def test_a_client_that_fails_to_close_does_not_fail_the_call(server, limits):
     limits(clients=1)
     await make_request(server.url)
-    [entry] = _req_loop_state()["domain_clients"].values()
+    [entry] = _req_loop_state().domain_clients.values()
     close = entry.client.aclose
 
     async def broken_close():
@@ -162,7 +164,7 @@ async def test_a_client_that_fails_to_close_does_not_leave_the_others_open(serve
     urls = [server.url, await server.listen(), await server.listen()]
     for url in urls:
         await make_request(url)
-    first = next(iter(_req_loop_state()["domain_clients"].values()))
+    first = next(iter(_req_loop_state().domain_clients.values()))
     close = first.client.aclose
 
     async def broken_close():
@@ -172,4 +174,25 @@ async def test_a_client_that_fails_to_close_does_not_leave_the_others_open(serve
     first.client.aclose = broken_close
     await close_shared_client()
     assert pooled() == []
+    assert await open_connections(server, 0) == 0
+
+
+@pytest.mark.parametrize("who", ["close_shared_client", "a call that closes the idle ones", "AsyncRequest"])
+async def test_a_closing_that_is_cancelled_gets_to_the_end(server, limits, who):
+    """Whoever asked for it leaves at its first wait, as at the end of a time
+    limit; nobody else has those clients any more."""
+    urls = [server.url, *[await server.listen() for _ in range(9)]]
+    another = await server.listen()
+    session = AsyncRequest()
+    for url in urls:
+        assert await (session.request(url) if who == "AsyncRequest" else make_request(url))
+    limits(clients=1)
+    closing = asyncio.create_task(
+        close_shared_client() if who == "close_shared_client"
+        else session.__aexit__(None, None, None) if who == "AsyncRequest"
+        else make_request(another))
+    await asyncio.sleep(0)
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
     assert await open_connections(server, 0) == 0

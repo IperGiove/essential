@@ -253,15 +253,15 @@ async def test_close_shared_client():
     mock_client = AsyncMock()
     mock_client.is_closed = False
 
-    state = _req_loop_state()
-    state["domain_clients"]["https://a.com:h2:nv"] = _PooledClient(mock_client)
+    pool = _req_loop_state().domain_clients
+    pool["https://a.com:h2:nv"] = _PooledClient(mock_client)
     try:
         await close_shared_client()
         mock_client.aclose.assert_awaited_once()
-        assert "https://a.com:h2:nv" not in state["domain_clients"]
+        assert "https://a.com:h2:nv" not in pool
     finally:
         # Defensive: ensure no leak even if assertion fails
-        state["domain_clients"].pop("https://a.com:h2:nv", None)
+        pool.pop("https://a.com:h2:nv", None)
     print("  [PASS] close_shared_client")
 
 
@@ -365,9 +365,9 @@ async def test_async_request_proxy_uses_one_shot_client():
 
     def fake_constructor(*args, **kwargs):
         constructed.append(kwargs)
-        # First call: persistent client (no proxy kwarg)
-        # Second call: one-shot client (proxy kwarg present)
-        return one_shot_client if "proxy" in kwargs else persistent_client
+        # First call: persistent client (no proxy)
+        # Second call: one-shot client (with a proxy)
+        return one_shot_client if kwargs["proxy"] else persistent_client
 
     with patch(
         "esuls.request_cli._httpx.httpx.AsyncClient",
@@ -395,8 +395,8 @@ async def test_async_request_proxy_uses_one_shot_client():
 
     # Two AsyncClient instances were constructed
     assert len(constructed) == 2, constructed
-    assert "proxy" not in constructed[0]
-    assert constructed[1].get("proxy") == "http://proxy:8080"
+    assert constructed[0]["proxy"] is None
+    assert constructed[1]["proxy"] == "http://proxy:8080"
     print("  [PASS] AsyncRequest with proxy creates and closes a one-shot client")
 
 
@@ -490,25 +490,24 @@ async def test_playwright_browser_refresh_on_dead_process():
     Pre-fix: `_get_playwright_browser` returned the dead handle forever,
     poisoning every subsequent call.
     """
-    # Inject a "dead" browser into the per-loop state.
-    state = _req_loop_state()
+    owner = _req_loop_state()
     dead_browser = MagicMock()
-    dead_browser.is_connected = MagicMock(return_value=False)
+    dead_browser.is_connected = MagicMock(return_value=True)
     dead_browser.close = AsyncMock()
     dead_instance = MagicMock()
     dead_instance.stop = AsyncMock()
+    dead_instance.chromium.launch = AsyncMock(return_value=dead_browser)
 
     fresh_browser = MagicMock()
     fresh_browser.is_connected = MagicMock(return_value=True)
+    fresh_browser.close = AsyncMock()
     fresh_instance = MagicMock()
+    fresh_instance.stop = AsyncMock()
     fresh_instance.chromium.launch = AsyncMock(return_value=fresh_browser)
-
-    state["playwright_browser"] = dead_browser
-    state["playwright_instance"] = dead_instance
 
     # Patch the playwright import so we don't need a real browser binary.
     fake_pw = MagicMock()
-    fake_pw.start = AsyncMock(return_value=fresh_instance)
+    fake_pw.start = AsyncMock(side_effect=[dead_instance, fresh_instance])
     fake_pw_factory = MagicMock(return_value=fake_pw)
 
     fake_module = MagicMock()
@@ -519,17 +518,19 @@ async def test_playwright_browser_refresh_on_dead_process():
             "sys.modules",
             {"playwright.async_api": fake_module},
         ):
-            result = await _get_playwright_browser()
+            assert await _get_playwright_browser(owner) is dead_browser
+            dead_browser.is_connected.return_value = False  # the process dies
+            result = await _get_playwright_browser(owner)
+            if owner.background:
+                await asyncio.wait(owner.background)
 
         # Dead browser was closed and a fresh one was launched.
         dead_browser.close.assert_awaited_once()
         dead_instance.stop.assert_awaited_once()
         assert result is fresh_browser, "should return the freshly launched browser"
-        assert state["playwright_browser"] is fresh_browser
+        assert owner.chromium.browser is fresh_browser
     finally:
-        # Reset state so other tests aren't affected.
-        state["playwright_browser"] = None
-        state["playwright_instance"] = None
+        await close_shared_client()
     print("  [PASS] _get_playwright_browser refreshes the dead browser")
 
 

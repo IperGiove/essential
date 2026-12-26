@@ -1,8 +1,9 @@
 """HTTP request utilities with connection pooling, retry logic, and browser impersonation.
 
 One module per client: `_httpx`, `_cffi` and `_playwright`. What they share is
-in `_response` (Response, types), `_retry` and `_state` (resources of each
-event loop). Import from here: the modules inside are private.
+in `_response` (Response, types), `_retry` and `_state` (who owns the clients
+and the browser, and closes them). Import from here: the modules inside are
+private.
 """
 # curl_cffi, fake_useragent and playwright_stealth are the heavy, OPTIONAL
 # transports (browser TLS impersonation / JS rendering). They are imported

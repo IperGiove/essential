@@ -132,7 +132,7 @@ def test_request_cross_loop_domain_client():
     pooled = []
 
     async def one_call():
-        async with _domain_client("https://example.com", CookieJar()) as client:
+        with _domain_client(_req_loop_state(), "https://example.com", CookieJar()) as client:
             await asyncio.sleep(0)
             return client._transport  # with the connections; the rest is of the call
 
@@ -140,7 +140,7 @@ def test_request_cross_loop_domain_client():
         transports = await asyncio.gather(*[one_call() for _ in range(8)])
         # One client for all of them, and not that of a previous loop (which
         # had already closed it via close_shared_client).
-        [entry] = _req_loop_state()["domain_clients"].values()
+        [entry] = _req_loop_state().domain_clients.values()
         assert all(transport is entry.client._transport for transport in transports)
         assert entry not in pooled and not entry.client.is_closed
         pooled.append(entry)
@@ -213,7 +213,7 @@ def test_request_per_loop_state_isolated():
     asyncio.run(capture())
     asyncio.run(capture())
     assert seen_states[0] != seen_states[1], (
-        "two loops returned the same per-loop state dict — registry is broken"
+        "two loops returned the same owner — registry is broken"
     )
     print("✓ request_cli per-loop state is isolated between loops")
 
@@ -232,7 +232,7 @@ def test_request_per_loop_state_gced():
     del captured["loop"]
     gc.collect()
     assert loop_ref() is None, (
-        "loop object leaked — _req_state_by_loop kept a strong reference"
+        "loop object leaked — _owner_by_loop kept a strong reference"
     )
     print("✓ request_cli per-loop state is GC'd when the loop dies")
 

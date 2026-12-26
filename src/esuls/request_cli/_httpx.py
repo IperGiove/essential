@@ -1,12 +1,13 @@
 """The httpx client: `make_request` and `AsyncRequest`."""
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
-from http.cookiejar import CookieJar
-from typing import Union, Optional, Dict, Any, AsyncContextManager
+from http.cookiejar import Cookie, CookieJar
+from typing import TYPE_CHECKING, Union, Optional, Dict, Any, AsyncContextManager
+import asyncio
 import copy
 import json
 import ssl
@@ -27,8 +28,11 @@ from ._response import (
     _decode,
 )
 from ._retry import _DEFAULT_TOTAL_TIMEOUT, _with_retry
-from ._state import _AsciiCookieJar, _close_all, _req_loop_state
+from ._state import _Owner, _req_loop_state
 from ._url import _can_be_requested, _extract_domain, _with_params
+
+if TYPE_CHECKING:
+    from fake_useragent import UserAgent
 
 # Errors that no new attempt can solve: a redirect to "ftp://" or in a loop, a
 # URL that `_can_be_requested` lets through and httpx does not, a redirect to
@@ -117,9 +121,17 @@ def _create_insecure_ssl_context() -> ssl.SSLContext:
     return ctx
 
 
+class _AsciiCookieJar(CookieJar):
+    """httpx raises an error when it has to send back any other cookie."""
+
+    def set_cookie(self, cookie: Cookie) -> None:
+        if f"{cookie.name}{cookie.value}".isascii():
+            super().set_cookie(cookie)
+
+
 @dataclass
 class _PooledClient:
-    """The client of a domain, and what tells whether it can be closed."""
+    """A client of an owner, and what tells whether it can be closed."""
     client: httpx.AsyncClient
     calls: int = 0          # in progress, the waits between attempts included
     last_used: float = 0.0
@@ -137,71 +149,80 @@ def _with_cookies(client: httpx.AsyncClient, jar: CookieJar) -> httpx.AsyncClien
     return client
 
 
-@asynccontextmanager
-async def _domain_client(
-    url: str,
+@contextmanager
+def _domain_client(
+    owner: _Owner,
+    domain: str,
     jar: CookieJar,
     http2: bool = True,
     verify_ssl: bool = True,
-) -> AsyncIterator[httpx.AsyncClient]:
-    """The pooled HTTP client of a domain, for one call, with `jar` for cookies.
+) -> Iterator[httpx.AsyncClient]:
+    """The HTTP client of `owner` for a domain, for one call, with `jar` for
+    cookies. It is not closed until the call leaves the context.
 
-    The pool is keyed by (domain, http2, verify_ssl) per running event loop,
-    so callers that opt out of TLS verification get a separate client from
-    the secure default — and clients from a previous (dead) loop are never
-    reused. The client is not closed until the call leaves the context.
+    There is one for each (domain, http2, verify_ssl), so callers that opt out
+    of TLS verification get a separate client from the secure default.
 
     `verify_ssl` defaults to True (full cert + hostname verification). Pass
     False explicitly for scraping targets with malformed certs; see
     `_create_insecure_ssl_context` for the security trade-off.
     """
-    pool: Dict[str, _PooledClient] = _req_loop_state()["domain_clients"]
-    cache_key = f"{_extract_domain(url)}:{'h2' if http2 else 'h1'}:{'v' if verify_ssl else 'nv'}"
-    # No lock: there is no await between the look at the pool and `calls`.
-    pooled = pool.get(cache_key)
-    if pooled is None or pooled.client.is_closed:
-        verify: ssl.SSLContext = (
-            _create_secure_ssl_context() if verify_ssl
-            else _create_insecure_ssl_context()
-        )
-        pooled = pool[cache_key] = _PooledClient(httpx.AsyncClient(
-            verify=verify,
+    pool = owner.domain_clients
+    key = f"{domain}:{'h2' if http2 else 'h1'}:{'v' if verify_ssl else 'nv'}"
+    pooled = pool.get(key)
+    if pooled is None:
+        pooled = pool[key] = _PooledClient(httpx.AsyncClient(
+            verify=(_create_secure_ssl_context() if verify_ssl
+                    else _create_insecure_ssl_context()),
             timeout=60,
             follow_redirects=True,
             http2=http2,
             limits=_LIMITS,
+            proxy=owner.proxy,
         ))
     client = _with_cookies(pooled.client, jar)
     pooled.calls += 1
+    _close_idle_clients(owner)
     try:
-        await _close_idle_clients(pool)
         yield client
     finally:
         pooled.calls -= 1
         pooled.last_used = time.monotonic()
-        if pool.get(cache_key) is pooled:
-            pool[cache_key] = pool.pop(cache_key)  # last: the pool goes by last use
+        if pool.get(key) is pooled:
+            pool[key] = pool.pop(key)  # last: the pool goes by last use
         elif not pooled.calls:
             # Taken out and closed during the call: an attempt made after that
             # has opened a connection again, and nobody else would close it.
-            await _close_all([client.aclose()])
+            # Not `pooled.client`: httpx does nothing the second time.
+            owner.in_background(client.aclose())
 
 
-async def _close_idle_clients(pool: Dict[str, _PooledClient]) -> None:
+def _close_idle_clients(owner: _Owner) -> None:
     """Close the clients unused for `_KEEPALIVE_SECONDS`, and the least recently
     used of the others while there are more than `_MAX_DOMAIN_CLIENTS`.
 
     A client looks at its idle connections only when it is used: that of a
     domain never asked again would keep them for ever, one socket each.
     """
-    idle = []
+    pool = owner.domain_clients
     while (key := next((k for k, p in pool.items() if not p.calls), None)) is not None:
         if (len(pool) <= _MAX_DOMAIN_CLIENTS
                 and time.monotonic() - pool[key].last_used < _KEEPALIVE_SECONDS):
             break
-        idle.append(pool.pop(key).client)
-    if idle:
-        await _close_all(client.aclose() for client in idle)
+        owner.in_background(pool.pop(key).client.aclose())
+
+
+@asynccontextmanager
+async def _through(proxy: Optional[str], owner: _Owner) -> AsyncIterator[_Owner]:
+    """`owner` or, for a call with a `proxy`, one that lasts as long as the call."""
+    if not proxy:
+        yield owner
+        return
+    owner = _Owner(proxy)
+    try:
+        yield owner
+    finally:
+        await owner.close()
 
 
 async def close_domain_client(url: str, http2: Optional[bool] = None) -> None:
@@ -211,11 +232,13 @@ async def close_domain_client(url: str, http2: Optional[bool] = None) -> None:
     if http2 is None, both h1 and h2 variants are closed. The cookies kept with
     `keep_cookies=True` stay until `close_shared_client`.
     """
-    pool: Dict[str, _PooledClient] = _req_loop_state()["domain_clients"]
+    owner = _req_loop_state()
+    pool = owner.domain_clients
     protocols = ("h1", "h2") if http2 is None else ("h2" if http2 else "h1",)
     prefixes = tuple(f"{_extract_domain(url)}:{protocol}:" for protocol in protocols)
-    closed = [pool.pop(key).client for key in list(pool) if key.startswith(prefixes)]
-    await _close_all(client.aclose() for client in closed)
+    closings = [owner.in_background(pool.pop(key).client.aclose()) for key in list(pool) if key.startswith(prefixes)]
+    if closings:
+        await asyncio.wait(closings)
 
 
 async def _stream_with_body_cap(
@@ -272,28 +295,41 @@ async def _stream_with_body_cap(
         )
 
 
-async def _run_with_retry(
-    client: httpx.AsyncClient,
-    *,
-    method: HttpMethod,
+async def _request(
+    owner: _Owner,
+    jar: CookieJar,
     url: str,
+    *,
+    domain: Optional[str],
+    method: HttpMethod,
+    headers: Optional[Headers],
+    cookies: Optional[Dict[str, str]],
     params: Optional[Dict[str, Any]],
-    request_kwargs: Dict[str, Any],
+    json_data: Optional[JsonType],
+    files: Optional[Dict[str, FileData]],
+    data: Optional[Union[str, bytes]],
+    form_data: Optional[Dict[str, Any]],
+    proxy: Optional[str],
+    timeout_request: int,
     max_attempt: int,
-    total_timeout: Optional[float],
-    exception_sleep: float,
-    jitter: float,
     force_response: bool,
-    no_retry_status_codes: Optional[list[int]],
     json_response: bool,
     json_response_check: Optional[str],
     skip_response: Optional[Union[str, list[str]]],
-    max_body_bytes: Optional[int] = _DEFAULT_MAX_BODY_BYTES,
-    retry_status_codes: Optional[list[int]] = None,
-    retry_post: bool = False,
+    exception_sleep: float,
+    add_user_agent: bool,
+    follow_redirects: bool,
+    verify_ssl: bool,
+    http2: bool,
+    no_retry_status_codes: Optional[list[int]],
+    jitter: float,
+    max_body_bytes: Optional[int],
+    retry_status_codes: Optional[list[int]],
+    retry_post: bool,
+    total_timeout: Optional[float],
 ) -> Optional[Response]:
-    """Execute an HTTP request for `make_request` and `AsyncRequest.request`,
-    which differ only in how they obtain the `client`.
+    """What `make_request` and `AsyncRequest.request` do, with the clients of
+    `owner`, and `jar` for cookies. `domain` is that of the URL if None.
 
     When a request is repeated is decided by `_with_retry`, the same for every
     client. What this one adds:
@@ -310,6 +346,8 @@ async def _run_with_retry(
       short-circuit retries — re-asking the same URL would just download
       the same oversize response. Pass `None` to disable.
     """
+    if not _can_be_requested(url):
+        return None
     patterns = [skip_response] if isinstance(skip_response, str) else skip_response or []
 
     def has_skip_pattern(response: Response) -> bool:
@@ -322,58 +360,46 @@ async def _run_with_retry(
             return False
         return not json_response_check or (isinstance(data, dict) and json_response_check in data)
 
-    response = await _with_retry(
-        lambda: _stream_with_body_cap(client, method, url, params, request_kwargs, max_body_bytes),
-        method=method,
-        url=url,
-        errors=(httpx.HTTPError, OSError, *_PERMANENT_ERRORS),
-        is_permanent=lambda e: isinstance(e, _PERMANENT_ERRORS),
-        max_attempt=max_attempt,
-        total_timeout=total_timeout,
-        exception_sleep=exception_sleep,
-        jitter=jitter,
-        force_response=force_response,
-        no_retry_status_codes=no_retry_status_codes,
-        retry_status_codes=retry_status_codes,
-        retry_post=retry_post,
-        is_final=has_skip_pattern,
-    )
+    headers = headers.copy() if headers else {}
+    if add_user_agent:
+        headers["User-Agent"] = await _get_user_agent()
+    request_kwargs = {
+        "json": json_data,
+        "files": {name: (filename, content, content_type)
+                  for name, (filename, content, content_type) in (files or {}).items()} or None,
+        "headers": headers,
+        "timeout": timeout_request,
+        "data": form_data or data,
+        "cookies": cookies,
+        "follow_redirects": follow_redirects,
+    }
+
+    async with _through(proxy, owner) as owner:
+        with _domain_client(owner, _extract_domain(url) if domain is None else domain,
+                            jar, http2, verify_ssl) as client:
+            response = await _with_retry(
+                owner,
+                lambda: _stream_with_body_cap(client, method, url, params, request_kwargs, max_body_bytes),
+                method=method,
+                url=url,
+                errors=(httpx.HTTPError, OSError, *_PERMANENT_ERRORS),
+                is_permanent=lambda e: isinstance(e, _PERMANENT_ERRORS),
+                max_attempt=max_attempt,
+                total_timeout=total_timeout,
+                exception_sleep=exception_sleep,
+                jitter=jitter,
+                force_response=force_response,
+                no_retry_status_codes=no_retry_status_codes,
+                retry_status_codes=retry_status_codes,
+                retry_post=retry_post,
+                is_final=has_skip_pattern,
+            )
     if (json_response and response is not None
             and response.status_code in _SUCCESS_STATUS_RANGE
             and not is_expected_json(response)):
         logger.debug(f"Not the JSON expected - {url}\nResponse: {response.text[:1000]}")
         return None
     return response
-
-
-def _build_request_kwargs(
-    *,
-    json_data: Optional[JsonType],
-    files: Optional[Dict[str, FileData]],
-    headers: Headers,
-    timeout_request: int,
-    request_data: Optional[Union[str, bytes, Dict[str, Any]]],
-    cookies: Optional[Dict[str, str]],
-    follow_redirects: bool,
-) -> Dict[str, Any]:
-    """Bundle the per-call kwargs that make_request and AsyncRequest forward
-    to httpx.AsyncClient.request. Centralised so both wrappers stay in sync.
-    """
-    files_dict = None
-    if files:
-        files_dict = {
-            field_name: (filename, content, content_type)
-            for field_name, (filename, content, content_type) in files.items()
-        }
-    return {
-        "json": json_data,
-        "files": files_dict,
-        "headers": headers,
-        "timeout": timeout_request,
-        "data": request_data,
-        "cookies": cookies,
-        "follow_redirects": follow_redirects,
-    }
 
 
 class AsyncRequest(AsyncContextManager['AsyncRequest']):
@@ -398,29 +424,12 @@ class AsyncRequest(AsyncContextManager['AsyncRequest']):
         verify_ssl: bool = True,
         http2: bool = True,
     ) -> None:
-        # Client-level config baked into the persistent AsyncClient.
         # Default: full TLS verification. Pass verify_ssl=False explicitly
         # only for scraping targets with malformed/self-signed certs —
         # MUST NOT be used on routes that carry credentials.
-        self._verify: ssl.SSLContext = (
-            _create_secure_ssl_context() if verify_ssl
-            else _create_insecure_ssl_context()
-        )
+        self._verify_ssl = verify_ssl
         self._http2 = http2
-        self._client: Optional[httpx.AsyncClient] = None
-        self._cookies = _AsciiCookieJar()
-
-    async def _ensure_client(self) -> httpx.AsyncClient:
-        """Lazily create the persistent client on first use."""
-        if self._client is None:
-            self._client = httpx.AsyncClient(
-                verify=self._verify,
-                http2=self._http2,
-                cookies=self._cookies,
-                follow_redirects=True,
-                limits=_LIMITS,
-            )
-        return self._client
+        self._owner = _Owner()
 
     async def request(
         self,
@@ -474,71 +483,47 @@ class AsyncRequest(AsyncContextManager['AsyncRequest']):
         accidentally OOM-ing on a multi-GB download; pass None to
         disable.
         """
-        if not _can_be_requested(url):
-            return None
-        one_shot: Optional[httpx.AsyncClient] = None
-        try:
-            if proxy:
-                one_shot = httpx.AsyncClient(
-                    verify=self._verify,
-                    timeout=timeout_request,
-                    follow_redirects=follow_redirects,
-                    proxy=proxy,
-                    http2=self._http2,
-                    cookies=self._cookies,
-                    limits=_LIMITS,
-                )
-                client = one_shot
-            else:
-                client = await self._ensure_client()
-
-            request_headers = dict(headers or {})
-            if add_user_agent:
-                request_headers["User-Agent"] = await _get_user_agent()
-
-            request_data = form_data if form_data else data
-
-            return await _run_with_retry(
-                client,
-                method=method,
-                url=url,
-                params=params,
-                request_kwargs=_build_request_kwargs(
-                    json_data=json_data,
-                    files=files,
-                    headers=request_headers,
-                    timeout_request=timeout_request,
-                    request_data=request_data,
-                    cookies=cookies,
-                    follow_redirects=follow_redirects,
-                ),
-                max_attempt=max_attempt,
-                total_timeout=total_timeout,
-                exception_sleep=exception_sleep,
-                jitter=jitter,
-                force_response=force_response,
-                no_retry_status_codes=no_retry_status_codes,
-                json_response=json_response,
-                json_response_check=json_response_check,
-                skip_response=skip_response,
-                max_body_bytes=max_body_bytes,
-                retry_status_codes=retry_status_codes,
-                retry_post=retry_post,
-            )
-        finally:
-            if one_shot:
-                await one_shot.aclose()
+        return await _request(
+            self._owner,
+            self._owner.cookies.setdefault(("httpx", self._verify_ssl), _AsciiCookieJar()),
+            url,
+            domain="",  # one client for all of them
+            method=method,
+            headers=headers,
+            cookies=cookies,
+            params=params,
+            json_data=json_data,
+            files=files,
+            data=data,
+            form_data=form_data,
+            proxy=proxy,
+            timeout_request=timeout_request,
+            max_attempt=max_attempt,
+            force_response=force_response,
+            json_response=json_response,
+            json_response_check=json_response_check,
+            skip_response=skip_response,
+            exception_sleep=exception_sleep,
+            add_user_agent=add_user_agent,
+            follow_redirects=follow_redirects,
+            verify_ssl=self._verify_ssl,
+            http2=self._http2,
+            no_retry_status_codes=no_retry_status_codes,
+            jitter=jitter,
+            max_body_bytes=max_body_bytes,
+            retry_status_codes=retry_status_codes,
+            retry_post=retry_post,
+            total_timeout=total_timeout,
+        )
 
     async def __aenter__(self) -> 'AsyncRequest':
         """Context manager entry. Client is created lazily on first request."""
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb) -> None:
-        """Context manager exit. Closes the persistent client if open."""
-        if self._client:
-            await self._client.aclose()
-            self._client = None
-        self._cookies.clear()
+        """Context manager exit. Closes the client and forgets the cookies; a
+        request made later starts again without either."""
+        await self._owner.close()
 
 
 async def make_request(
@@ -573,7 +558,7 @@ async def make_request(
 ) -> Optional[Response]:
     """Execute an HTTP request via a per-domain pooled client (or a one-shot
     client when `proxy` is set). Retry/backoff/skip-pattern semantics are
-    delegated to `_run_with_retry` so they stay identical to AsyncRequest.
+    those of `_request`, the same as AsyncRequest.
     The client of a domain is closed when others are asked and it was not for
     30 s, or when it is the oldest of more than 100.
 
@@ -601,55 +586,39 @@ async def make_request(
     controlled URLs. Pass None to disable, or a larger value when
     legitimately downloading big files.
     """
-    if not _can_be_requested(url):
-        return None
-    jar = _req_loop_state()["cookies"][verify_ssl] if keep_cookies else _AsciiCookieJar()
-    client_of_call: AsyncContextManager[httpx.AsyncClient]
-    if proxy:
-        client_of_call = httpx.AsyncClient(
-            verify=(_create_secure_ssl_context() if verify_ssl
-                    else _create_insecure_ssl_context()),
-            timeout=timeout_request,
-            follow_redirects=follow_redirects,
-            proxy=proxy,
-            http2=http2,
-            cookies=jar,
-            limits=_LIMITS,
-        )
-    else:
-        client_of_call = _domain_client(url, jar, http2=http2, verify_ssl=verify_ssl)
-
-    async with client_of_call as client:
-        request_headers = headers.copy() if headers else {}
-        if add_user_agent:
-            request_headers["User-Agent"] = await _get_user_agent()
-
-        request_data = form_data if form_data else data
-
-        return await _run_with_retry(
-            client,
-            method=method,
-            url=url,
-            params=params,
-            request_kwargs=_build_request_kwargs(
-                json_data=json_data,
-                files=files,
-                headers=request_headers,
-                timeout_request=timeout_request,
-                request_data=request_data,
-                cookies=cookies,
-                follow_redirects=follow_redirects,
-            ),
-            max_attempt=max_attempt,
-            total_timeout=total_timeout,
-            exception_sleep=exception_sleep,
-            jitter=jitter,
-            force_response=force_response,
-            no_retry_status_codes=no_retry_status_codes,
-            json_response=json_response,
-            json_response_check=json_response_check,
-            skip_response=skip_response,
-            max_body_bytes=max_body_bytes,
-            retry_status_codes=retry_status_codes,
-            retry_post=retry_post,
-        )
+    owner = _req_loop_state()
+    jar = _AsciiCookieJar()
+    if keep_cookies:
+        jar = owner.cookies.setdefault(("httpx", verify_ssl), jar)
+    return await _request(
+        owner,
+        jar,
+        url,
+        domain=None,
+        method=method,
+        headers=headers,
+        cookies=cookies,
+        params=params,
+        json_data=json_data,
+        files=files,
+        data=data,
+        form_data=form_data,
+        proxy=proxy,
+        timeout_request=timeout_request,
+        max_attempt=max_attempt,
+        force_response=force_response,
+        json_response=json_response,
+        json_response_check=json_response_check,
+        skip_response=skip_response,
+        exception_sleep=exception_sleep,
+        add_user_agent=add_user_agent,
+        follow_redirects=follow_redirects,
+        verify_ssl=verify_ssl,
+        http2=http2,
+        no_retry_status_codes=no_retry_status_codes,
+        jitter=jitter,
+        max_body_bytes=max_body_bytes,
+        retry_status_codes=retry_status_codes,
+        retry_post=retry_post,
+        total_timeout=total_timeout,
+    )

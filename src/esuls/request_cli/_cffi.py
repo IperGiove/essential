@@ -15,26 +15,22 @@ from ._response import (
     _missing,
 )
 from ._retry import _DEFAULT_TOTAL_TIMEOUT, _with_retry
-from ._state import _req_loop_state
+from ._state import _Owner, _req_loop_state
 from ._url import _can_be_requested, _with_params
 
 
-async def _get_session_cffi(verify_ssl: bool = True) -> AsyncSession:
-    """Get or create cached curl_cffi session for the current event loop.
+def _get_session_cffi(owner: _Owner, verify_ssl: bool) -> Any:
+    """The AsyncSession of `owner`, made the first time.
 
-    Two sessions are cached per loop (verify on/off) so callers that opt
-    out of TLS verification get a separate session from the secure default.
-    A session keeps no cookies, as it is of every call: with each response it
-    gives all those curl holds, and `make_request_cffi` decides.
+    There are two (verify on/off), so callers that opt out of TLS verification
+    get a separate session from the secure default. A session keeps no cookies,
+    as it is of every call: with each response it gives all those curl holds,
+    and `make_request_cffi` decides.
     """
-    sessions: Dict[bool, Optional[AsyncSession]] = _req_loop_state()["cffi_sessions"]
-    if sessions[verify_ssl] is None:
-        try:
-            from curl_cffi import CurlInfo, CurlOpt
-            from curl_cffi.requests import AsyncSession
-        except ImportError:
-            raise _missing("curl_cffi", "scraping")
-        sessions[verify_ssl] = AsyncSession(
+    if verify_ssl not in owner.cffi_sessions:
+        from curl_cffi import CurlInfo, CurlOpt
+        from curl_cffi.requests import AsyncSession
+        owner.cffi_sessions[verify_ssl] = AsyncSession(
             impersonate="chrome",
             timeout=30,
             verify=verify_ssl,
@@ -43,7 +39,7 @@ async def _get_session_cffi(verify_ssl: bool = True) -> AsyncSession:
             # Or a redirect could go on by FTP.
             curl_options={CurlOpt.PROTOCOLS_STR: "http,https"},
         )
-    return sessions[verify_ssl]
+    return owner.cffi_sessions[verify_ssl]
 
 
 async def make_request_cffi(
@@ -98,13 +94,14 @@ async def make_request_cffi(
         from curl_cffi.requests.cookies import Cookies, CurlMorsel
     except ImportError:
         raise _missing("curl_cffi", "scraping")
+    owner = _req_loop_state()
     jar = Cookies()
     if keep_cookies:
-        jar = _req_loop_state()["cffi_cookies"].setdefault(verify_ssl, jar)
+        jar = owner.cookies.setdefault(("cffi", verify_ssl), jar)
 
     async def send() -> Optional[Response]:
         # At each attempt: the one before may have been closed in the meantime.
-        session = await _get_session_cffi(verify_ssl=verify_ssl)
+        session = _get_session_cffi(owner, verify_ssl)
         sent = Cookies(jar)
         sent.update(cookies)
         cffi_resp = await session.request(
@@ -141,6 +138,7 @@ async def make_request_cffi(
         )
 
     return await _with_retry(
+        owner,
         send,
         method=method,
         url=url,

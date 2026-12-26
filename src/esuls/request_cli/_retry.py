@@ -8,6 +8,7 @@ import random
 from loguru import logger
 
 from ._response import _SUCCESS_STATUS_RANGE, Response
+from ._state import _Owner
 
 # Answers that can change when the same request is sent again: a timeout, a
 # rate limit, a server in trouble. Any other (404, 403, a redirect that was not
@@ -30,6 +31,7 @@ def _apply_jitter(delay: float, jitter: float) -> float:
 
 
 async def _with_retry(
+    owner: _Owner,
     send: Callable[[], Awaitable[Optional[Response]]],
     *,
     method: str,
@@ -48,8 +50,9 @@ async def _with_retry(
 ) -> Optional[Response]:
     """Call `send` until it gives a good answer, at most `max_attempt` times.
 
-    `send` makes one attempt: it returns the Response, or None to give up at
-    once (a body over the cap would be over it again).
+    `send` makes one attempt, with what belongs to `owner`: it returns the
+    Response, or None to give up at once (a body over the cap would be over it
+    again).
 
     - Repeated: `errors`, those of the network, except the ones no attempt can
       solve, that `is_permanent` recognizes; the statuses in
@@ -64,6 +67,8 @@ async def _with_retry(
       attempt still running is cancelled, and a wait that would end later is
       not started. The timeouts of the clients are not enough: that of httpx is
       for each read, and a server that sends a byte at a time never ends.
+    - If `owner` is closed, the attempt in progress ends like one that lost its
+      connection.
     - After a failure it returns None or, with `force_response`, the last
       Response if that is what failed and it is not a 2xx. When the time is
       over, the last non-2xx Response there was.
@@ -91,17 +96,21 @@ async def _with_retry(
         limit = asyncio.timeout_at(deadline)
         try:
             async with limit:
+                owner.attempts.add(limit)
                 response = await send()
         except Exception as e:
+            error = e
             if limit.expired():
-                return out_of_time(attempt)
-            if not isinstance(e, errors):
+                if limit in owner.attempts:
+                    return out_of_time(attempt)
+                error = ConnectionAbortedError("the client was closed during the attempt")
+            if not isinstance(error, errors):
                 raise
-            if is_permanent(e):
-                logger.warning(f"Request that cannot succeed: {type(e).__name__}: {e} - {url}")
+            if is_permanent(error):
+                logger.warning(f"Request that cannot succeed: {type(error).__name__}: {error} - {url}")
                 return None
             logger.debug(
-                f"Request error: {type(e).__name__}: {e} - {url} "
+                f"Request error: {type(error).__name__}: {error} - {url} "
                 f"- attempt {attempt + 1}/{max_attempt}"
             )
             if last:
@@ -124,6 +133,8 @@ async def _with_retry(
             if response.status_code == 429:
                 delay = min(120.0, exception_sleep * (2 ** attempt))
                 logger.debug(f"Rate limited (429), backing off for {delay:.1f}s")
+        finally:
+            owner.attempts.discard(limit)
 
         wait = _apply_jitter(delay, jitter)
         if deadline is not None and clock() + wait >= deadline:

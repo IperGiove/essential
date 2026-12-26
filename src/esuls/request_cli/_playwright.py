@@ -1,16 +1,22 @@
 """The Playwright client, for pages rendered by JavaScript: `make_request_playwright`."""
 from __future__ import annotations
 
-from typing import Optional
+from collections.abc import Coroutine
+from typing import TYPE_CHECKING, Optional
 import asyncio
 from loguru import logger
 
 from ._response import Response, _missing
 from ._retry import _DEFAULT_TOTAL_TIMEOUT, _with_retry
-from ._state import _CLOSE_SECONDS, _close_browser, _in_background, _req_loop_state, _take_browser
+from ._state import _Owner, _req_loop_state
 from ._url import _can_be_requested
 
+if TYPE_CHECKING:
+    from playwright.async_api import Browser, Playwright
+
 _REDIRECT_STATUS_RANGE = range(300, 400)
+# Seconds a browser, a page or a driver has to close: one that hangs never does.
+_CLOSE_SECONDS = 5
 # Seconds a browser has to show that it still answers.
 _ANSWER_SECONDS = 5
 # How the errors that no new attempt can solve end, before the URL. ERR_ABORTED
@@ -28,64 +34,110 @@ def _is_permanent(error: Exception) -> bool:
     return str(error).partition("\n")[0].partition(" at ")[0].endswith(_PERMANENT_REASONS)
 
 
-async def _get_playwright_browser():
-    """Get or create cached Playwright Chromium browser for the current loop.
+class _Chromium:
+    """The browser of an owner and the driver it runs on, from the launch to the
+    closing.
 
-    In the background: if the caller leaves during the launch the browser is
-    for the next one, while a launch interrupted halfway would leave behind a
-    driver that nobody can stop.
+    Whoever needs it waits for `ready`: the launch and then, each time an
+    attempt hangs, a check. It is one task for all of them: there is one launch
+    at a time, and a call that gives up leaves nothing behind.
     """
-    getting = _in_background(_cached_browser())
-    await asyncio.wait([getting])
-    return getting.result()
+
+    def __init__(self, owner: _Owner) -> None:
+        from playwright.async_api import async_playwright
+
+        self.owner = owner
+        self.browser: Optional[Browser] = None
+        self.answered = 0.0  # when the last good check began
+        # A task of its own, that a launch interrupted halfway does not cancel:
+        # it would leave a process that nobody can stop.
+        self.driver: asyncio.Task[Playwright] = asyncio.create_task(async_playwright().start())
+        self.ready = asyncio.create_task(self._launch())
+
+    async def _launch(self) -> None:
+        try:
+            # Bounded: a driver or a Chromium that hangs at the start would
+            # keep every caller waiting.
+            async with asyncio.timeout(60):
+                await asyncio.wait([self.driver])
+                # Stealth handles fingerprint surface (webdriver flag,
+                # plugins, WebGL, chrome runtime, UA, etc.); browser args
+                # here are only sandbox/IPC concerns for headless runtime.
+                self.browser = await self.driver.result().chromium.launch(
+                    headless=True,
+                    args=[
+                        "--no-sandbox",
+                        "--disable-dev-shm-usage",
+                    ],
+                )
+        except Exception:
+            self.discard()
+            raise
+
+    async def check(self) -> None:
+        """Discard the browser if it does not open a page any more."""
+        assert self.browser is not None
+        began = asyncio.get_running_loop().time()
+        try:
+            async with asyncio.timeout(_ANSWER_SECONDS):
+                page = await self.browser.new_page()
+                await page.close()
+        except Exception:
+            logger.debug("playwright browser wedged, discarding it")
+            self.discard()
+        else:
+            self.answered = began
+
+    def discard(self) -> None:
+        """Leave the place to another, that the next call launches, and close."""
+        if self.owner.chromium is self:
+            self.owner.chromium = None
+            self.owner.in_background(self._close())
+
+    async def _close(self) -> None:
+        """The launch, if it is still going on, is interrupted: nobody wants it
+        any more. Stopping the driver ends a browser that hangs too."""
+        async def stop_driver() -> None:
+            await (await self.driver).stop()
+
+        self.ready.cancel()
+        await asyncio.gather(self.ready, return_exceptions=True)
+        if self.browser is not None:
+            await _in_time(self.browser.close())
+        await _in_time(stop_driver())
 
 
-async def _cached_browser():
-    """The browser in the cache slot, or a new one if there is none.
+async def _in_time(closing: Coroutine) -> None:
+    try:
+        async with asyncio.timeout(_CLOSE_SECONDS):
+            await closing
+    except Exception as e:
+        logger.debug(f"closing the browser failed (ignored): {e!r}")
 
-    Auto-refreshes if the cached browser process has died (crash, OOM, OS
-    kill). Without this, a single browser crash would poison every
-    subsequent make_request_playwright call until the Python process
-    restarts.
+
+async def _get_playwright_browser(owner: _Owner) -> Browser:
+    """The Chromium of `owner`, launched if there is none, or if it has died
+    (crash, OOM, OS kill). If the launch fails, it does for all who wait for it.
     """
-    state = _req_loop_state()
-    async with state["playwright_lock"]:
-        # Discard a dead browser before reusing the cache slot.
-        cached = state["playwright_browser"]
-        if cached is not None and not cached.is_connected():
+    while True:
+        if owner.chromium is None:
+            owner.chromium = _Chromium(owner)
+        chromium, ready = owner.chromium, owner.chromium.ready
+        # Even if it is done: an attempt that has just ended is about to ask for
+        # a check, and this is the time it needs.
+        await asyncio.wait([ready])
+        if not ready.cancelled():
+            ready.result()
+        # If not, it was discarded, or another check has begun.
+        if owner.chromium is chromium and chromium.ready.done():
+            assert chromium.browser is not None
+            if chromium.browser.is_connected():
+                return chromium.browser
             logger.debug("Cached Playwright browser is disconnected; refreshing.")
-            _in_background(_close_browser(*_take_browser()))
-
-        if state["playwright_browser"] is None:
-            try:
-                from playwright.async_api import async_playwright
-            except ImportError:
-                raise _missing("playwright", "scraping")
-            # Bound start()+launch(): a hung driver spawn or Chromium launch
-            # would otherwise hold playwright_lock forever and deadlock every
-            # make_request_playwright caller. On failure, clear any half-built
-            # state so we don't leak a driver subprocess or reuse a broken
-            # cache slot, then re-raise for the caller's retry path.
-            try:
-                async with asyncio.timeout(60):
-                    state["playwright_instance"] = await async_playwright().start()
-                    # Stealth handles fingerprint surface (webdriver flag,
-                    # plugins, WebGL, chrome runtime, UA, etc.); browser args
-                    # here are only sandbox/IPC concerns for headless runtime.
-                    state["playwright_browser"] = await state["playwright_instance"].chromium.launch(
-                        headless=True,
-                        args=[
-                            "--no-sandbox",
-                            "--disable-dev-shm-usage",
-                        ],
-                    )
-            except BaseException:
-                await _close_browser(*_take_browser())
-                raise
-        return state["playwright_browser"]
+            chromium.discard()
 
 
-async def _keep_browser(browser) -> bool:
+async def _keep_browser(owner: _Owner, browser: Browser) -> bool:
     """Whether the browser still opens a page. If not, it is discarded; unless
     another has already taken its place: a call that finds out late must not
     close that one.
@@ -94,31 +146,20 @@ async def _keep_browser(browser) -> bool:
     browser, where the pages of other callers go on. A browser that hangs is
     still a live process, and is_connected() keeps returning True.
 
-    It holds the lock: the calls that arrive meanwhile wait to know, instead of
-    getting a browser that hangs.
+    The calls that arrive meanwhile wait to know, instead of getting a browser
+    that hangs.
     """
-    state = _req_loop_state()
-    clock = asyncio.get_running_loop().time
-    asked = clock()
-    async with state["playwright_lock"]:
-        if state["playwright_browser"] is not browser:
-            return False
-        if state["playwright_answered"] > asked:
-            return True  # to another call, that asked after this one
-        began = clock()
-        try:
-            async with asyncio.timeout(_ANSWER_SECONDS):
-                page = await browser.new_page()
-                await page.close()
-        except Exception:
-            logger.debug("playwright browser wedged, discarding it")
-            _in_background(_close_browser(*_take_browser()))
-            return False
-        state["playwright_answered"] = began
-        return True
+    asked = asyncio.get_running_loop().time()
+    while (chromium := owner.chromium) is not None and chromium.browser is browser:
+        if chromium.ready.done():
+            if chromium.answered > asked:
+                return True  # maybe to another call, that asked after this one
+            chromium.ready = asyncio.create_task(chromium.check())
+        await asyncio.wait([chromium.ready])
+    return False
 
 
-async def _end_page(browser, opening: asyncio.Task, ended: asyncio.Queue[bool]) -> None:
+async def _end_page(owner: _Owner, browser: Browser, opening: asyncio.Task, ended: asyncio.Queue[bool]) -> None:
     """When an attempt has `ended`, close its page, without leaving to the
     others a browser that hangs.
 
@@ -127,7 +168,7 @@ async def _end_page(browser, opening: asyncio.Task, ended: asyncio.Queue[bool]) 
     close.
     """
     hung = await ended.get()
-    if hung and not await _keep_browser(browser):
+    if hung and not await _keep_browser(owner, browser):
         opening.cancel()  # its page, if any, goes with the browser
         return
     try:
@@ -137,7 +178,7 @@ async def _end_page(browser, opening: asyncio.Task, ended: asyncio.Queue[bool]) 
     except Exception as e:
         logger.debug(f"page.close() failed (ignored): {e!r}")
         if not hung:
-            await _keep_browser(browser)
+            await _keep_browser(owner, browser)
 
 
 async def _wait_network_idle(page, wait_seconds: float) -> None:
@@ -213,15 +254,16 @@ async def make_request_playwright(
         raise _missing("playwright", "scraping")
 
     attempt_budget = 2 * (timeout_request + wait_seconds) + 15
+    owner = _req_loop_state()
 
     async def attempt() -> Response:
-        browser = await _get_playwright_browser()
+        browser = await _get_playwright_browser(owner)
         # A task, so that a page opened after the end of the attempt is closed.
         opening = asyncio.create_task(browser.new_page())
         # Made now: a task made at the end, if that is the end of the program,
         # would never run.
         ended: asyncio.Queue[bool] = asyncio.Queue()
-        ending = asyncio.create_task(_end_page(browser, opening, ended))
+        ending = owner.in_background(_end_page(owner, browser, opening, ended))
         hung = False
         try:
             async with asyncio.timeout(attempt_budget):
@@ -297,9 +339,8 @@ async def make_request_playwright(
             raise
         finally:
             # Wakes `ending` before anything the caller does next: a new call
-            # made at once finds the lock taken, and waits for the judgement.
+            # made at once finds the check begun, and waits for the judgement.
             ended.put_nowait(hung)
-            _in_background(ending)
             task = asyncio.current_task()
             if task is None or not task.cancelling():
                 # Before another attempt; who has no more time does not wait.
@@ -315,6 +356,7 @@ async def make_request_playwright(
             raise Error(str(e)) from e
 
     return await _with_retry(
+        owner,
         send,
         method="GET",
         url=url,
