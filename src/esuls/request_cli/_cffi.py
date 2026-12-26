@@ -119,14 +119,20 @@ async def _request_cffi(
             url=str(cffi_resp.url),
         )
 
+    def is_permanent(error: Exception) -> bool:
+        # InvalidSchema is for an answer that is not HTTP too: only the text says
+        # which. The scheme of `url` is good, `_check_url` has seen it.
+        if isinstance(error, exceptions.InvalidSchema):
+            return "redirect" in str(error)
+        return isinstance(error, (exceptions.InvalidURL, exceptions.TooManyRedirects))
+
     return await _with_retry(
         owner,
         send,
         method=method,
         url=url,
         errors=(CurlError, OSError),
-        is_permanent=lambda e: isinstance(
-            e, (exceptions.InvalidSchema, exceptions.InvalidURL, exceptions.TooManyRedirects)),
+        is_permanent=is_permanent,
         retry=retry,
         total_timeout=total_timeout,
     )

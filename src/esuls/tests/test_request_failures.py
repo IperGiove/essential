@@ -186,6 +186,23 @@ async def test_headers_that_cannot_be_read(client, server, status, header):
     assert response is None or response.status_code == 200
 
 
+@no_browser
+@pytest.mark.parametrize("answer", [b"\0\1\2\r\n\r\n", b"HTTP/1.1 abc X\r\n\r\n", b"\r\n"], ids=["garbage", "status", "empty"])
+async def test_an_answer_that_is_not_http(client, answer):
+    """A server in trouble, or not the server: repeated like a lost connection.
+    curl gives the same error for this and for a redirect to ftp://."""
+    answers = [answer, b"HTTP/1.1 200 X\r\nContent-Length: 2\r\n\r\nok"]
+
+    async def reply(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(answers.pop(0))
+        writer.close()
+
+    async with await asyncio.start_server(reply, "127.0.0.1", 0) as server:
+        response = await client(f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/", **AGAIN)
+    assert response is not None and response.text == "ok"
+
+
 @clients(make_request, make_request_cffi)
 @pytest.mark.parametrize("during_the_wait", [True, False])
 async def test_everything_is_closed_during_the_call(client, server, during_the_wait):
