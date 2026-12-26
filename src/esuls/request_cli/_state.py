@@ -25,8 +25,8 @@ class _Owner:
     out is closed by tasks of the owner, that get to the end even if whoever
     asked for it is cancelled.
 
-    `closed` is for the owner of a `Client`, that opens nothing any more: what
-    is about to, has to ask `can_open`.
+    A `Client` closes its owner for good: nothing is opened after, and what is
+    about to asks `check_open`.
     """
 
     def __init__(self, proxy: Optional[str] = None) -> None:
@@ -37,12 +37,12 @@ class _Owner:
         # The cookies kept, by client and verify_ssl: one that came over an
         # unverified connection is not sent on the others.
         self.cookies: dict[tuple[str, bool], Any] = {}
-        # Those that `close` ends: of each attempt in progress, of each call of a `Client`.
-        self.limits: set[asyncio.Timeout] = set()
+        self.limits: set[asyncio.Timeout] = set()   # of the attempts in progress: `close` ends them
+        self.pauses: set[asyncio.Timeout] = set()   # between two attempts: only closing for good does
         self.background: set[asyncio.Task] = set()
         self.closed = False
 
-    def can_open(self) -> None:
+    def check_open(self) -> None:
         if self.closed:
             raise ClientClosedError("The client is closed")
 
@@ -59,16 +59,17 @@ class _Owner:
         if not task.cancelled() and task.exception() is not None:
             logger.debug(f"closing failed (ignored): {task.exception()!r}")
 
-    async def close(self) -> None:
+    async def close(self, for_good: bool = False) -> None:
         """Close everything and forget the cookies. The attempts in progress end
         here, those that wait for a free connection too: in a client that has
         been closed nobody would ever give them one."""
+        self.closed = self.closed or for_good
         closings = [pooled.client.aclose() for pooled in self.domain_clients.values()]
         closings += [session.close() for session in self.cffi_sessions.values()]
         self.domain_clients.clear()
         self.cffi_sessions.clear()
         self.cookies = {}  # the old ones may still be in use: see `_through`
-        for limit in self.limits:
+        for limit in self.limits | self.pauses if for_good else self.limits:
             if not limit.expired():
                 limit.reschedule(asyncio.get_running_loop().time())
         self.limits.clear()

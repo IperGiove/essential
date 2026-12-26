@@ -288,9 +288,10 @@ async def test_the_cookies_passed(server):
             assert (await client.get(server.url)).text == later
 
 
-async def test_the_cookies_outlive_the_browser(server, chromium):
+@pytest.mark.parametrize("kind", ["playwright"])
+async def test_the_cookies_outlive_the_browser(server, kind):
     server.reply = session
-    async with client_of("playwright") as client:
+    async with client_of(kind) as client:
         await client.get(server.url + "login")
         first = client._owner.chromium
         crash = await first.browser.new_browser_cdp_session()
@@ -442,6 +443,25 @@ async def test_closing_at_any_moment(server, kind, cancelled):
     async with asyncio.timeout(5):
         while asyncio.all_tasks() - at_rest - {t for t in asyncio.all_tasks() if "_handle" in repr(t)}:
             await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize("kind", ["playwright"])
+async def test_a_page_that_was_read_is_not_lost(server, kind, monkeypatch):
+    """The client is closed when only the tab is left to close."""
+    from playwright.async_api import Page
+
+    closing, close = asyncio.Event(), Page.close
+
+    async def tell_and_close(page):
+        closing.set()
+        await close(page)
+
+    monkeypatch.setattr(Page, "close", tell_and_close)
+    client = client_of(kind, retry=Retry(attempts=1))
+    call = asyncio.create_task(client.get(server.url, wait_seconds=0))
+    await closing.wait()
+    await client.close()
+    assert (await call).status_code == 200
 
 
 async def test_closing_during_the_launch(monkeypatch):

@@ -49,6 +49,21 @@ def _apply_jitter(delay: float, jitter: float) -> float:
     return delay + random.uniform(0, delay * jitter)
 
 
+async def _pause(owner: _Owner, seconds: float) -> None:
+    """Between two attempts. If `owner` is closed for good, it ends with a
+    ClientClosedError."""
+    owner.check_open()
+    limit = asyncio.timeout_at(None)
+    try:
+        async with limit:
+            owner.pauses.add(limit)
+            await asyncio.sleep(seconds)
+    except TimeoutError:
+        owner.check_open()
+    finally:
+        owner.pauses.discard(limit)
+
+
 async def _with_retry(
     owner: _Owner,
     send: Callable[[], Awaitable[Response]],
@@ -82,7 +97,7 @@ async def _with_retry(
       for each read, and a server that sends a byte at a time never ends. The
       response is then the last there was, even if an attempt after it had none.
     - If `owner` is closed, the attempt in progress ends like one that lost its
-      connection.
+      connection; if it is for good, it all ends with a ClientClosedError.
     """
     clock = asyncio.get_running_loop().time
     deadline = None if total_timeout is None else clock() + total_timeout
@@ -117,6 +132,7 @@ async def _with_retry(
         except Exception as e:
             if limit.expired() and limit in owner.limits:
                 return out_of_time(attempt)
+            owner.check_open()
             error = ConnectionAbortedError("the client was closed during the attempt") if limit.expired() else e
             if not isinstance(error, errors):
                 raise
@@ -148,7 +164,7 @@ async def _with_retry(
         wait = _apply_jitter(delay, retry.jitter)
         if deadline is not None and clock() + wait >= deadline:
             return out_of_time(attempt)
-        await asyncio.sleep(wait)
+        await _pause(owner, wait)
 
     raise NetworkError(f"No attempt was made: {attempts} asked - {url}")
 

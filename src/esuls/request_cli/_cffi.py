@@ -29,7 +29,7 @@ def _get_session_cffi(owner: _Owner, verify_ssl: bool) -> Any:
     and `_request_cffi` decides.
     """
     if verify_ssl not in owner.cffi_sessions:
-        owner.can_open()
+        owner.check_open()
         from curl_cffi import CurlInfo, CurlOpt
         from curl_cffi.requests import AsyncSession, exceptions
 

@@ -2,11 +2,9 @@
 from __future__ import annotations
 
 from typing import Any, Dict, Literal, Optional, TypedDict, Union, Unpack
-import asyncio
 import inspect
 
 from ._cffi import _request_cffi
-from ._errors import ClientClosedError
 from ._httpx import _request_httpx
 from ._playwright import _request_playwright
 from ._response import _DEFAULT_MAX_BODY_BYTES, FileData, Headers, HttpMethod, JsonType, Response
@@ -93,17 +91,7 @@ class Client:
         given: Dict[str, Any] = {**self._options, **options}
         if given["retry"].attempts < 1:
             raise ValueError("attempts must be 1 at least")
-        limit = asyncio.timeout(None)
-        try:
-            async with limit:
-                self._owner.limits.add(limit)
-                return await self._request(self._owner, url, method=method, keep_cookies=True, **given)
-        except TimeoutError:
-            if not limit.expired():
-                raise
-            raise ClientClosedError(f"The client was closed during the request - {url}") from None
-        finally:
-            self._owner.limits.discard(limit)
+        return await self._request(self._owner, url, method=method, keep_cookies=True, **given)
 
     async def get(self, url: str, **options: Unpack[RequestOptions]) -> Response:
         return await self.request(url, "GET", **options)
@@ -114,8 +102,7 @@ class Client:
     async def close(self) -> None:
         """End the requests in progress, with ClientClosedError, close
         everything and forget the cookies. The client cannot be used again."""
-        self._owner.closed = True
-        await self._owner.close()
+        await self._owner.close(for_good=True)
 
     async def __aenter__(self) -> Client:
         return self

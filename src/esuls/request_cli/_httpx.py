@@ -172,7 +172,7 @@ def _domain_client(
     key = f"{domain}:{'h2' if http2 else 'h1'}:{'v' if verify_ssl else 'nv'}"
     pooled = pool.get(key)
     if pooled is None:
-        owner.can_open()
+        owner.check_open()
         pooled = pool[key] = _PooledClient(httpx.AsyncClient(
             verify=(_create_secure_ssl_context() if verify_ssl
                     else _create_insecure_ssl_context()),

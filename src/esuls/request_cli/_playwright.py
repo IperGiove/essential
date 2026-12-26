@@ -133,7 +133,7 @@ async def _get_playwright_browser(owner: _Owner) -> Browser:
     """
     while True:
         if owner.chromium is None:
-            owner.can_open()
+            owner.check_open()
             owner.chromium = _Chromium(owner)
         chromium, ready = owner.chromium, owner.chromium.ready
         # Even if it is done: an attempt that has just ended is about to ask for
@@ -259,7 +259,12 @@ async def _request_playwright(
     # own, that starts with them, and a browser that is replaced loses none.
     jar: dict[tuple, Any] = owner.cookies.setdefault(("playwright", verify_ssl), {}) if keep_cookies else {}
 
+    ending: Optional[asyncio.Task] = None  # of the attempt before, see `_end_page`
+
     async def attempt() -> Response:
+        nonlocal ending
+        if ending is not None:
+            await asyncio.wait([ending])
         browser = await _get_playwright_browser(owner)
         sent = dict(jar)
         options: dict[str, Any] = {}
@@ -325,11 +330,11 @@ async def _request_playwright(
                         await _wait_network_idle(page, wait_seconds)
                         doc_resp = final_doc["resp"]
 
-                page_source = await page.content()
-                final_url = page.url
-                status_code = doc_resp.status if doc_resp else 200
                 if keep_cookies:
                     _take_cookies(jar, sent, await page.context.cookies())
+                page_source = await page.content()  # the last thing awaited
+                final_url = page.url
+                status_code = doc_resp.status if doc_resp else 200
                 content = page_source.encode("utf-8")
                 _check_size(len(content), max_body_bytes, url)
 
@@ -354,10 +359,6 @@ async def _request_playwright(
             # Wakes `ending` before anything the caller does next: a new call
             # made at once finds the check begun, and waits for the judgement.
             ended.put_nowait(hung)
-            task = asyncio.current_task()
-            if task is None or not task.cancelling():
-                # Before another attempt; who has no more time does not wait.
-                await asyncio.wait([ending])
 
     async def send() -> Response:
         try:
@@ -368,16 +369,26 @@ async def _request_playwright(
             # Playwright has no type for the death of its driver.
             raise Error(str(e)) from e
 
-    return await _with_retry(
-        owner,
-        send,
-        method="GET",
-        url=url,
-        errors=(Error, OSError),  # OSError: a TimeoutError too, and a launch that fails
-        is_permanent=_is_permanent,
-        retry=retry,
-        total_timeout=total_timeout,
-    )
+    clock = asyncio.get_running_loop().time
+    began = clock()
+    try:
+        return await _with_retry(
+            owner,
+            send,
+            method="GET",
+            url=url,
+            errors=(Error, OSError),  # OSError: a TimeoutError too, and a launch that fails
+            is_permanent=_is_permanent,
+            retry=retry,
+            total_timeout=total_timeout,
+        )
+    finally:
+        # Out of the attempt, that the end of the time and a closing cancel:
+        # they would take away a page that has been read.
+        task = asyncio.current_task()
+        if ending is not None and not (task and task.cancelling()):
+            await asyncio.wait([ending], timeout=(
+                None if total_timeout is None else max(0, began + total_timeout - clock())))
 
 
 async def make_request_playwright(

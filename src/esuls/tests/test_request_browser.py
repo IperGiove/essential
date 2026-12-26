@@ -219,6 +219,34 @@ async def test_a_page_that_does_not_close_gives_away_the_browser(browsers):
     assert len(browsers) == 2
 
 
+@pytest.mark.parametrize("max_attempt", [1, 3])
+@pytest.mark.parametrize("closes", [True, False], ids=["closing", "end of the time"])
+async def test_a_page_that_was_read_is_not_lost(browsers, max_attempt, closes):
+    """The end of the time, or a closing, comes when only the tab is left to close."""
+    [browser] = browsers
+    closing, finish = asyncio.Event(), asyncio.Event()
+
+    async def load():
+        browser.pages[-1].close = AsyncMock(side_effect=close)
+
+    async def close():
+        closing.set()
+        await finish.wait()
+
+    browser.loads = [load]
+    call = asyncio.create_task(ask(max_attempt, total_timeout=300 if closes else 0.1))
+    await closing.wait()
+    if closes:
+        end = asyncio.create_task(close_shared_client())
+    async with asyncio.timeout(1):
+        assert await call == 200
+    assert sum(len(b.pages) for b in browsers) == 1
+    finish.set()
+    if closes:
+        await end
+        assert browser.closed
+
+
 async def test_a_page_opened_after_the_end_of_the_call_is_closed(browsers):
     [browser] = browsers
     open_page, started = browser.new_page, asyncio.Event()
