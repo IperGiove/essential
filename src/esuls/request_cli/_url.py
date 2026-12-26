@@ -5,6 +5,7 @@ from collections.abc import Collection
 from typing import Optional, Dict, Any
 from urllib.parse import unquote_plus, urlparse, urlsplit
 import json
+import re
 
 import httpx
 
@@ -40,6 +41,20 @@ def _check_url(url: str) -> None:
     except ValueError as e:
         why = str(e)
     raise InvalidURLError(f"Not a URL to request: {url[:200]!r}: {why}")
+
+
+def _split_proxy(proxy: str) -> tuple[str, str, str]:
+    """The URL of a proxy without the credentials; the user; the password.
+
+    Every client is given them apart, as the libraries can. In the URL, curl
+    refuses some characters that a password can have, and shows it in the error.
+    They are as written, percent-encoded or not: who sends them decodes them.
+    """
+    match = re.match(r"([^:/@]*://)?(?:(.*)@)?", proxy, re.DOTALL)
+    assert match is not None  # it can be empty
+    scheme, credentials = match.groups("")
+    user, _, password = credentials.partition(":")
+    return scheme.lower() + proxy[match.end():], user, password
 
 
 def _check_proxy(proxy: str, schemes: Collection[str]) -> None:

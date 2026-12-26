@@ -155,7 +155,7 @@ win over those of the client.
 
 | Parameter | Default | One request | |
 |---|---|---|---|
-| `proxy` | | | URL of the proxy for every request, `http://user:password@host:port`. Percent-encode the user and the password (`urllib.parse.quote(password, safe="")`): with `"cffi"` the error for a space or an `@` left as it is shows the password. A wrong port, no host or a scheme that the kind does not have raises `ValueError` here |
+| `proxy` | | | URL of the proxy for every request, `http://user:password@host:port`. The user and the password can be written as they are or percent-encoded: encode `/`, `?`, `#`, `[`, `]`, and a `%` followed by two hexadecimal digits. No error shows the password. A wrong port, no host or a scheme that the kind does not have raises `ValueError` here |
 | `verify_ssl` | `True` | | `False`: no certificate check, never with secrets |
 | `http2` | `True` | | `"httpx"` only |
 | `retry` | `Retry()` | x | What is repeated, below |
@@ -474,7 +474,7 @@ Pass `url` first and everything else by name. **R** `make_request`,
 | `files` | | x | x | | | `{field: (filename, content, content_type)}` |
 | `add_user_agent` | `False` | x | x | | | A random browser `User-Agent`; a fixed one without `esuls[scraping]` |
 | `follow_redirects` | `True` | x | x | | | The other two always follow |
-| `proxy` | | x | x | | | Proxy URL |
+| `proxy` | | x | x | | | Proxy URL. The user and the password can be written as they are: only a `%` followed by two hexadecimal digits has to be `%25` |
 | `verify_ssl` | `True` | x | | x | | `False`: no certificate check, never with secrets. `AsyncRequest(verify_ssl=)` |
 | `http2` | `True` | x | | | | `AsyncRequest(http2=)` |
 | `keep_cookies` | `False` | x | | x | | |

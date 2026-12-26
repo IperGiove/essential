@@ -396,7 +396,7 @@ async def test_async_request_proxy_uses_one_shot_client():
     # Two AsyncClient instances were constructed
     assert len(constructed) == 2, constructed
     assert constructed[0]["proxy"] is None
-    assert constructed[1]["proxy"] == "http://proxy:8080"
+    assert constructed[1]["proxy"].url == "http://proxy:8080"
     print("  [PASS] AsyncRequest with proxy creates and closes a one-shot client")
 
 

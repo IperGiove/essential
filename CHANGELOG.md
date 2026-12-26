@@ -8,6 +8,11 @@
   close every connection there is: they left open, until the end of its call,
   one through a proxy that had failed, and one that a call had opened after an
   earlier closing.
+- No error and no line of our log shows the password of the `proxy=` you pass.
+  `Client("cffi")` failed for a space or an `@` in it, and the error showed the
+  whole URL; that of `make_request` and `AsyncRequest` did for a proxy that
+  cannot be one, as `host:port:user:password`. Such passwords work now, with no
+  need to percent-encode them.
 
 ## 0.34.0 — 2026-12-26
 

@@ -3,10 +3,8 @@
 Open items only, at most 60 lines. Rewrite, never prepend; a closed item is deleted (git log keeps it).
 
 ## In progress
-- Two defects of 0.34.0, known when it was released, both with proxies; branch `fix-proxy`, each with a test:
-  - `Client("cffi", proxy=)`: a space or an `@` in the password, not percent-encoded, passes the check, and the error
-    of the first request prints the password;
-  - `Client(proxy=)` refuses what would work: `[` or `]` in the password (httpx, cffi), `socks://` (playwright).
+- Branch `fix-proxy`: `Client(proxy=)` refuses what would work: `[` or `]` in the password (httpx, cffi), `socks://`
+  (playwright).
 - Audit of `request_cli/`, `download_icon.py` and the HTTP part of `probe/`: bugs, speed (measured), Python quality
   (ruff and mypy, that CI runs on the database layer only). Candidates listed in `.audit/candidates-*.md` of the main
   checkout, none reproduced yet for icon and probe; the discovery on `request_cli/` is still to do.

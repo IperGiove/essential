@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from typing import Union, Optional, Dict, Any
+from urllib.parse import unquote_to_bytes
 import json
 from loguru import logger
 
@@ -17,7 +18,7 @@ from ._response import (
 )
 from ._retry import _DEFAULT_TOTAL_TIMEOUT, Retry, _or_none, _with_retry
 from ._state import _Owner, _req_loop_state
-from ._url import _check_url, _with_params
+from ._url import _check_url, _split_proxy, _with_params
 
 
 def _get_session_cffi(owner: _Owner, verify_ssl: bool) -> Any:
@@ -43,15 +44,22 @@ def _get_session_cffi(owner: _Owner, verify_ssl: bool) -> Any:
                 except Exception as e:
                     raise exceptions.RequestException(f"answer that cannot be read: {e!r}") from e
 
+        # Or a redirect could go on by FTP.
+        options: Dict[CurlOpt, Union[str, bytes]] = {CurlOpt.PROTOCOLS_STR: "http,https"}
+        proxy = None
+        if owner.proxy:
+            proxy, user, password = _split_proxy(owner.proxy)
+            if user or password:
+                options[CurlOpt.PROXYUSERNAME] = unquote_to_bytes(user)
+                options[CurlOpt.PROXYPASSWORD] = unquote_to_bytes(password)
         owner.cffi_sessions[verify_ssl] = Session(
             impersonate="chrome",
             timeout=30,
             verify=verify_ssl,
             discard_cookies=True,
             curl_infos=[CurlInfo.COOKIELIST],
-            # Or a redirect could go on by FTP.
-            curl_options={CurlOpt.PROTOCOLS_STR: "http,https"},
-            proxy=owner.proxy,
+            curl_options=options,
+            proxy=proxy,
         )
     return owner.cffi_sessions[verify_ssl]
 

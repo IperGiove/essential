@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from http.cookiejar import Cookie, CookieJar
 from typing import TYPE_CHECKING, Union, Optional, Dict, Any, AsyncContextManager
+from urllib.parse import unquote
 import asyncio
 import copy
 import json
@@ -30,7 +31,7 @@ from ._response import (
 )
 from ._retry import _DEFAULT_TOTAL_TIMEOUT, Retry, _or_none, _with_retry
 from ._state import _Owner, _req_loop_state
-from ._url import _check_url, _extract_domain, _with_params
+from ._url import _check_url, _extract_domain, _split_proxy, _with_params
 
 if TYPE_CHECKING:
     from fake_useragent import UserAgent
@@ -159,6 +160,23 @@ def _client_key(domain: str, http2: bool, verify_ssl: bool) -> str:
     return f"{domain}:{'h2' if http2 else 'h1'}:{'v' if verify_ssl else 'nv'}"
 
 
+def _httpx_proxy(proxy: Union[str, httpx.URL, httpx.Proxy, None]) -> Union[httpx.URL, httpx.Proxy, None]:
+    """A proxy URL as httpx wants it, with the credentials apart. The error for
+    one that cannot be is of the type httpx has for it, with a text of ours:
+    that of httpx repeats what is wrong, "host:80:user:password" too."""
+    if not isinstance(proxy, str):
+        return proxy
+    server, user, password = _split_proxy(proxy)
+    error: type[Exception]
+    try:
+        return httpx.Proxy(server, auth=(unquote(user), unquote(password)) if user or password else None)
+    except httpx.InvalidURL:
+        error = httpx.InvalidURL
+    except ValueError:
+        error = ValueError
+    raise error("proxy must be a URL as http://host:port or http://user:password@host:port")
+
+
 @contextmanager
 def _domain_client(
     owner: _Owner,
@@ -189,7 +207,7 @@ def _domain_client(
             follow_redirects=True,
             http2=http2,
             limits=_LIMITS,
-            proxy=owner.proxy,
+            proxy=_httpx_proxy(owner.proxy),
         ))
     client = _with_cookies(pooled.client, jar)
     pooled.calls += 1

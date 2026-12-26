@@ -3,14 +3,14 @@ from __future__ import annotations
 
 from collections.abc import Coroutine
 from typing import TYPE_CHECKING, Any, Optional
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote
 import asyncio
 from loguru import logger
 
 from ._response import Response, _check_size, _missing
 from ._retry import _DEFAULT_TOTAL_TIMEOUT, Retry, _or_none, _with_retry
 from ._state import _Owner, _req_loop_state
-from ._url import _check_url
+from ._url import _check_url, _split_proxy
 
 if TYPE_CHECKING:
     from playwright.async_api import Browser, Playwright, ProxySettings
@@ -37,12 +37,8 @@ def _is_permanent(error: Exception) -> bool:
 
 def _proxy_settings(proxy: str) -> ProxySettings:
     """A proxy URL as Playwright wants it, with the user and the password apart."""
-    parts = urlsplit(proxy)
-    return {
-        "server": parts._replace(netloc=parts.netloc.rpartition("@")[2]).geturl(),
-        "username": unquote(parts.username or ""),
-        "password": unquote(parts.password or ""),
-    }
+    server, user, password = _split_proxy(proxy)
+    return {"server": server, "username": unquote(user), "password": unquote(password)}
 
 
 class _Chromium:
