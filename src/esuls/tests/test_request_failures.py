@@ -7,6 +7,7 @@ only by their text; without it those tests are skipped.
 import asyncio
 import gc
 import os
+import subprocess
 import sys
 from collections.abc import Mapping
 from functools import partial
@@ -22,6 +23,7 @@ from esuls.request_cli import (
     AsyncRequest, Client, ClientClosedError, NetworkError, RequestError, Retry, TotalTimeoutError,
     close_domain_client, close_shared_client, make_request, make_request_cffi, make_request_playwright,
 )
+from esuls.request_cli._playwright import _hide_headless
 from esuls.request_cli._state import _req_loop_state
 from esuls.tests._server import DRIP, DROP, Tunnel
 
@@ -434,21 +436,72 @@ async def test_a_closing_reaches_the_client_of_a_proxy_that_failed(server, monke
     tunnel.close()
 
 
-@pytest.mark.parametrize("client, module", [(make_request_cffi, "curl_cffi"), (_playwright, "playwright.async_api"),
-                                            (_playwright, "playwright_stealth")])
+@pytest.mark.parametrize("client, module", [(make_request_cffi, "curl_cffi"), (_playwright, "playwright.async_api")])
 async def test_a_missing_extra_says_what_to_install(client, module, server):
     await close_shared_client()
     with patch.dict(sys.modules, {module: None}), pytest.raises(ModuleNotFoundError, match=r"esuls\[scraping\]"):
         await client(server.url, **AGAIN)
 
 
+def _kill(what):
+    """The browser of make_request_playwright, or the driver it runs on."""
+    if what == "driver":
+        subprocess.run(["pkill", "-KILL", "-P", str(os.getpid()), "-f", "run-driver"], check=True)
+        return
+
+    async def crash(browser):
+        await (await browser.new_browser_cdp_session()).send("Browser.crash")
+
+    asyncio.create_task(crash(_req_loop_state().chromium.browser)).add_done_callback(lambda crash: crash.exception())
+
+
+@pytest.mark.parametrize("when", ["before", "at the start", "during"])
 @pytest.mark.parametrize("dead", ["browser", "driver"])
-async def test_a_crash_is_not_a_failure_of_the_page(dead, server, chromium):
-    """Playwright has no type for the error of a driver that has died."""
-    chromium = _req_loop_state().chromium
-    if dead == "driver":
-        chromium.driver.result()._impl_obj._connection._transport._proc.kill()
-    else:
-        session = await chromium.browser.new_browser_cdp_session()
-        asyncio.ensure_future(session.send("Browser.crash")).add_done_callback(lambda crash: crash.exception())
+async def test_a_crash_is_not_a_failure_of_the_page(dead, when, server, chromium, monkeypatch):
+    """Playwright has no type for the error of a driver that has died, and since
+    1.66 none when a page closes. It costs one attempt, not two."""
+    killing = [dead]
+    if when == "before":
+        _kill(killing.pop())
+
+    async def hide(page):
+        if when == "at the start" and killing:
+            _kill(killing.pop())
+        await _hide_headless(page)
+
+    monkeypatch.setattr("esuls.request_cli._playwright._hide_headless", hide)
+    if when == "during":
+        server.hold = asyncio.Event()
+    call = asyncio.create_task(_playwright(server.url, max_attempt=2, exception_sleep=0, jitter=0))
+    if when == "during":
+        async with asyncio.timeout(10):
+            while not server.requests:
+                await asyncio.sleep(0.01)
+        _kill(killing.pop())
+        server.hold.set()
+    response = await call
+    assert not killing and response is not None and response.status_code == 200
+
+
+@pytest.mark.parametrize("step", range(4))
+async def test_a_call_cancelled_before_its_page_is_opened(step, server, chromium, monkeypatch):
+    """While Chromium is told what to say: the page is closed, the browser goes on."""
+    from playwright.async_api import CDPSession
+
+    browser, send, steps = _req_loop_state().chromium.browser, CDPSession.send, iter(range(4))
+
+    async def sending(self, *args):
+        for sent in (False, True):
+            if next(steps) == step:
+                call.cancel()
+            if not sent:
+                answer = await send(self, *args)
+        return answer
+
+    with monkeypatch.context() as patched:
+        patched.setattr(CDPSession, "send", sending)
+        call = asyncio.create_task(_playwright(server.url, **AGAIN))
+        await asyncio.wait([call])
+    assert call.cancelled()
     assert (await _playwright(server.url, **AGAIN)).status_code == 200
+    assert _req_loop_state().chromium.browser is browser and not browser.contexts

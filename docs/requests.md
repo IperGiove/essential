@@ -12,6 +12,7 @@ response. All take `http://` and `https://` URLs.
 - [Cookies and sessions](#cookies-and-sessions)
 - [Limits](#limits)
 - [Parameters](#parameters)
+- [Upgrading from 0.34](#upgrading-from-034)
 - [Upgrading from 0.33](#upgrading-from-033)
 
 ## Which client
@@ -77,7 +78,11 @@ asyncio.run(main())
 ```
 
 With `make_request_playwright`, `text` is the HTML after the scripts have run.
-It waits up to `wait_seconds` for the network to be quiet.
+It waits up to `wait_seconds` for the network to be quiet. The site sees the
+Chromium installed, with its version and system, in English (`en-US`); it is not
+told that it has no window or that a program drives it. A script that looks for
+that can still find out: from the plugins, `window.chrome` or WebGL, and from a
+popup, a shared worker or a service worker, that say `HeadlessChrome`.
 
 ```python
 import asyncio
@@ -529,6 +534,20 @@ async def main():
 
 asyncio.run(main())
 ```
+
+## Upgrading from 0.34
+
+Only `make_request_playwright` and `Client("playwright")`: tf-playwright-stealth
+is gone. Uninstall it if nothing else of yours uses it.
+
+| Before | Now | For the old behaviour |
+|---|---|---|
+| With Playwright 1.66, two pages in five failed with `net::ERR_INVALID_ARGUMENT`, and were repeated | They open | |
+| The site was told Chrome 92 to 99, on a system at random, and `HeadlessChrome` after a redirect | The Chromium installed, the same after a redirect, in frames and in workers | No option |
+| `Accept-Language` was a language at random: a page could come in any | `en-US,en` | No option |
+| `Referer` was a search engine at random, `DNT` 0 or 1 | Not sent | No option |
+| A frame that a script fills with `srcdoc` stayed empty | It has its content | |
+| `navigator.plugins`, `window.chrome` and the WebGL card were invented | Those of a Chromium without a window: no plugins, no `window.chrome`, SwiftShader | No option |
 
 ## Upgrading from 0.33
 

@@ -558,7 +558,7 @@ async def test_a_page_that_was_read_is_not_lost(server, kind, monkeypatch):
 async def test_closing_during_the_launch(monkeypatch):
     """At any moment of it: there is one launch, the request ends, and the
     driver that was started is stopped."""
-    monkeypatch.setattr("playwright_stealth.stealth_async", AsyncMock())
+    monkeypatch.setattr("esuls.request_cli._playwright._hide_headless", AsyncMock())
     for steps in range(30):
         launches = []
         driver = MagicMock(stop=AsyncMock())
@@ -607,7 +607,7 @@ async def test_closing_twice(server):
 def test_a_client_loads_only_what_it_uses():
     code = """
 import sys
-heavy = ("httpx", "curl_cffi", "playwright", "playwright_stealth")
+heavy = ("httpx", "curl_cffi", "playwright")
 import esuls
 assert not [m for m in heavy if m in sys.modules]
 esuls.Client("cffi"), esuls.Retry(), esuls.RequestError

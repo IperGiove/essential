@@ -87,7 +87,7 @@ async def browsers(monkeypatch, driver):
     monkeypatch.setattr(_playwright, "_ANSWER_SECONDS", 0.05)
     monkeypatch.setattr(_playwright, "_CLOSE_SECONDS", 0.3)
     with (patch("playwright.async_api.async_playwright", lambda: MagicMock(start=AsyncMock(return_value=driver))),
-          patch("playwright_stealth.stealth_async", AsyncMock())):
+          patch("esuls.request_cli._playwright._hide_headless", AsyncMock())):
         await _playwright._get_playwright_browser(_req_loop_state())
         yield launched
         async with asyncio.timeout(5):

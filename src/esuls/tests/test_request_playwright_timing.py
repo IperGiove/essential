@@ -36,7 +36,7 @@ async def browser(monkeypatch):
     driver.chromium.launch = AsyncMock(return_value=MagicMock(new_page=new_page, close=AsyncMock()))
     monkeypatch.setattr("playwright.async_api.async_playwright",
                         lambda: MagicMock(start=AsyncMock(return_value=driver)))
-    monkeypatch.setattr("playwright_stealth.stealth_async", AsyncMock())
+    monkeypatch.setattr("esuls.request_cli._playwright._hide_headless", AsyncMock())
     yield fake
     await close_shared_client()
 

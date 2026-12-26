@@ -56,7 +56,7 @@ async def pages_opened(status, **kwargs):
         return pages[-1]
 
     with (patch.object(_playwright, "_get_playwright_browser", AsyncMock(return_value=MagicMock(new_page=new_page))),
-          patch("playwright_stealth.stealth_async", AsyncMock())):
+          patch("esuls.request_cli._playwright._hide_headless", AsyncMock())):
         await make_request_playwright(
             "https://example.com", wait_seconds=0, exception_sleep=0, jitter=0, **kwargs)
     return len(pages)

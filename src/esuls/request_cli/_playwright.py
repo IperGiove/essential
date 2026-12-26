@@ -5,6 +5,7 @@ from collections.abc import Coroutine
 from typing import TYPE_CHECKING, Any, Optional
 from urllib.parse import unquote
 import asyncio
+import platform
 from loguru import logger
 
 from ._response import Response, _check_size, _missing
@@ -13,7 +14,7 @@ from ._state import _Owner, _req_loop_state, _take_cookies
 from ._url import _check_url, _split_proxy
 
 if TYPE_CHECKING:
-    from playwright.async_api import Browser, Playwright, ProxySettings
+    from playwright.async_api import Browser, Page, Playwright, ProxySettings
 
 _REDIRECT_STATUS_RANGE = range(300, 400)
 # Seconds a browser, a page or a driver has to close: one that hangs never does.
@@ -67,14 +68,13 @@ class _Chromium:
             # keep every caller waiting.
             async with asyncio.timeout(60):
                 await asyncio.wait([self.driver])
-                # Stealth handles fingerprint surface (webdriver flag,
-                # plugins, WebGL, chrome runtime, UA, etc.); browser args
-                # here are only sandbox/IPC concerns for headless runtime.
                 self.browser = await self.driver.result().chromium.launch(
                     headless=True,
                     args=[
                         "--no-sandbox",
                         "--disable-dev-shm-usage",
+                        # navigator.webdriver is false, as for a person.
+                        "--disable-blink-features=AutomationControlled",
                     ],
                     proxy=_proxy_settings(self.owner.proxy) if self.owner.proxy else None,
                 )
@@ -186,10 +186,63 @@ async def _end_page(owner: _Owner, browser: Browser, opening: asyncio.Task, ende
         async with asyncio.timeout(_CLOSE_SECONDS):
             page = await opening
             await page.close()
+        # Its driver has died: the close of Playwright 1.66 does not say it.
+        if not page.is_closed():
+            raise ConnectionError("the page is still open")
     except Exception as e:
         logger.debug(f"page.close() failed (ignored): {e!r}")
         if not hung:
             await _keep_browser(owner, browser)
+
+
+def _identity(product: str, user_agent: str) -> dict[str, Any]:
+    """Who a Chromium says it is when it has a window, from what one without says:
+    "HeadlessChrome/161.0.8219.4", and the same in the user agent, where one with
+    a window says "Chrome/161.0.0.0".
+
+    The brands are those that Chromium gives, with the one it makes up from its
+    version (GREASE), as "Not;A=Brand" 24 for 161.
+    """
+    version = product.partition("/")[2]
+    major = int(version.partition(".")[0])
+    signs = " (:-./);=?_"
+    made_up = f"Not{signs[major % 11]}A{signs[(major + 1) % 11]}Brand"
+    made_up_version = ("8", "99", "24")[major % 3]
+
+    def brands(chromium: str, other: str) -> list[dict[str, str]]:
+        both = [{"brand": "Chromium", "version": chromium}, {"brand": made_up, "version": other}]
+        return both if major % 2 else both[::-1]
+
+    system, machine = platform.system(), platform.machine().lower()
+    return {
+        "userAgent": user_agent.replace("HeadlessChrome", "Chrome").replace(version, f"{major}.0.0.0"),
+        "acceptLanguage": "en-US,en",
+        "userAgentMetadata": {
+            "brands": brands(str(major), made_up_version),
+            "fullVersionList": brands(version, f"{made_up_version}.0.0.0"),
+            "platform": {"Darwin": "macOS"}.get(system, system),
+            "platformVersion": "",
+            "architecture": "arm" if machine in ("arm64", "aarch64") else "x86",
+            "bitness": "64",
+            "model": "",
+            "mobile": False,
+        },
+    }
+
+
+async def _hide_headless(page: Page) -> None:
+    """Many sites refuse a "HeadlessChrome". Chromium itself is told what to say,
+    and so says the same in the headers, also after a redirect, in the page, its
+    frames and its workers. A script put into the page, or headers added to those
+    of Chromium, contradict it somewhere.
+
+    The windows that the page opens, and its shared and service workers, are not
+    told: they say "HeadlessChrome". The user agent of the context does not reach
+    them all either, and takes the brands away from the workers.
+    """
+    chromium = await page.context.new_cdp_session(page)
+    version = await chromium.send("Browser.getVersion")
+    await chromium.send("Emulation.setUserAgentOverride", _identity(version["product"], version["userAgent"]))
 
 
 async def _wait_network_idle(page, wait_seconds: float) -> None:
@@ -225,7 +278,7 @@ async def _request_playwright(
         raise ValueError(f"a browser opens a page with GET, not {method}")
 
     # set_default_timeout() below governs only Playwright actions issued
-    # AFTER it; it never covers browser.new_page(), stealth_async(), or
+    # AFTER it; it never covers browser.new_page(), _hide_headless(), or
     # page.close(). A wedged Chromium (a prior page hung the process while
     # is_connected() still reports True) makes those awaits block forever
     # with no bound, deadlocking every caller that shares the browser. Wrap
@@ -234,10 +287,6 @@ async def _request_playwright(
     # exceeds the sum of the inner timeouts (goto and challenge, networkidle
     # after each, content), so it only trips on a genuine hang, not a merely
     # slow page.
-    try:
-        from playwright_stealth import stealth_async
-    except ImportError:
-        raise _missing("playwright_stealth", "scraping")
     try:
         from playwright.async_api import Error
     except ImportError:
@@ -272,7 +321,7 @@ async def _request_playwright(
             async with asyncio.timeout(attempt_budget):
                 await asyncio.wait([opening])
                 page = opening.result()
-                await stealth_async(page)
+                await _hide_headless(page)
                 page.set_default_timeout(timeout_request * 1000)
 
                 # Track the final main-frame document response. JS cookie
@@ -394,13 +443,12 @@ async def make_request_playwright(
     retry_status_codes: list[int] | None = None,
     total_timeout: Optional[float] = _DEFAULT_TOTAL_TIMEOUT,
 ) -> Optional[Response]:
-    """Stealth-driven Playwright client for JS-rendered pages.
+    """Playwright client for JS-rendered pages.
 
-    Each new page is wrapped by tf-playwright-stealth, which owns the
-    anti-automation surface: navigator.webdriver, navigator.plugins,
-    WebGL vendor/renderer, chrome runtime, languages, UA + sec-ch-ua,
-    permissions, and a few more. We don't layer our own UA or
-    fingerprint hacks on top — stealth is the single source of truth.
+    The page is opened by the Chromium that is installed, which says so: its
+    real version and system, without "Headless", in English, and
+    navigator.webdriver is false. A script that looks for a browser without a
+    window still finds it, by its plugins or its WebGL.
 
     Use when httpx/curl_cffi return empty shells from Angular SPAs or
     JS-heavy sites. Same Response shape as the other clients.

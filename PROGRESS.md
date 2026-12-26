@@ -17,6 +17,7 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
 - Audit, `probe/`: no time limit for a whole response; checks one after another, each with new connections.
 - Known and not fixed: `Retry-After` ignored; charset of the HTML meta tag ignored; `make_request_cffi` and
   `make_request_playwright` take no `proxy` (`Client` does); `--no-sandbox` always on; httpx drops the caller's
-  `cookies=` after a redirect.
+  `cookies=` after a redirect; popups, shared and service workers say `HeadlessChrome`.
+- CI installs no Chromium (`ci.yml`): the tests that open real pages are skipped there.
 - Guides for db, pdf and probe, each the next time that part is modified.
 - Projects that move to 0.34: `profilazione` first (6 POST calls to check), `avascan` last (40). Both need anyio 4.16.0.

@@ -19,11 +19,25 @@
   cookie that the site had deleted: always with curl_cffi 0.16 or later, that a
   new install gets, and with the others if it was in a redirect. A request in
   progress during the deletion no longer puts it back.
+- With Playwright 1.66 two pages in five of `make_request_playwright` and
+  `Client("playwright")` failed with `net::ERR_INVALID_ARGUMENT`, and were
+  repeated: tf-playwright-stealth sent an `Accept-Encoding` drawn at random, and
+  Chromium now refuses those with a `*`.
+- The site sees the Chromium that is installed, the same in the page, its frames,
+  its workers and their requests. It was told a Chrome from 92 to 99, a language
+  and a `Referer` at random, and `HeadlessChrome` after a redirect; and frames
+  filled with `srcdoc` stayed empty. Popups, shared and service workers still say
+  `HeadlessChrome`.
+
+`esuls[scraping]` no longer installs tf-playwright-stealth.
+[Upgrading from 0.34](https://github.com/IperGiove/essential/blob/main/docs/requests.md#upgrading-from-034)
+says what a site saw before and sees now.
 
 ### Tests
 
-- They run on httpx 0.29.0 and curl_cffi 0.17.1, that a new install gets. The
-  minimums are the same, and the tests of the requests pass on those too.
+- They run on httpx 0.29.0, curl_cffi 0.17.1 and Playwright 1.66.1, that a new
+  install gets. The minimums are the same, and the tests of the requests pass on
+  those too.
 
 ## 0.34.0 — 2026-12-26
 
