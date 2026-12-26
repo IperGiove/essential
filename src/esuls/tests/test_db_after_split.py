@@ -18,6 +18,7 @@ import types
 import typing
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, make_dataclass
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -1855,3 +1856,110 @@ def test_every_lock_is_one_a_ctrl_c_does_not_leave_held():
     parts = Path(db_cli.__file__).parent / "_db"
     assert [p.name for p in parts.glob("*.py")
             if re.search(r"threading\.R?Lock\(|with [\w.]*fewer_writers", p.read_text())] == []
+
+
+async def test_a_block_does_not_write_over_what_a_task_of_it_saved_later(db):
+    """`save()` has taken the values of the row before the loop gets its step: with the step
+    before the write, a task that began in it changed the row, saved it, and the older
+    values went over it, both told True."""
+    async with db.transaction() as conn:
+        rows, now = [_Row(id=str(i)) for i in range(40)], {}
+
+        async def _done():
+            now["row"].n = 7
+            now["told"] = now["row"].id, await db.save(now["row"], conn=conn)
+        task = asyncio.create_task(_done())
+        for row in rows:
+            now["row"] = row
+            time.sleep(0.0005)
+            await db.save(row, conn=conn)
+        await task
+    id, told = now["told"]
+    assert told and (await db.get_by_id(id)).n == 7
+
+
+# ─── plain numbers in a TEXT column ──────────────────────────────────────
+
+@dataclass
+class _Plain(IdModel):
+    flag: bool | None = None
+    n: int | None = None
+    x: float | None = None
+
+
+@pytest.fixture
+def text_columns(tmp_path):
+    """The table of a class whose fields were aliases up to 0.28, or `str`."""
+    path = tmp_path / "text.db"
+    with contextlib.closing(sqlite3.connect(path)) as c:
+        c.executescript("""
+            CREATE TABLE t (id TEXT NOT NULL PRIMARY KEY, flag TEXT, n TEXT, x TEXT,
+                            created_at TEXT, updated_at TEXT);
+            INSERT INTO t (id, flag, n, x) VALUES
+                ('a', 'false', '9', '9.5'), ('b', 'true', '10', '10.0'),
+                ('c', '0', '100', '100.25'), ('d', '1', '5', '5.0'), ('e', NULL, NULL, NULL);
+        """)
+    return path
+
+
+async def test_a_plain_bool_in_a_text_column_reads_as_it_was_saved(text_columns):
+    """'0' and 'false' are strings that are not empty: a False read back True, and
+    `flag=False` did not find it."""
+    db = AsyncDB(text_columns, "t", _Plain)
+    try:
+        assert [r.flag for r in await db.find(order_by="id")] == [False, True, False, True, None]
+        await db.save(_Plain(id="f", flag=False), skip_errors=False)
+        await db.save(_Plain(id="g", flag=True), skip_errors=False)
+        await db.update_many({"flag": False}, id="b")
+        assert (await db.get_by_id("f")).flag is False
+        assert (await db.get_by_id("g")).flag is True
+
+        async def ids(**where):
+            return [r.id for r in await db.find(**where, order_by="id")]
+        assert await ids(flag=False) == await ids(flag__in=[False]) == ["a", "b", "c", "f"]
+        assert await ids(flag=True) == await ids(flag__neq=False) == ["d", "g"]
+        assert await db.count(flag=False) == 4
+        groups = await db.aggregate(group_by="flag", count=True)
+        assert {g["flag"]: g["count"] for g in groups} == {None: 1, False: 4, True: 2}
+    finally:
+        await db.close()
+
+
+async def test_a_text_column_stores_and_compares_as_the_declared_type(text_columns):
+    """Bound as they were, 1 and 1.0 of a `float` were two values, a Decimal was refused,
+    and a `bool` took "no"."""
+    db = AsyncDB(text_columns, "t", _Plain)
+    try:
+        await db.save(_Plain(id="f", n=7.0, x=1), skip_errors=False)
+        await db.save(_Plain(id="g", n=Decimal(7), x=Decimal("1.0")), skip_errors=False)
+        for same in (1, 1.0, Decimal(1)):
+            assert [r.id for r in await db.find(x=same, order_by="id")] == ["f", "g"], same
+        for same in (7, 7.0, Decimal(7)):
+            assert [r.id for r in await db.find(n=same, order_by="id")] == ["f", "g"], same
+            assert await db.count(n__in=[same, 1.5]) == 2
+        row = await db.get_by_id("f")
+        assert (row.n, type(row.n), row.x, type(row.x)) == (7, int, 1.0, float)
+        assert await db.aggregate(group_by="x", count=True, x__lt=2) == [{"x": 1.0, "count": 2}]
+        with pytest.raises(sa_exc.StatementError, match="Not a boolean value"):
+            await db.save(_Plain(id="h", flag="no"), skip_errors=False)
+        assert await db.count(x__like="10%") == 2                   # 10.0 and 100.25
+        assert await db.count(flag__between=(0.5, 2)) == 2
+    finally:
+        await db.close()
+
+
+async def test_plain_numbers_in_a_text_column_are_numbers(text_columns):
+    """They read as strings, and '10' came before '9'."""
+    db = AsyncDB(text_columns, "t", _Plain)
+    try:
+        await db.save(_Plain(id="f", n=20, x=20.5), skip_errors=False)
+        rows = {r.id: (r.n, r.x) for r in await db.find()}
+        assert rows == {"a": (9, 9.5), "b": (10, 10.0), "c": (100, 100.25), "d": (5, 5.0),
+                        "e": (None, None), "f": (20, 20.5)}
+        assert {type(n) for n, _ in rows.values()} == {int, type(None)}
+        assert {type(x) for _, x in rows.values()} == {float, type(None)}
+        assert [r.id for r in await db.find(n__gt=9, order_by="n")] == ["b", "f", "c"]
+        assert [r.id for r in await db.find(x__lt=10, order_by="-x")] == ["a", "d"]
+        assert [r.id for r in await db.find(n=10)] == ["b"]
+    finally:
+        await db.close()

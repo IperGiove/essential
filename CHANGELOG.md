@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### A plain `bool`, `int` or `float` in a TEXT column
+
+The column is TEXT where the field was a `NewType` or a `type X = ...` alias up to 0.28,
+or a `str`, and the table was not rebuilt. SQLite keeps a False there as '0', a string
+that is not empty: every value read back True, one saved a moment before too, and
+`flag=False` did not find the rows that held 'false'. An `int` and a `float` read back as
+strings. They are written, read, compared and ordered now as what the class declares,
+'true' and 'false' are rewritten once, and the log says that the column is TEXT.
+
 ## 0.34.0 — 2026-12-26
 
 ### Requests: what a caller has to check
