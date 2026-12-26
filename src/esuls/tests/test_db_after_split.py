@@ -1182,6 +1182,48 @@ async def test_the_cancellation_raised_is_the_one_that_came(tmp_path, monkeypatc
     await db.close()
 
 
+def test_writes_that_give_up_do_not_leave_a_thread_each(tmp_path):
+    """With two loops waiting, the place one gave up was taken for lost."""
+    db = asyncio.run(_save(tmp_path / "a.db", 1))
+    held = sqlite3.connect(db.db_path, isolation_level=None)
+    code = """if True:
+        import asyncio, sys
+        from esuls.db_cli import AsyncDB
+        from esuls.tests.test_db_after_split import _Row
+        async def main():
+            db = AsyncDB(sys.argv[1], "rows", _Row)
+            async with db.transaction() as conn:
+                await db.save(_Row(id="other"), conn=conn)
+                print("in", flush=True)
+                await asyncio.to_thread(sys.stdin.read, 1)
+            await db.close()
+        asyncio.run(main())
+    """
+    other = subprocess.Popen([sys.executable, "-c", code, db._path_str],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    assert other.stdout.readline() == b"in\n"
+
+    async def _give_up():
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(0.02):
+                await db.save(_Row(id="mine"))
+
+    def _use():
+        for _ in range(40):
+            asyncio.run(_give_up())
+    users = [threading.Thread(target=_use) for _ in range(3)]
+    try:
+        for user in users:
+            user.start()
+        for user in users:
+            user.join()
+        assert sum(t.name == "esuls-turn" for t in threading.enumerate()) <= 20
+    finally:
+        other.communicate(b"x")
+        held.close()
+    asyncio.run(db.close())
+
+
 # ─── a lock a Ctrl-C leaves held ─────────────────────────────────────────
 
 def _held_by_this_thread(lock) -> bool:

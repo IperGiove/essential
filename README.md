@@ -385,7 +385,9 @@ print(await db.list_migrations())
   connections). A filter `name__in=[...]` takes any number of values.
 - Cross-loop reuse is supported: the same `AsyncDB` instance survives
   multiple `asyncio.run()` calls, and may be used by several loops at once,
-  because locks and writer connections are the running loop's.
+  because locks and writer connections are the running loop's. Each loop that writes
+  keeps some 7 file descriptors on a file until it ends: a server with a loop in each of
+  160 threads goes past the usual limit of 1024 (`ulimit -n`).
 - `await db.close()` (or `async with AsyncDB(...)`) is required for
   clean fd release. Skipping it keeps the file's connections open until the
   process exits (a `ResourceWarning` then, with warnings enabled); the

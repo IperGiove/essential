@@ -207,8 +207,12 @@ class _Place:
                     return False        # of a database since replaced
                 if self.has_next:       # let go by `drop()`
                     fcntl.fcntl(self.fd, _OFD_SETLK, self.gen.take_next)
+            except BlockingIOError:
+                # Another is next now. Its thread sleeps on the turn all the same: left
+                # there, every write that gave up beside a long one left a thread more.
+                self.has_next = False
             except OSError:
-                return False            # another is next now
+                return False
             self.dropped = False
             self._begin(loop, arrived)
             return True
