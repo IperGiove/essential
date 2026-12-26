@@ -8,18 +8,21 @@ import asyncio
 import gc
 import os
 import sys
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
 import pytest
 import pytest_asyncio
 from loguru import logger
 
 from esuls.request_cli import (
-    AsyncRequest, close_shared_client, make_request, make_request_cffi, make_request_playwright,
+    AsyncRequest, Client, NetworkError, RequestError, Retry, TotalTimeoutError, close_shared_client, make_request,
+    make_request_cffi, make_request_playwright,
 )
 from esuls.request_cli._state import _req_loop_state
-from esuls.tests._server import DRIP, DROP
+from esuls.tests._server import DRIP, DROP, Tunnel
 
 
 async def _async_request(url, verify_ssl=True, **kwargs):
@@ -288,6 +291,60 @@ async def test_a_call_that_ends_while_it_connects(client, server, tls):
     finally:
         gc.enable()
     assert not wrong
+
+
+@pytest.mark.parametrize("failure", ["silent", "not tls"])
+@pytest.mark.parametrize("who", ["Client", "AsyncRequest", "make_request"])
+async def test_a_proxy_that_fails_does_not_stop_the_calls_after(server, monkeypatch, who, failure):
+    """httpcore never gives back the place, one of 20, of a tunnel whose TLS
+    handshake failed, and leaves its socket open if a cancellation ended it. A
+    call in progress on the same client gets to its end."""
+    tunnel = Tunnel(urlsplit(await server.listen(tls=True)).port)
+    proxy = await tunnel.listen()
+    for name in ("NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy", "https_proxy", "HTTPS_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    if who != "Client":
+        monkeypatch.setenv("HTTPS_PROXY", proxy)
+
+    async def open_tunnels(expected):
+        for _ in range(200):
+            if tunnel.connections == expected:
+                break
+            await asyncio.sleep(0.01)
+        return tunnel.connections
+
+    async with (Client(proxy=proxy, verify_ssl=False, retry=Retry(attempts=1)) as client,
+                AsyncRequest(verify_ssl=False) as session):
+        async def ask(total_timeout):
+            if who == "Client":
+                try:
+                    return (await client.get("https://site.test/", total_timeout=total_timeout)).status_code
+                except RequestError as e:
+                    return type(e)
+            call = session.request if who == "AsyncRequest" else partial(make_request, verify_ssl=False)
+            response = await call("https://site.test/", max_attempt=1, total_timeout=total_timeout)
+            return response and response.status_code
+
+        server.hold = finish = asyncio.Event()
+        slow = asyncio.create_task(ask(60))
+        async with asyncio.timeout(5):
+            while not server.requests:
+                await asyncio.sleep(0.01)
+        server.hold = None
+
+        tunnel.failure = failure
+        expected = TotalTimeoutError if failure == "silent" else NetworkError
+        for _ in range(25):
+            assert await ask(0.05 if failure == "silent" else 5) is (expected if who == "Client" else None)
+        assert await open_tunnels(1) == 1
+
+        tunnel.failure = ""
+        assert await ask(5) == 200
+        finish.set()
+        assert await slow == 200
+    await close_shared_client()
+    assert await open_tunnels(0) == 0
+    tunnel.close()
 
 
 @pytest.mark.parametrize("client, module", [(make_request_cffi, "curl_cffi"), (_playwright, "playwright.async_api"),

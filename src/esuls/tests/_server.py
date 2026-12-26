@@ -48,6 +48,7 @@ class Server:
     answers: list[int] = field(default_factory=lambda: [200])
     body: bytes = b"{}"
     reply: Callable[[Request], tuple[int, list[str], bytes]] | None = None
+    hold: asyncio.Event | None = None  # the requests that arrive are answered once it is set
     requests: list[Request] = field(default_factory=list)
     url: str = ""
     connections: int = 0      # open now
@@ -84,6 +85,8 @@ class Server:
                 headers = {k.lower(): v for k, v in (line.split(": ", 1) for line in lines if line)}
                 await reader.readexactly(int(headers.get("content-length", 0)))
                 self.requests.append(Request(method, target, headers))
+                if self.hold is not None:
+                    await self.hold.wait()
                 status, extra, body = self._answer(self.requests[-1])
                 if status == DROP:
                     break
@@ -96,6 +99,47 @@ class Server:
                 writer.write("\r\n".join([f"HTTP/1.1 {status} X", *extra, f"Content-Length: {len(body)}",
                                           "", ""]).encode("latin1") + body)
                 await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            self.connections -= 1
+            writer.close()
+
+
+@dataclass
+class Tunnel:
+    """A proxy for https. Whatever the host, it leads to `port`; or, with a
+    `failure`, to a TLS handshake that never ends, or to something not TLS."""
+
+    port: int
+    failure: str = ""         # "silent" or "not tls"
+    connections: int = 0      # open now
+
+    async def listen(self) -> str:
+        self._listener = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        return f"http://127.0.0.1:{self._listener.sockets[0].getsockname()[1]}"
+
+    def close(self) -> None:
+        self._listener.close()
+
+    async def _handle(self, reader, writer) -> None:
+        async def carry(source, to) -> None:
+            while data := await source.read(65536):
+                to.write(data)
+            to.close()
+
+        self.connections += 1
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.1 200 X\r\n\r\n")
+            if self.failure:
+                if self.failure == "not tls":
+                    await reader.read(65536)
+                    writer.write(b"HTTP/1.1 400 X\r\n\r\n")
+                await reader.read()
+            else:
+                site = await asyncio.open_connection("127.0.0.1", self.port)
+                await asyncio.gather(carry(reader, site[1]), carry(site[0], writer))
         except (asyncio.IncompleteReadError, ConnectionError):
             pass
         finally:

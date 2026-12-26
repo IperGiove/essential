@@ -251,16 +251,27 @@ async def close_domain_client(url: str, http2: Optional[bool] = None) -> None:
         await asyncio.wait(closings)
 
 
-def _close_if_tls_fails() -> Callable[..., Coroutine[Any, Any, None]]:
-    """For the `trace` that httpcore calls at each step: up to 1.0.9, the last, a
-    request cancelled during the TLS handshake leaves its connection open."""
+def _when_tls_fails(pool: Dict[str, _PooledClient], key: str) -> Callable[..., Coroutine[Any, Any, None]]:
+    """The `trace` that httpcore calls at each step, for a call that uses the
+    client `key`. It does what httpcore, up to 1.0.9, the last, does not when the
+    TLS handshake fails:
+
+    - it closes the connection, that a cancellation leaves open;
+    - through a proxy, the connection keeps its place in the client for ever, and
+      after 20 no call would have one: the client is taken out of `pool`. The
+      calls that are using it go on, and the last one closes it.
+    """
+    pooled = pool.get(key)
     connection: Any = None
 
     async def trace(event: str, info: Dict[str, Any]) -> None:
         nonlocal connection
-        if event == "connection.connect_tcp.complete":
+        layer, _, step = event.partition(".")
+        if step == "connect_tcp.complete":
             connection = info["return_value"]
-        elif event == "connection.start_tls.failed":
+        elif step == "start_tls.failed":
+            if layer != "connection" and pool.get(key) is pooled:
+                pool.pop(key, None)
             await connection.aclose()
 
     return trace
@@ -280,8 +291,7 @@ async def _stream_with_body_cap(
 
     `params` comes apart from `url`, which is logged: it can hold an API key.
     """
-    async with client.stream(method, _with_params(url, params), **request_kwargs,
-                             extensions={"trace": _close_if_tls_fails()}) as resp:
+    async with client.stream(method, _with_params(url, params), **request_kwargs) as resp:
         try:
             declared = int(resp.headers.get("content-length") or 0)
         except ValueError:
@@ -360,7 +370,9 @@ async def _request_httpx(
     }
     if domain is None:
         domain = _extract_domain(url)
+    key = _client_key(domain, http2, verify_ssl)
     with _domain_client(owner, domain, jar, http2, verify_ssl) as client:
+        request_kwargs["extensions"] = {"trace": _when_tls_fails(owner.domain_clients, key)}
         return await _with_retry(
             owner,
             lambda: _stream_with_body_cap(client, method, url, params, request_kwargs, max_body_bytes),
@@ -370,7 +382,7 @@ async def _request_httpx(
             is_permanent=lambda e: isinstance(e, _PERMANENT_ERRORS),
             retry=retry,
             total_timeout=total_timeout,
-            client=_client_key(domain, http2, verify_ssl),
+            client=key,
         )
 
 

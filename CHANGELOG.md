@@ -60,6 +60,8 @@ says how to get the old behaviour back.
   are cancelled, also if that is while they connect: some went on for ever, some
   left the connection open. The `http` extra now needs anyio 4.16.0, where the
   first of the two is fixed.
+- With a proxy, an https request whose TLS handshake failed kept one of the 20
+  places of its domain: after 20 of them no call to it could connect.
 - Calls that give up while Chromium starts, or cannot start, no longer leave a
   queue of launches, one after the other, that closing had to wait for.
 
