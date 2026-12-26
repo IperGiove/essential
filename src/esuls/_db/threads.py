@@ -271,6 +271,7 @@ class _WriterThread:
         does; the future has its outcome."""
         loop = asyncio.get_running_loop()
         fut = loop.create_future()
+        job = loop, fut, functools.partial(contextvars.copy_context().run, fn)
         with self._guard:
             if self._thread is None:
                 # Daemon: idle, it must not hold up the interpreter's exit.
@@ -280,7 +281,7 @@ class _WriterThread:
                 thread.start()
                 self._thread = thread
             self._left += 1
-            self._jobs.put((loop, fut, functools.partial(contextvars.copy_context().run, fn)))
+            self._jobs.put(job)
         return fut
 
     async def run(self, fn: Callable[[], Any]) -> Any:
