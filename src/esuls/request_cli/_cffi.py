@@ -29,8 +29,19 @@ def _get_session_cffi(owner: _Owner, verify_ssl: bool) -> Any:
     """
     if verify_ssl not in owner.cffi_sessions:
         from curl_cffi import CurlInfo, CurlOpt
-        from curl_cffi.requests import AsyncSession
-        owner.cffi_sessions[verify_ssl] = AsyncSession(
+        from curl_cffi.requests import AsyncSession, exceptions
+
+        class Session(AsyncSession):
+            def _parse_response(self, *args: Any, **kwargs: Any) -> Any:
+                """The line between who calls and the server. Before the transfer
+                curl_cffi raises for a mistake in the call; here it reads what
+                the server sent, and fails with whatever its code runs into."""
+                try:
+                    return super()._parse_response(*args, **kwargs)
+                except Exception as e:
+                    raise exceptions.RequestException(f"answer that cannot be read: {e!r}") from e
+
+        owner.cffi_sessions[verify_ssl] = Session(
             impersonate="chrome",
             timeout=30,
             verify=verify_ssl,
@@ -142,8 +153,7 @@ async def make_request_cffi(
         send,
         method=method,
         url=url,
-        # UnicodeDecodeError: curl_cffi wants utf-8 in the headers.
-        errors=(CurlError, OSError, UnicodeDecodeError),
+        errors=(CurlError, OSError),
         is_permanent=lambda e: isinstance(
             e, (exceptions.InvalidSchema, exceptions.InvalidURL, exceptions.TooManyRedirects)),
         max_attempt=max_attempt,

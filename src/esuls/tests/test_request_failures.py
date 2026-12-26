@@ -172,6 +172,17 @@ async def test_a_redirect_to_a_wrong_url(client, server, place):
     assert await client(server.url, **AGAIN) is None
 
 
+@no_browser
+@pytest.mark.parametrize("header", ["  folded: 1", "X: a\rb", "HTTP/x: 1\r\n  folded: 1"], ids=["folded", "cr", "http"])
+@pytest.mark.parametrize("status", [200, 302])
+async def test_headers_that_cannot_be_read(client, server, status, header):
+    """curl takes them, and it is curl_cffi that fails on what it has received.
+    The mistake is of the server here too: None, or the page for who can."""
+    server.reply = lambda request: (status, [header, "Location: /"], b"")
+    response = await client(server.url, **AGAIN)
+    assert response is None or response.status_code == 200
+
+
 @clients(make_request, make_request_cffi)
 @pytest.mark.parametrize("during_the_wait", [True, False])
 async def test_everything_is_closed_during_the_call(client, server, during_the_wait):
