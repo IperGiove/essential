@@ -1528,6 +1528,53 @@ async def test_a_cancel_after_that_of_a_scope_is_not_taken_for_the_scopes(
     assert e.value.args == left
 
 
+@pytest.mark.parametrize("who", ["block", "child"])
+def test_a_block_ends_after_a_ctrl_c_that_took_what_keeps_its_connection(tmp_path, who):
+    """It came between taking the connection for a batch and giving it back: the ROLLBACK
+    waited for that for ever, and with it every other write."""
+    db = AsyncDB(tmp_path / "a.db", "rows", _Row)
+
+    async def _interrupted(conn):
+        await conn.alone().__aenter__()
+        raise ValueError("a Ctrl-C")
+
+    async def _block():
+        async with db.transaction() as conn:
+            await db.save(_Row(id="undone"), conn=conn)
+            if who == "block":
+                await _interrupted(conn)
+            await asyncio.gather(_interrupted(conn))
+    loop = asyncio.new_event_loop()
+    try:
+        loop.call_later(5, loop.stop)
+        with pytest.raises(ValueError):
+            loop.run_until_complete(_block())
+        assert loop.run_until_complete(db.save(_Row(id="after")))
+        assert loop.run_until_complete(db.count()) == 1
+        loop.run_until_complete(db.close())
+    finally:
+        loop.close()
+
+
+async def test_a_block_goes_on_after_a_ctrl_c_in_a_task_of_it(db):
+    async with db.transaction() as conn:
+        go = threading.Event()
+        ended = []
+
+        async def _interrupted():
+            keep = conn.alone()
+            await keep.__aenter__()
+            conn._thread.submit(lambda: (go.wait(), ended.append(True)))
+            raise ValueError("a Ctrl-C")
+        with pytest.raises(ValueError):
+            await asyncio.create_task(_interrupted())
+        threading.Timer(0.05, go.set).start()
+        async with asyncio.timeout(5):
+            assert await db.save(_Row(id="1"), conn=conn)
+        assert ended                            # not beside the job of that task
+    assert await db.count() == 1
+
+
 async def test_a_close_that_is_cancelled_leaves_nothing_of_the_file(tmp_path, monkeypatch):
     from esuls._db.files import _kept
     db = await _save(tmp_path / "a.db", 1)

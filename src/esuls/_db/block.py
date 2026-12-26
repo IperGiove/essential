@@ -112,12 +112,15 @@ class _Alone:
         self.conn, self.keeping = conn, keeping
 
     async def __aenter__(self) -> None:
+        self.conn.take_back()
         await self.keeping.acquire()
+        self.conn.keeper = asyncio.current_task()
         if self.conn.done:
-            self.keeping.release()
+            await self.__aexit__()
             raise sa_exc.ResourceClosedError("This Connection is closed")
 
     async def __aexit__(self, *_: object) -> None:
+        self.conn.keeper = None
         self.keeping.release()
 
 
@@ -141,7 +144,8 @@ class _TransactionConn(_AwaitableConn):
 
     __slots__ = (
         "writer", "sqlite", "_dbapi", "_sa", "_trans", "_lost", "path", "loop", "done",
-        "on_commit", "_results", "_thread", "_keeping", "_user", "_changes_before",
+        "on_commit", "_results", "_thread", "_keeping", "keeper", "_user",
+        "_changes_before",
     )
 
     def __init__(self, writer: _Writer, dbapi: _WriterConnection, path: str,
@@ -165,6 +169,7 @@ class _TransactionConn(_AwaitableConn):
         # Held by a task that keeps the connection over an `await`; made for
         # the first one. And the thread that uses the connection then.
         self._keeping: asyncio.Lock | None = None
+        self.keeper: asyncio.Task | None = None
         self._user: int | None = None
         # Run once the transaction has committed.
         self.on_commit: list = []
@@ -239,8 +244,19 @@ class _TransactionConn(_AwaitableConn):
         """Wait for those who keep the connection, or came before. The caller must do what
         it has to without another `await`."""
         if self._keeping is not None and self.awaited:
+            self.take_back()
             async with self._keeping:
                 pass
+
+    def take_back(self) -> None:
+        """Give the connection back for a task that a Ctrl-C ended, or took past its
+        release: nobody else would, and the ROLLBACK of the block waited for ever. Whoever
+        has it writes in `keeper` that it does before any other task runs."""
+        keeping, keeper = self._keeping, self.keeper
+        if (keeping is not None and keeping.locked()
+                and (keeper is None or keeper.done() or keeper is asyncio.current_task())):
+            self.sqlite.wait_for_thread()       # at its job still
+            keeping.release()
 
     async def settled(self) -> asyncio.CancelledError | None:
         """`free()` to its end: the cancellation that came meanwhile, if one did."""
