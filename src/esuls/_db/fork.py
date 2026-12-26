@@ -5,6 +5,7 @@ Imported for what it registers with `os.register_at_fork`.
 import contextlib
 import os
 import weakref
+from collections.abc import Iterable
 
 from .files import _files, _kept, _Opened
 from .state import _db_state_guard, _loops, _open_in_the_parent
@@ -14,6 +15,23 @@ from .turns import _TURNS, _detach, _open_turns, _turn_fds, _turn_fds_guard
 # connections do not survive a fork, and closing them in the child may undo the
 # parent's locks. Kept here so that they are never garbage collected.
 _inherited_at_fork: list = []
+
+
+def _open_files() -> set[tuple[int, int]]:
+    """Of this process, as (device, inode). The kernel's word and not ours: a read given up
+    by a timeout keeps its connection after `close()`, and the program may have opened a
+    file with `sqlite3`."""
+    fds: Iterable[str | int]
+    try:
+        fds = os.listdir("/proc/self/fd")
+    except OSError:                     # no /proc here
+        fds = range(min(os.sysconf("SC_OPEN_MAX"), 1 << 16))
+    found = set()
+    for fd in fds:
+        with contextlib.suppress(OSError):      # the listing's own, for one
+            stat = os.fstat(int(fd))
+            found.add((stat.st_dev, stat.st_ino))
+    return found
 
 
 def _forget_the_parents_connections() -> None:
@@ -29,21 +47,15 @@ def _forget_the_parents_connections() -> None:
     # it at the fork, and nobody in the child would ever release it.
     _db_state_guard._at_fork_reinit()           # type: ignore[attr-defined]
     with _db_state_guard:
+        _open_in_the_parent.update(_open_files())
         files = list(_files.values())
-        # Also by a loop that `close()` waited for in vain.
-        connected = {
-            file for this in _loops.values() for file, here in this.files.items()
-            if here.connected()}
         _inherited_at_fork.append((
             [file.opened for file in files], list(_loops.values()),
         ))
         _loops.clear()
         _kept.clear()
     for file in files:
-        was = file.opened
-        if was.reader is not None or file in connected:
-            _open_in_the_parent.add(file.path)
-        was.wal_fd.drop()               # the child's copy of the parent's
+        file.opened.wal_fd.drop()       # the child's copy of the parent's
         file.opened, file.fsync_failed = _Opened(file.path), None
         users, file.users = list(file.users), weakref.WeakSet()
         for db in users:

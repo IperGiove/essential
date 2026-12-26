@@ -105,6 +105,11 @@ On such a column `find(order_by="c", limit=10)` sorted the table on the event lo
 
 ### Older
 
+- **A forked child lost rows it had been told were saved**, if the parent had closed the
+  file with a read still running: a `find()` given up by a timeout, a `stream()` left
+  halfway. `close()` does not wait for those, and the child took the file for closed: of
+  1500 saves told True 205 were in it. It refuses the file now, with the same
+  `RuntimeError` as for one not closed; and one the parent has open with `sqlite3`.
 - **Four processes writing transactions of 20 ms or more one after the other**: one
   of them could wait 10-30 s, up to "database is locked", with nobody stopped. Now
   0.12 s at most.

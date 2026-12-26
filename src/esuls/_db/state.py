@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import contextvars
 import functools
+import os
 import threading
 import weakref
 from collections.abc import AsyncGenerator, Callable
@@ -118,16 +119,24 @@ def _forget(loop: asyncio.AbstractEventLoop) -> None:
             here.end()
 
 
-# Files the parent had open when this process was forked from it.
-_open_in_the_parent: set[str] = set()
+# The files the parent had open when this process was forked from it, as (device, inode):
+# so SQLite knows them too, whatever the path.
+_open_in_the_parent: set[tuple[int, int]] = set()
 
 
-def _refuse_if_open_in_the_parent(key: str) -> None:
-    if key in _open_in_the_parent:
+def _refuse_if_open_in_the_parent(path: str) -> None:
+    if not _open_in_the_parent:
+        return
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return                          # not there: a new file
+    if (stat.st_dev, stat.st_ino) in _open_in_the_parent:
         raise RuntimeError(
-            f"{key} was open in the parent when this process was forked from "
-            f"it, and SQLite cannot be used across a fork: close() every "
-            f"AsyncDB on it before forking, or start processes with 'spawn'"
+            f"{path} was open in the parent when this process was forked from "
+            f"it, and SQLite cannot be used across a fork: before forking close() every "
+            f"AsyncDB on it and any other connection, with no read still running, or "
+            f"start processes with 'spawn'"
         )
 
 

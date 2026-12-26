@@ -344,7 +344,9 @@ print(await db.list_migrations())
 - Forking: SQLite cannot be used across a `fork()`. `close()` every AsyncDB
   before forking workers (gunicorn `--preload`, multiprocessing with
   "fork"), or start them with "spawn"; a child that finds a file the parent
-  had open raises `RuntimeError` instead of losing what it writes.
+  had open raises `RuntimeError` instead of losing what it writes. The same if the
+  parent had it open with `sqlite3`, or a read was still running: one given up by a
+  timeout, or a `stream()`, keeps the file open after `close()` until it ends.
 - A write cancelled while its COMMIT runs (`task.cancel()`, `asyncio.timeout`)
   raises `CancelledError` or `TimeoutError`, and may be in the file all the same:
   whole, never in part. As with `sqlite3` in a thread, only the file tells;

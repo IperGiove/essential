@@ -38,12 +38,35 @@ def _open_files(path):
     return out
 
 
+async def _save_and_close(db, name):
+    await db.save(TestItem(name=name, value=0), skip_errors=False)
+    await db.close()
+
+
+def _saved_by_a_child(db):
+    """What a child forked now says of a save: "saved", or the error."""
+    ours, childs = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            asyncio.run(_save_and_close(db, "child"))
+            os.write(childs, b"saved")
+        except BaseException as e:
+            os.write(childs, type(e).__name__.encode())
+        finally:
+            os._exit(0)
+    os.waitpid(pid, 0)
+    os.close(childs)
+    with open(ours) as answer:
+        return answer.read()
+
+
 class _InAThread:
     """An event loop that runs in a thread of its own."""
 
     def __init__(self):
         self.loop = asyncio.new_event_loop()
-        self.thread = threading.Thread(target=self.loop.run_forever)
+        self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
         self.thread.start()
 
     def start(self, coro):
@@ -416,42 +439,81 @@ def test_close_does_not_wait_for_a_checkpoint_whose_loop_has_stopped(temp_db, mo
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")       # a fork, with threads
 @linux
 def test_a_child_refuses_a_file_that_close_could_not_close(temp_db, monkeypatch):
-    """A loop stopped as its write waited: `close()` gives up on it with a warning, and
+    """A loop stopped inside a transaction: `close()` gives up on it with a warning, and
     the child, that saw a file closed, lost rows it had been told were saved."""
     monkeypatch.setattr(db_cli, "_WRITE_LOCK_TIMEOUT", 0.3)
     db = AsyncDB(temp_db, "items", TestItem)
     loop = asyncio.new_event_loop()
-    loop.run_until_complete(db.save(TestItem(name="a", value=0), skip_errors=False))
-    another = sqlite3.connect(temp_db, isolation_level=None)
 
-    async def _stop_as_it_waits():
-        another.execute("BEGIN IMMEDIATE")
-        kept.append(asyncio.ensure_future(db.save(TestItem(name="late", value=0))))
-        await _until(db._file.here().lock.locked)
-    kept = []
-    loop.run_until_complete(_stop_as_it_waits())
-    another.close()
+    async def _stop_halfway():
+        kept.append(asyncio.ensure_future(_write()))
+        await begun.wait()
+
+    async def _write():
+        async with db.transaction() as conn:
+            await db.save(TestItem(name="late", value=0), conn=conn)
+            begun.set()
+            await go.wait()
+    kept, begun, go = [], asyncio.Event(), asyncio.Event()
+    loop.run_until_complete(_stop_halfway())
     asyncio.run(db.close())
     assert _open_files(temp_db)
-    ours, childs = os.pipe()
-    pid = os.fork()
-    if pid == 0:
-        try:
-            asyncio.run(db.save(TestItem(name="child", value=0), skip_errors=False))
-            os.write(childs, b"saved")
-        except BaseException as e:
-            os.write(childs, type(e).__name__.encode())
-        finally:
-            os._exit(0)
-    os.waitpid(pid, 0)
-    os.close(childs)
-    with open(ours) as answer:
-        assert answer.read() == "RuntimeError"
-    kept[0].cancel()
-    loop.run_until_complete(asyncio.wait(kept))
+    assert _saved_by_a_child(db) == "RuntimeError"
+    go.set()
+    loop.run_until_complete(asyncio.gather(*kept))
     loop.run_until_complete(db.close())
     loop.close()
     assert not _open_files(temp_db)
+    assert _names(temp_db) == {"late"}
+
+
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")       # a fork, with threads
+@linux
+def test_a_child_refuses_a_file_that_a_read_still_has_open(temp_db):
+    """`close()` waits for the writes, not for the reads. The child of a program that had
+    given up a `find()` was told of 1500 saves, and 310 were in the file."""
+    db = AsyncDB(temp_db, "items", TestItem)
+    going, go, over = threading.Event(), threading.Event(), threading.Event()
+
+    async def _give_up_a_read():
+        await db.save(TestItem(name="a", value=0), skip_errors=False)
+        reads.append(asyncio.ensure_future(asyncio.to_thread(_read)))
+        await asyncio.to_thread(going.wait, 10)
+        await db.close()
+
+    def _read():
+        with db._reader.connect() as conn:
+            conn.exec_driver_sql("SELECT * FROM items").fetchall()
+            going.set()
+            go.wait(10)
+        over.set()
+    reads = []
+    loop = asyncio.new_event_loop()
+    loop.run_until_complete(_give_up_a_read())
+    assert _open_files(temp_db)
+    assert _saved_by_a_child(db) == "RuntimeError"
+    go.set()
+    assert over.wait(10)
+    assert not _open_files(temp_db)
+    assert _saved_by_a_child(db) == "saved"
+    loop.run_until_complete(asyncio.wait(reads))
+    loop.close()
+    assert _names(temp_db) == {"a", "child"}
+
+
+@linux
+def test_a_child_refuses_a_file_the_program_has_open_with_sqlite3(temp_db, tmp_path):
+    """By any of its names, and no other file: one made anew in its place is another."""
+    db = AsyncDB(temp_db, "items", TestItem)
+    asyncio.run(_save_and_close(db, "a"))
+    link = tmp_path / "link.db"
+    link.symlink_to(temp_db)
+    with contextlib.closing(sqlite3.connect(link)) as conn:
+        conn.execute("SELECT * FROM items").fetchall()
+        assert _saved_by_a_child(db) == "RuntimeError"
+        assert _saved_by_a_child(AsyncDB(tmp_path / "other.db", "items", TestItem)) == "saved"
+        os.unlink(temp_db)
+        assert _saved_by_a_child(db) == "saved"
 
 
 async def test_a_ctrl_c_as_a_thread_starts_waits_for_its_work(monkeypatch):
