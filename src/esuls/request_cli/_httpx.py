@@ -355,14 +355,14 @@ async def _request_httpx(
     jar = _AsciiCookieJar()
     if keep_cookies:
         jar = owner.cookies.setdefault(("httpx", verify_ssl), jar)
-    headers = headers.copy() if headers else {}
+    sent = httpx.Headers(headers or None)  # any mapping, or pairs: a dict would keep one of two with the same name
     if add_user_agent:
-        headers["User-Agent"] = await _get_user_agent()
+        sent["User-Agent"] = await _get_user_agent()
     request_kwargs = {
         "json": json_data,
         "files": {name: (filename, content, content_type)
                   for name, (filename, content, content_type) in (files or {}).items()} or None,
-        "headers": headers,
+        "headers": sent,
         "timeout": timeout_request,
         "data": form_data or data,
         "cookies": cookies,

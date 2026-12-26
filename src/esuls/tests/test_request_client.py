@@ -185,6 +185,38 @@ def test_a_client_that_cannot_be_made(arguments, error, says):
         Client(**arguments)
 
 
+@pytest.mark.parametrize("kind", ["httpx", "cffi", "playwright"])
+@pytest.mark.parametrize("proxy, error", [
+    ("http://me:secret@host:abc", ValueError),
+    ("http://me:secret@host:99999", ValueError),
+    ("http://me:secret@host:0", ValueError),
+    ("http://me:secret@host:80\n", ValueError),
+    ("http://me:sec/ret@host:80", ValueError),
+    ("http://[me:secret", ValueError),
+    ("http://", ValueError),
+    ("ftp://me:secret@host:80", ValueError),
+    ("", ValueError),
+    (8080, TypeError),
+])
+def test_a_proxy_that_cannot_be_one(kind, proxy, error):
+    """Said when the client is made, for every kind, and without the password."""
+    with pytest.raises(error, match="proxy must be") as raised:
+        Client(kind, proxy=proxy)
+    assert "sec" not in str(raised.value)
+    assert raised.value.__context__ is None
+
+
+@pytest.mark.parametrize("kind, schemes", [
+    ("httpx", "http https socks5 socks5h"),
+    ("cffi", "http https socks4 socks4a socks5 socks5h"),
+    ("playwright", "http https socks4 socks5"),
+])
+def test_the_proxies_of_each_kind(kind, schemes):
+    for scheme in schemes.split():
+        for host in ("host", "host:8080", "me:p%40ss@host:8080", "[::1]:8080"):
+            Client(kind, proxy=f"{scheme}://{host}")
+
+
 @pytest.mark.parametrize("kind, options, error, says", [
     ("httpx", {"wait_seconds": 1}, TypeError, "wait_seconds"),
     ("httpx", {"verify_ssl": False}, TypeError, "verify_ssl"),
@@ -194,6 +226,16 @@ def test_a_client_that_cannot_be_made(arguments, error, says):
     ("httpx", {"json_data": {"a": {1}}}, TypeError, "JSON"),
     ("cffi", {"json_data": {"a": float("nan")}}, ValueError, "JSON"),
     ("httpx", {"retry": Retry(attempts=0)}, ValueError, "attempts"),
+    *((kind, {name: value}, TypeError, f"{name} must be .*, not {type(value).__name__}$")
+      for kinds, name, values in [
+          ("httpx cffi playwright", "retry", (None, 3)),
+          ("httpx cffi playwright", "method", (None, 5)),
+          ("httpx cffi", "headers", (5, "a: b")),
+          ("httpx cffi", "params", ("a=1", [("a", 1)])),
+          ("httpx cffi", "cookies", ("a=1",)),
+          ("httpx", "files", ([b"a"],)),
+          ("httpx", "form_data", (["a"],)),
+      ] for kind in kinds.split() for value in values),
 ])
 async def test_a_request_that_cannot_be_made(server, kind, options, error, says):
     async with client_of(kind) as client:
@@ -202,6 +244,12 @@ async def test_a_request_that_cannot_be_made(server, kind, options, error, says)
         with pytest.raises(TypeError, match="url"):
             await client.get(None)
     assert not server.requests
+
+
+async def test_a_client_whose_retry_is_not_one(server):
+    async with Client(retry=3) as client:
+        with pytest.raises(TypeError, match="retry must be a Retry, not int"):
+            await client.get(server.url)
 
 
 def test_every_option_is_of_some_kind():

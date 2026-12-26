@@ -8,9 +8,10 @@ import asyncio
 import gc
 import os
 import sys
+from collections.abc import Mapping
 from functools import partial
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from urllib.parse import urlsplit
 
 import pytest
@@ -133,6 +134,32 @@ async def test_a_mistake_in_the_call_raises(client, server, mistake, error):
     with pytest.raises(error):
         await client(server.url, method="PUT", **mistake, **AGAIN)
     assert not server.requests
+
+
+class _Headers(Mapping):
+    """A Mapping has no `copy`."""
+    def __getitem__(self, name):
+        return {"X-A": "1"}[name]
+
+    def __iter__(self):
+        return iter(["X-A"])
+
+    def __len__(self):
+        return 1
+
+
+@pytest.mark.parametrize("client", [make_request, _async_request], ids=["make_request", "AsyncRequest"])
+@pytest.mark.parametrize("add_user_agent", [False, True])
+@pytest.mark.parametrize("headers, sent", [
+    (_Headers(), "1"),
+    ([("X-A", "1"), ("X-A", "2")], "1, 2"),
+    ({"X-A": "1"}, "1"),
+], ids=["Mapping", "pairs", "dict"])
+async def test_headers_that_are_not_a_dict(client, server, headers, sent, add_user_agent):
+    with patch("esuls.request_cli._httpx._get_user_agent", AsyncMock(return_value="Some browser")):
+        await client(server.url, headers=headers, add_user_agent=add_user_agent)
+    assert server.requests[0].headers["x-a"] == sent
+    assert (server.requests[0].headers["user-agent"] == "Some browser") is add_user_agent
 
 
 @every

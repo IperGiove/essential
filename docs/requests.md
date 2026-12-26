@@ -155,7 +155,7 @@ win over those of the client.
 
 | Parameter | Default | One request | |
 |---|---|---|---|
-| `proxy` | | | URL of the proxy for every request, `http://user:password@host:port` |
+| `proxy` | | | URL of the proxy for every request, `http://user:password@host:port`. One that cannot be a proxy of that kind raises `ValueError` here |
 | `verify_ssl` | `True` | | `False`: no certificate check, never with secrets |
 | `http2` | `True` | | `"httpx"` only |
 | `retry` | `Retry()` | x | What is repeated, below |
@@ -185,9 +185,9 @@ is none they raise one of these, all of them `RequestError`:
 | Exception | Why |
 |---|---|
 | `NetworkError` | The last attempt failed: no connection or a lost one, `timeout_request`, a certificate that is not valid, an answer that cannot be read, a browser that crashes. `__cause__` is the error of the library |
-| `TotalTimeoutError` | `total_timeout` ran out and no attempt got a status |
+| `TotalTimeoutError` | No attempt got a status, and `total_timeout` ran out or would before the next one: then it comes at once, without the wait |
 | `BodyTooLargeError` | The body is larger than `max_body_bytes` |
-| `InvalidURLError` | The URL cannot be requested, or it redirects in a loop or to one that cannot. `"playwright"` gives `NetworkError` for a redirect to `ftp://` |
+| `InvalidURLError` | The URL cannot be requested, or it redirects in a loop. For a redirect to a URL that cannot be requested it is this or, after the attempts, `NetworkError`: it depends on the kind and on the URL |
 | `ClientClosedError` | The client was closed, before the request or during it |
 
 ```python
@@ -233,6 +233,7 @@ A client works in one event loop: do not use it in two `asyncio.run`.
 | A 2xx without the JSON asked with `json_response` | no |
 | A body larger than `max_body_bytes` | no |
 | A URL that cannot be requested, a redirect loop | no |
+| A redirect to a URL that cannot be requested | depends on the client and on the URL |
 
 **POST and PATCH are sent once**, whatever happens: after a 500 or a lost
 connection nobody knows whether the server did it, and a second one could do it
@@ -283,7 +284,7 @@ get `None` when there is no such response to give:
 
 - the URL cannot be requested, or it redirects in a loop;
 - the last attempt ended in a network error;
-- `total_timeout` ran out and no attempt got a status;
+- no attempt got a status, and `total_timeout` ran out or would before the next;
 - the body was larger than `max_body_bytes`;
 - it was a 2xx without the JSON asked for.
 
@@ -328,7 +329,8 @@ asyncio.run(main())
 **Within a call**, the cookies a site sets are sent back after a redirect or a
 retry; `make_request_playwright` sends them after a redirect only, as each
 attempt starts with none. When the call ends they are forgotten, so two calls
-never share a session by accident (`AsyncRequest` is the exception, below).
+never share a session by accident (`Client` and `AsyncRequest` are the
+exceptions, below).
 `make_request` and `AsyncRequest` ignore a cookie whose name or value is not
 ASCII.
 
@@ -416,7 +418,9 @@ debug log.
 `make_request_cffi` downloads it all first. `make_request_playwright` has no
 limit.
 
-**Calls at the same time**: more calls wait for their turn.
+**Calls at the same time**: more calls wait for their turn. A `Client`
+has, for itself alone, the limits of `make_request`, `make_request_cffi` or
+`make_request_playwright`, by its kind.
 
 - `make_request`: 20 connections for each domain. A call that waits longer than
   `timeout_request` for one fails that attempt.
@@ -532,7 +536,7 @@ asyncio.run(main())
 | Every status that was not 2xx was repeated | Only 408, 429 and 5xx (and network errors) | `retry_status_codes=list(range(300, 600))` |
 | With `json_response=True`, a 2xx without the expected JSON was repeated | `None` at once | Call again yourself |
 | Playwright repeated a page left on a 3xx | It waits for the cookie challenge, up to `timeout_request` more, and does not repeat | `retry_status_codes=[301, 302, 303, 307, 308]` |
-| A redirect loop, or `ftp://`, was repeated | `None` at once | No option |
+| A redirect loop, or an `ftp://` URL, was repeated | `None` at once. A redirect to a URL that cannot be requested may still be repeated | No option |
 | An invalid URL raised in `make_request` and `AsyncRequest`; `make_request_cffi` and Playwright repeated it | `None` at once, with a warning | No option: check for `None` |
 | `make_request_cffi` took `example.com` as `http://example.com`; it and Playwright read `file://`; Playwright opened `data:` and `127.0.0.1:8000` too | `None`: only `http://` and `https://` | Write the scheme. Read files with `open` |
 | `make_request_cffi` and Playwright gave `None` for a mistake in the call, such as a `url` that is `None`; cffi sent NaN in `json_data` | It raises | Catch the exception. For NaN, send the body with `data=` |

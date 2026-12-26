@@ -20,8 +20,10 @@ class BodyTooLargeError(RequestError):
 
 
 class InvalidURLError(RequestError):
-    """The URL cannot work, or the one it redirects to: not of http or https, no
-    host, redirects without end."""
+    """The URL cannot work: not of http or https, no host, redirects without end.
+
+    For a redirect to such a URL it is this or, after the attempts, a
+    NetworkError: it depends on the kind of client and on the URL."""
 
 
 class ClientClosedError(RequestError):

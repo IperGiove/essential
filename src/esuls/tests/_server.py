@@ -82,7 +82,10 @@ class Server:
             while True:
                 first, *lines = (await reader.readuntil(b"\r\n\r\n")).decode("latin1").split("\r\n")
                 method, target, _ = first.split(" ")
-                headers = {k.lower(): v for k, v in (line.split(": ", 1) for line in lines if line)}
+                headers: dict[str, str] = {}
+                for name, value in (line.split(": ", 1) for line in lines if line):
+                    name = name.lower()
+                    headers[name] = f"{headers[name]}, {value}" if name in headers else value
                 await reader.readexactly(int(headers.get("content-length", 0)))
                 self.requests.append(Request(method, target, headers))
                 if self.hold is not None:

@@ -1,6 +1,7 @@
 """`Client`: the requests that share cookies and connections, and who closes them."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, Dict, Literal, Optional, TypedDict, Union, Unpack
 import inspect
 
@@ -10,9 +11,21 @@ from ._playwright import _request_playwright
 from ._response import _DEFAULT_MAX_BODY_BYTES, FileData, Headers, HttpMethod, JsonType, Response
 from ._retry import _DEFAULT_TOTAL_TIMEOUT, Retry
 from ._state import _Owner
+from ._url import _check_proxy
 
 _DEFAULT_RETRY = Retry()
 _REQUESTS = {"httpx": _request_httpx, "cffi": _request_cffi, "playwright": _request_playwright}
+_PROXY_SCHEMES = {
+    "httpx": ("http", "https", "socks5", "socks5h"),
+    "cffi": ("http", "https", "socks4", "socks4a", "socks5", "socks5h"),
+    "playwright": ("http", "https", "socks4", "socks5"),
+}
+
+
+def _check_type(name: str, value: object, expected: type) -> None:
+    if not isinstance(value, expected):
+        what = "dict" if expected is Mapping else expected.__name__
+        raise TypeError(f"{name} must be a {what}, not {type(value).__name__}")
 
 
 class RequestOptions(TypedDict, total=False):
@@ -69,8 +82,8 @@ class Client:
     ) -> None:
         if kind not in _REQUESTS:
             raise ValueError(f"kind must be one of {', '.join(_REQUESTS)}, not {kind!r}")
-        if proxy is not None and "://" not in proxy:
-            raise ValueError("proxy must be a URL, as http://host:port")
+        if proxy is not None:
+            _check_proxy(proxy, _PROXY_SCHEMES[kind])
         self.kind = kind
         self._request = _REQUESTS[kind]
         self._takes = RequestOptions.__optional_keys__ & inspect.signature(self._request).parameters.keys()
@@ -89,6 +102,11 @@ class Client:
         if wrong := options.keys() - self._takes:
             raise TypeError(f"a client of kind {self.kind} does not take {', '.join(sorted(wrong))}")
         given: Dict[str, Any] = {**self._options, **options}
+        _check_type("method", method, str)
+        _check_type("retry", given["retry"], Retry)
+        for name in ("headers", "cookies", "params", "form_data", "files"):
+            if given.get(name) is not None:
+                _check_type(name, given[name], Mapping)
         if given["retry"].attempts < 1:
             raise ValueError("attempts must be 1 at least")
         return await self._request(self._owner, url, method=method, keep_cookies=True, **given)

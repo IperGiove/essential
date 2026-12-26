@@ -1,6 +1,7 @@
-"""URLs: the domain a client is pooled for, and the query."""
+"""URLs: what can be requested, the domain a client is pooled for, and the query."""
 from __future__ import annotations
 
+from collections.abc import Collection
 from typing import Optional, Dict, Any
 from urllib.parse import unquote_plus, urlparse, urlsplit
 import json
@@ -39,6 +40,21 @@ def _check_url(url: str) -> None:
     except ValueError as e:
         why = str(e)
     raise InvalidURLError(f"Not a URL to request: {url[:200]!r}: {why}")
+
+
+def _check_proxy(proxy: str, schemes: Collection[str]) -> None:
+    """Raise ValueError if `proxy` is not a URL of one of `schemes`, without
+    repeating it: it can have a password."""
+    if not isinstance(proxy, str):
+        raise TypeError(f"proxy must be a str, not {type(proxy).__name__}")
+    try:
+        parts = urlsplit(proxy)
+        httpx.URL(proxy)  # refuses "http://host:80\n", as in a line of a file
+        good = parts.scheme in schemes and parts.hostname and parts.port != 0
+    except (ValueError, httpx.InvalidURL):
+        good = False
+    if not good:
+        raise ValueError(f"proxy must be a URL as http://host:port, with a scheme among {', '.join(schemes)}")
 
 
 def _with_params(url: str, params: Optional[Dict[str, Any]]) -> str:
