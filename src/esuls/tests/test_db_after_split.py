@@ -1,6 +1,7 @@
 """What the review of the branch that divided `db_cli` found. One test per defect; each
 fails on the code before its fix."""
 import asyncio
+import contextlib
 import errno
 import inspect
 import os
@@ -330,4 +331,57 @@ async def test_a_commit_of_a_file_closed_meanwhile_leaves_no_descriptor(tmp_path
     assert was.wal_fd.fd is not None                    # `close()` lets it go
     db_cli._drop_wal_fd(was)
     was.reader.dispose()
+    await db.close()
+
+
+# ─── what `conn.execute()` gives, in a block that writes ─────────────────
+
+async def test_the_rows_of_a_statement_are_those_of_when_it_ran(db):
+    """Read little by little, a loop that updated what it was reading met its rows again,
+    251 times for 50; and what a DELETE took away was missing from a SELECT before it."""
+    await db.save_batch([_Row(id=str(i), name=str(i), n=i) for i in range(50)])
+    async with db.transaction() as conn:
+        await conn.execute(text("CREATE INDEX by_n ON rows (n)"))
+        seen = 0
+        for id, n in await conn.execute(text("SELECT id, n FROM rows WHERE n >= 0")):
+            seen += 1
+            assert seen <= 50
+            await conn.execute(text("UPDATE rows SET n = :n WHERE id = :id"), {"n": n + 99, "id": id})
+        before = await conn.execute(text("SELECT id FROM rows"))
+        gone = await conn.execute(text("DELETE FROM rows WHERE n < 109 RETURNING id"))
+        assert gone.rowcount == 10
+        await db.delete_many(conn=conn, n__lt=119)
+        assert len(before.fetchall()) == 50 and len(gone.fetchall()) == 10
+        first = await conn.execute(text("SELECT id FROM rows"))
+        assert first.fetchone()
+        with contextlib.suppress(ZeroDivisionError), conn.begin_nested():
+            await conn.execute(text("CREATE TABLE other (a)"))
+            raise ZeroDivisionError
+        assert len(first.fetchall()) == 29
+
+
+async def test_a_failure_halfway_through_the_rows_is_sqlalchemys(db):
+    async with db.transaction() as conn:
+        with pytest.raises(sa_exc.OperationalError, match="integer overflow"):
+            await conn.execute(text(
+                "SELECT abs(v) FROM (SELECT 1 AS v UNION ALL SELECT -9223372036854775808)"))
+        assert (await conn.execute(text("SELECT 1"))).scalar() == 1
+
+
+async def test_a_migration_may_copy_a_table_into_itself(tmp_path):
+    """It never ended: each row it added was the next one it read."""
+    path = tmp_path / "a.db"
+    with contextlib.closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute("CREATE TABLE rows (id TEXT PRIMARY KEY, name TEXT, n INTEGER)")
+        conn.executemany("INSERT INTO rows VALUES (?, ?, 0)", [(str(i), str(i)) for i in range(50)])
+    (tmp_path / "migrations").mkdir()
+    (tmp_path / "migrations" / "001_twice.py").write_text(
+        "from sqlalchemy import text\n"
+        "version = 1\n"
+        "async def upgrade(conn):\n"
+        "    for n, (id,) in enumerate(await conn.execute(text('SELECT id FROM rows'))):\n"
+        "        assert n < 50\n"
+        "        await conn.execute(text('INSERT INTO rows VALUES (:id, :id, 1)'), {'id': id + 'x'})\n")
+    db = AsyncDB(path, "rows", _Row)
+    assert await db.count() == 100
     await db.close()

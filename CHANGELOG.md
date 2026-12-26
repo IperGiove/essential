@@ -72,6 +72,11 @@ a second and 8 about 600, and were 180 however many.
 It runs on the loop again, as up to 0.31.0, and does not suspend. A long scan
 holds the loop as it did then: `find`, `update_many` and `stream()` do not.
 
+Its rows are read at once, all of them, unless they are asked for little by little
+(`yield_per`, `stream_results`). Up to 0.31.0, and in migrations until now, they were read
+as the program went through them: a loop over a SELECT that updated the rows it was
+reading met them again, and one that added rows to the table never ended.
+
 ### Wrong rows deleted or updated, by the first call on an old table
 
 A column of numbers under a `NewType`, a `type X = ...` alias or an `IntEnum` is TEXT

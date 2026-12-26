@@ -49,21 +49,35 @@ class _AwaitableConn:
         return getattr(self._conn, name)
 
 
-class _FetchInBlock(CursorFetchStrategy):
-    """How the results of a `transaction()` block are read: as they were, and
-    from memory once the block has ended (`_TransactionConn.buffer_results`)."""
+def _read_at_once(result: CursorResult[Any]) -> CursorResult[Any]:
+    """Where one may write, the rows of a statement are those of when it ran, as with
+    SQLAlchemy's AsyncConnection: read little by little, a loop over a SELECT that updated
+    its rows met them again, for ever. Not those of `yield_per` and `stream_results`, which
+    ask for it."""
+    how = result.cursor_strategy
+    if result.returns_rows and type(how) is CursorFetchStrategy:
+        cursor = result.cursor
+        try:
+            rows = cursor.fetchall()
+        except Exception as e:
+            how.handle_exception(result, cursor, e)
+        result.cursor_strategy = FullyBufferedCursorFetchStrategy(cursor, initial_buffer=rows)
+    return result
 
-    def __init__(self, cursor: Any, how: ResultFetchStrategy) -> None:
-        self.cursor, self.how = cursor, how
+
+class _FetchInBlock(CursorFetchStrategy):
+    """How a `transaction()` block reads what it asked for little by little: so, and from
+    memory once the block has ended (`_TransactionConn.buffer_results`)."""
+
+    def __init__(self, cursor: Any, how: BufferedRowCursorFetchStrategy) -> None:
+        self.cursor = cursor
+        self.how: ResultFetchStrategy = how
 
     def buffer(self) -> None:
-        how = self.how
-        if isinstance(how, FullyBufferedCursorFetchStrategy):
-            return                      # `insert().returning()` of many: there already
-        # `yield_per` and `stream_results` read some rows ahead.
-        rows = list(how._rowbuffer) if isinstance(how, BufferedRowCursorFetchStrategy) else []
-        cursor = self.cursor
-        rows += cursor.fetchall()
+        how, cursor = self.how, self.cursor
+        if not isinstance(how, BufferedRowCursorFetchStrategy):
+            return
+        rows = [*how._rowbuffer, *cursor.fetchall()]
         self.how = FullyBufferedCursorFetchStrategy(cursor, initial_buffer=rows)
         cursor.close()
 
@@ -74,9 +88,7 @@ class _FetchInBlock(CursorFetchStrategy):
         self.how.hard_close(result, dbapi_cursor)
 
     def yield_per(self, result: Any, dbapi_cursor: Any, num: int) -> None:
-        # The plain one would put another strategy in the place of this.
-        if type(self.how) is not CursorFetchStrategy:
-            self.how.yield_per(result, dbapi_cursor, num)
+        self.how.yield_per(result, dbapi_cursor, num)
 
     def fetchone(self, result: Any, dbapi_cursor: Any, hard_close: bool = False) -> Any:
         return self.how.fetchone(result, dbapi_cursor, hard_close)
@@ -269,9 +281,10 @@ class _TransactionConn(_AwaitableConn):
         return getattr(self._conn, name)
 
     def _kept(self, result: CursorResult[Any]) -> CursorResult[Any]:
-        if result.returns_rows and result.cursor is not None:
-            how = result.cursor_strategy = _FetchInBlock(result.cursor, result.cursor_strategy)
-            self._results.append(weakref.ref(how))
+        how = _read_at_once(result).cursor_strategy
+        if isinstance(how, BufferedRowCursorFetchStrategy):
+            in_block = result.cursor_strategy = _FetchInBlock(result.cursor, how)
+            self._results.append(weakref.ref(in_block))
         return result
 
     def buffer_results(self) -> None:

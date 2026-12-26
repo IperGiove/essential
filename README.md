@@ -328,7 +328,10 @@ print(await db.list_migrations())
   than 10, and a COMMIT after more than 1000 changed rows. Also a `delete` that
   takes more than 100 rows of other tables with it (`on_delete="CASCADE"`).
   `await conn.execute(...)` runs on the loop, whatever it reads, and does not
-  suspend: for a long scan use `find`, `update_many` or `stream()`. A long run of
+  suspend: for a long scan use `find`, `update_many` or `stream()`. In a block that
+  writes, and in a migration, its rows are read there and then, so what the block does
+  next does not change them; `execution_options={"yield_per": 1000}` reads them little by
+  little. A long run of
   inline calls (`for x in xs: await db.save(x)`, with or without `conn=`)
   gives the loop a step every 10 ms.
 - `get_by_id`, `find`, `find_one`, `count` and `exists` with plain

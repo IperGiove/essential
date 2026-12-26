@@ -12,7 +12,7 @@ from loguru import logger
 from sqlalchemy import text
 from sqlalchemy.engine import Connection, CursorResult
 
-from .block import ConnLike, _AwaitableConn
+from .block import ConnLike, _AwaitableConn, _read_at_once
 
 # ─── file-based migrations ───────────────────────────────────────────────
 #
@@ -200,11 +200,11 @@ class _MigrationConn(_AwaitableConn):
 
     def execute(self, statement: Any, *args: Any, **kwargs: Any) -> _Ran:
         self._check(statement)
-        return _Ran(self._conn.execute(statement, *args, **kwargs))
+        return _Ran(_read_at_once(self._conn.execute(statement, *args, **kwargs)))
 
     def exec_driver_sql(self, statement: Any, *args: Any, **kwargs: Any) -> _Ran:
         self._check(statement)
-        return _Ran(self._conn.exec_driver_sql(statement, *args, **kwargs))
+        return _Ran(_read_at_once(self._conn.exec_driver_sql(statement, *args, **kwargs)))
 
     def commit(self) -> NoReturn:
         self._refuse("commit")
