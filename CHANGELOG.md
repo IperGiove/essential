@@ -25,7 +25,8 @@ says how to get the old behaviour back.
   gives None at once with a warning. `make_request_cffi` and Playwright could
   read local files.
 - Mistakes in the call, as `json_data` that is not JSON, raise in every client.
-  `make_request_cffi` and Playwright gave None after repeating them.
+  `make_request_cffi` and Playwright gave None after repeating them. A `url`
+  that is not a str is one: `AsyncRequest` took an `httpx.URL`.
 - Redirect loops and unsupported schemes are not repeated.
 - Playwright waits for a cookie challenge instead of repeating the 3xx, and
   waits longer after each 429.

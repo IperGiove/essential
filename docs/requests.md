@@ -148,6 +148,7 @@ these.
 `None`. Check `status_code`: a `Response` is always true, a 404 too. You still
 get `None` when there is no such response to give:
 
+- the URL cannot be requested, or it redirects in a loop;
 - the last attempt ended in a network error;
 - `total_timeout` ran out and no attempt got a status;
 - the body was larger than `max_body_bytes`;
@@ -164,7 +165,8 @@ is not repeated. It does not look at a 2xx.
 
 What does raise, in every client: a missing extra (`ModuleNotFoundError`), and
 mistakes in the call, such as a `url` that is not a `str` (`TypeError`) or
-`json_data` that cannot be JSON (`TypeError`; `ValueError` for NaN).
+`json_data` that cannot be JSON (`TypeError`; `ValueError` for NaN or a
+circular one).
 
 ```python
 import asyncio
@@ -191,9 +193,11 @@ asyncio.run(main())
 ## Cookies and sessions
 
 **Within a call**, the cookies a site sets are sent back after a redirect or a
-retry. When the call ends they are forgotten: two calls never share a session by
-accident. `make_request` and `AsyncRequest` ignore a cookie whose name or value
-is not ASCII.
+retry; `make_request_playwright` sends them after a redirect only, as each
+attempt starts with none. When the call ends they are forgotten, so two calls
+never share a session by accident (`AsyncRequest` is the exception, below).
+`make_request` and `AsyncRequest` ignore a cookie whose name or value is not
+ASCII.
 
 **Across calls** there are two ways:
 
@@ -232,8 +236,10 @@ asyncio.run(main())
 
 **Proxy** (`make_request`, `AsyncRequest`): pass `proxy=`. Each such call opens
 its own connection and closes it. Cookies work as without a proxy. Without
-`proxy=`, `HTTP_PROXY` and `HTTPS_PROXY` of the environment are used by
-`make_request` and `make_request_cffi`.
+`proxy=`, `make_request`, `AsyncRequest` and `make_request_cffi` use
+`HTTP_PROXY` and `HTTPS_PROXY` of the environment. Do not count on them with
+`make_request_playwright`: Chromium ignores them in a GNOME session, where it
+takes the proxy of the desktop, and uses them with no desktop, as on a server.
 
 ```python
 import asyncio
@@ -264,6 +270,9 @@ asyncio.run(main())
 After a Playwright call that hung, the next one can wait up to 5 s while the
 browser is checked, and replaced if it no longer answers.
 
+A 204 or a download is not a page: `make_request_playwright` repeats it, then
+gives `None`, also with `force_response`.
+
 Where Playwright is installed but Chromium is not (`playwright install
 chromium`), its calls are repeated and give `None`: the reason is only in the
 debug log.
@@ -278,7 +287,9 @@ limit.
 - `make_request`: 20 connections for each domain. A call that waits longer than
   `timeout_request` for one fails that attempt.
 - `AsyncRequest`: 20 connections in all.
-- `make_request_cffi`: 10 requests in all.
+- `make_request_cffi`: 10 requests with `verify_ssl=True`, and 10 more with
+  `False`.
+- `make_request_playwright`: no limit.
 
 ```python
 import asyncio
@@ -348,7 +359,8 @@ Pass `url` first and everything else by name. **R** `make_request`,
 - A list repeats the key (`tag=a&tag=b`), an empty one adds nothing; a dict is
   sent as JSON.
 - The query already in `url` stays as written, so a signed URL stays valid. A
-  key given again in `params` replaces it; `None` does not remove it.
+  key given again in `params` replaces it, also with an empty list, which so
+  removes it; `None` does not.
 - `make_request_cffi` may rewrite percent-encoding that is not needed (`%41`
   becomes `A`).
 
@@ -386,15 +398,16 @@ asyncio.run(main())
 | Playwright repeated a page left on a 3xx | It waits for the cookie challenge, up to `timeout_request` more, and does not repeat | `retry_status_codes=[301, 302, 303, 307, 308]` |
 | A redirect loop, or `ftp://`, was repeated | `None` at once | No option |
 | An invalid URL raised in `make_request` and `AsyncRequest`; `make_request_cffi` and Playwright repeated it | `None` at once, with a warning | No option: check for `None` |
-| `make_request_cffi` took `example.com` as `http://example.com`; it and Playwright read `file://`; Playwright opened `data:` and `example.com` too | `None`: only `http://` and `https://` | Write the scheme. Read files with `open` |
+| `make_request_cffi` took `example.com` as `http://example.com`; it and Playwright read `file://`; Playwright opened `data:` and `127.0.0.1:8000` too | `None`: only `http://` and `https://` | Write the scheme. Read files with `open` |
 | `make_request_cffi` and Playwright gave `None` for a mistake in the call, such as a `url` that is `None`; cffi sent NaN in `json_data` | It raises | Catch the exception. For NaN, send the body with `data=` |
 | `json_response_check` accepted a list or a string that contained the key; a number raised | Only an object with the key: otherwise `None` | Leave it out, and check `response.json()` yourself |
+| `AsyncRequest` took an `httpx.URL` as `url` | `TypeError` | Pass `str(url)` |
 | Playwright waited the same after a 429 | The wait grows | No option |
 | `make_request`, `AsyncRequest`: `max_attempt` 10 | 3 | `max_attempt=10` |
 | No limit for the whole call | `total_timeout` 300 s | `total_timeout=None` |
 | `make_request`, `AsyncRequest` dropped `0`, `False`, `""` and other empty values from `params` | Only `None` is left out | Leave those keys out |
 | `make_request_cffi` sent `None` as `"None"` | Left out | `params={"key": "None"}` |
 | With `params`, the query already in `url` was lost or rewritten | Kept | Remove it from `url` |
-| Cookies passed to the next calls, with `make_request_cffi` also those in `cookies=` | Forgotten at the end of the call | `keep_cookies=True`, or `AsyncRequest` |
+| `make_request` and `make_request_cffi` passed cookies to the next calls, cffi also those in `cookies=` | Forgotten at the end of the call | `keep_cookies=True`, or `AsyncRequest` |
 | `AsyncRequest` calls with `proxy` did not share cookies | They do | Use `make_request` for those calls |
 | Private names (`_...`) could be imported or patched on `esuls.request_cli` | They are in its modules: `_httpx`, `_cffi`, `_playwright`, `_retry`, `_state`, `_url`, `_response` | Import or patch them there. `_get_domain_client` is now `_domain_client`; `_reset_playwright_browser` is gone |
