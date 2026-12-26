@@ -11,7 +11,7 @@ from loguru import logger
 
 from .connections import _CHECKPOINT_FRAMES, _WRITE_LOCK_TIMEOUT, _rollback_quietly, _Writer
 from .errors import _io_error
-from .fsync import _SLOW_DISK, _fsync_wal, _note_fsync_time
+from .fsync import _SLOW_DISK, _fsync_wal, _FsyncFailed, _mend_wal, _note_fsync_time
 from .locks import _begin_immediate, _WriteLock
 from .threads import _in_own_thread, _wait_out
 
@@ -108,8 +108,8 @@ def _wal_reaches(path: str, *frames: int) -> tuple[bytes | None, list[bool]]:
 def _sync_wal(opened: _Opened, salts: bytes, pages: int) -> None:
     """In a thread: put the WAL on disk, at least its first `pages` pages.
 
-    Best effort, as the checkpoint is, which fsyncs the WAL again. A failure is
-    tried again at the next look.
+    Best effort, as the checkpoint is, which writes and fsyncs the WAL again after a
+    failure (`_mend_wal`).
     """
     sync = opened.wal_sync
     t0 = opened.flushing = monotonic()
@@ -117,7 +117,8 @@ def _sync_wal(opened: _Opened, salts: bytes, pages: int) -> None:
         _fsync_wal(opened, sync.done[0] is None)
         sync.done = (salts, pages)
     except Exception as e:
-        logger.debug(f"background fsync of {opened.path}-wal failed: {e}")
+        logger.log("ERROR" if isinstance(e, _FsyncFailed) else "DEBUG",
+                   f"background fsync of {opened.path}-wal failed: {e}")
     finally:
         opened.flushing = None
         took = monotonic() - t0
@@ -202,7 +203,7 @@ def _checkpoint_file(
 
 
 def _checkpoint_and_end(
-    path: str, writer: sqlite3.Connection, lock: _WriteLock,
+    opened: _Opened, writer: sqlite3.Connection, lock: _WriteLock,
 ) -> tuple[bytes | None, int]:
     """`_checkpoint_file`, then the end of the writer's empty transaction, in
     this same thread. The loop may have stopped: a synchronous program goes from
@@ -210,7 +211,8 @@ def _checkpoint_and_end(
     the checkpoint had returned. The file stayed locked, for every process,
     until the loop ran again."""
     try:
-        return _checkpoint_file(path, writer)
+        _mend_wal(opened)
+        return _checkpoint_file(opened.path, writer)
     finally:
         _rollback_quietly(writer)
         lock.hand_over()
@@ -265,7 +267,7 @@ async def _run_checkpoint(file: _File) -> None:
                 _rollback_quietly(dbapi)
                 return                  # another event loop or process has done it
             try:
-                fut = _in_own_thread(_checkpoint_and_end, key, dbapi, lock)
+                fut = _in_own_thread(_checkpoint_and_end, opened, dbapi, lock)
             except BaseException:
                 if lock.connected:      # no thread has ended the transaction
                     _rollback_quietly(dbapi)
@@ -273,9 +275,10 @@ async def _run_checkpoint(file: _File) -> None:
             cancelled = await _wait_out(fut)
             opened.checkpointed = fut.result()
     except Exception as e:
-        if _io_error(e):
+        if _io_error(e) or isinstance(e, _FsyncFailed):
             # SQLite fsyncs the WAL before a checkpoint: an I/O error there is
             # an fsync that failed, and was then seen by no esuls round.
+            opened.holed = opened.holed or e
             file.distrust(opened, e)
             logger.error(f"checkpoint of {key} failed: {e}")
         else:

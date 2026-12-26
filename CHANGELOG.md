@@ -136,6 +136,12 @@ On such a column `find(order_by="c", limit=10)` sorted the table on the event lo
   used the file: if the parent had it open at the fork and nobody else did any more, and
   what was written last was still in the `-wal`. Not one of `multiprocessing`, which ends
   another way.
+- **After a failed fsync, a power cut could leave the file unreadable** ("database disk image
+  is malformed"), in either mode. Linux forgets what it could not write, and the next
+  checkpoint, or `close()`, copied the newest pages into the file with a hole in the WAL
+  that SQLite reads again after the cut: 2 of 17 cuts simulated around a checkpoint, none
+  now. The WAL is written again first; and a background fsync that fails is an error in
+  the log, no longer a debug line.
 - Under `synchronous="FULL"` writes were confirmed with no fsync once another program had
   deleted the `-wal` of the open file. They are refused now, until `close()`, which moves
   into the file what they had written.

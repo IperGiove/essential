@@ -43,7 +43,7 @@ class _Opened:
         "ready", "in_wal", "moves",
         "dates_checked", "dates_looks", "dates_tasks",
         "wal_fd", "wal_sync", "flushing", "disk_fast", "off_loop_until",
-        "not_looked_at", "checkpointed", "emptied", "disposed",
+        "not_looked_at", "checkpointed", "holed", "emptied", "disposed",
     )
 
     def __init__(self, path: str) -> None:
@@ -85,6 +85,9 @@ class _Opened:
         self.not_looked_at = math.inf
         # (salts, pages) of the WAL at the end of the last checkpoint.
         self.checkpointed: tuple[bytes | None, int] = (None, 0)
+        # The error of an fsync of the WAL, until it has been written again (`_mend_wal`):
+        # no checkpoint before.
+        self.holed: BaseException | None = None
         # `close()` has moved the whole WAL into the file, and synced it.
         self.emptied = False
         # `close()` is done with it, one way or the other.
@@ -228,8 +231,7 @@ class _File:
 
     def let_go_in_other_loops(self, loop: asyncio.AbstractEventLoop, was: _Opened) -> None:
         """In a thread, while `loop` closes the file: close what the others keep of it,
-        and wait for those that are writing. Then the writers nobody has: the last one
-        closed moves the WAL into the file, and here no loop waits for it."""
+        and wait for those that are writing."""
         deadline = monotonic() + _WRITE_LOCK_TIMEOUT
         while True:
             _forget_closed_loops()
@@ -248,8 +250,6 @@ class _File:
             if monotonic() > deadline:
                 logger.warning(f"{self.path} closed, but another event loop still writes to it")
                 break
-        while was.spare:                # it gets no more: the file is shut
-            was.spare.pop().close()
 
     def keep(self) -> None:
         """Open: it stays, though no AsyncDB may be left to close it."""
@@ -262,6 +262,12 @@ class _File:
             if not opened.emptied:
                 self.fsync_failed = self.fsync_failed or error
                 self.keep()
+
+    def left_holed(self, was: _Opened, error: BaseException) -> None:
+        """`close()` could not write the WAL again: whoever opens the file must."""
+        with _db_state_guard:
+            self.distrust(was, error)
+            self.opened.holed = self.opened.holed or error
 
     def trust(self, was: _Opened) -> None:
         """`close()` has emptied the WAL."""

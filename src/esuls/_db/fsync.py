@@ -122,7 +122,7 @@ def _fsync_wal(opened: _Opened, sync_dir: bool) -> None:
             try:
                 _sync_fd(fd)
             except OSError as e:
-                kept.failed = _FsyncFailed(*e.args)
+                opened.holed = kept.failed = _FsyncFailed(*e.args)
                 raise kept.failed from e
             finally:
                 if kept.closed:         # before this thread had its turn
@@ -141,6 +141,43 @@ def _fsync_wal(opened: _Opened, sync_dir: bool) -> None:
                 raise _FsyncFailed(*e.args) from e
         finally:
             os.close(dir_fd)
+
+
+def _mend_wal(opened: _Opened) -> None:
+    """Before a checkpoint, under SQLite's write lock: if an fsync of the WAL has failed,
+    write it again as it is, and fsync it.
+
+    Linux forgets the pages it could not write: they read well, from memory, and the next
+    fsync succeeds without them. On the disk the WAL has a hole, before what was committed
+    later. A checkpoint copies the last version of each page into the file; after a power
+    cut SQLite reads the WAL up to the hole, and puts older pages over them: "database disk
+    image is malformed".
+    """
+    if opened.holed is None:
+        return
+    try:
+        # SQLite holds no locks on the -wal (`_wal_reaches`).
+        fd = os.open(opened.path + "-wal", os.O_RDWR)
+    except FileNotFoundError:
+        opened.holed = None             # nothing to copy
+        return
+    # Before: another fsync may fail meanwhile.
+    was, opened.holed = opened.holed, None
+    try:
+        at = 0
+        while part := memoryview(os.pread(fd, 1 << 20, at)):
+            while part:
+                written = os.pwrite(fd, part, at)
+                part, at = part[written:], at + written
+        _sync_fd(fd)
+    except OSError as e:
+        opened.holed = _FsyncFailed(*e.args)
+        raise opened.holed from e
+    except BaseException:
+        opened.holed = was
+        raise
+    finally:
+        os.close(fd)
 
 
 class _FsyncFailed(OSError):

@@ -17,8 +17,9 @@ from sqlalchemy.engine import Engine
 
 from .block import ConnLike
 from .connections import _WRITE_LOCK_TIMEOUT, _has_wal_reset_bug, _open_reader, _rollback_quietly
+from .errors import _io_error
 from .files import _Opened
-from .fsync import _drop_wal_fd, _FsyncRounds
+from .fsync import _drop_wal_fd, _fsync_error, _FsyncRounds, _mend_wal
 from .locks import _ensure_wal, _inside_its_own_transaction, _open_write, _transaction_here
 from .migrations import _discover_migrations
 from .models import SchemaType
@@ -137,9 +138,9 @@ class _Lifecycle(_Schema[SchemaType]):
                 # A reader of another process: what the failed fsync may have lost is
                 # still only in the -wal, and would be read back on reopening.
                 logger.error(
-                    f"{key} closed after an fsync failed, but another process reads it "
-                    f"and its -wal could not be emptied: no write will be confirmed as "
-                    f"durable until a close() that can"
+                    f"{key} closed after an fsync failed, but its -wal could not be emptied "
+                    f"(another process reads it, or the disk fails): no write will be "
+                    f"confirmed as durable until a close() that can"
                 )
             file.let_go()
         finally:
@@ -163,17 +164,30 @@ class _Lifecycle(_Schema[SchemaType]):
         loop = asyncio.get_running_loop()
 
         def _teardown() -> bool:
+            first = None
             try:
-                return _empty()
+                was.wal_sync.wait()             # it has the -wal open
+                self._file.let_go_in_other_loops(loop, was)
+                if was.holed is not None:
+                    first = self._mend_to_close(was)
+                # The last connection closed moves the WAL into the file; here no loop
+                # waits for it. There are no new ones: the file is shut.
+                while was.spare:
+                    was.spare.pop().close()
+                _drop_wal_fd(was)
+                with contextlib.suppress(Exception):
+                    reader.dispose()
+                return was.holed is None and _empty()
             finally:
+                if first is not None:
+                    first.setconfig(
+                        sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, was.holed is not None)
+                    first.close()
+                if was.holed is not None:
+                    self._file.left_holed(was, was.holed)
                 was.disposed.set()
 
         def _empty() -> bool:
-            was.wal_sync.wait()                 # it has the -wal open
-            self._file.let_go_in_other_loops(loop, was)
-            _drop_wal_fd(was)
-            with contextlib.suppress(Exception):
-                reader.dispose()
             # On a connection of its own, the others closed: TRUNCATE needs that.
             # PRAGMA optimize too: on the writer it would run in a transaction,
             # rolled back with its statistics. A new connection has run no queries,
@@ -212,11 +226,30 @@ class _Lifecycle(_Schema[SchemaType]):
                 return raw.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
             except sqlite3.Error as e:
                 logger.debug(f"close(): wal_checkpoint skipped: {e}")
+                if _io_error(e):
+                    was.holed = e
+                    raw.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
                 return False
             finally:
                 raw.close()
 
         return await self._off_loop(_teardown)
+
+    def _mend_to_close(self, was: _Opened) -> sqlite3.Connection | None:
+        """`_mend_wal`, for `close()`. The connection it used, to be closed after all the
+        others: if the WAL could not be written again, none must move it into the file."""
+        first = None
+        try:
+            first = sqlite3.connect(self._path_str, timeout=_PATIENCE, isolation_level=None)
+            first.execute("BEGIN IMMEDIATE")
+            try:
+                _mend_wal(was)
+            finally:
+                _rollback_quietly(first)
+        except (sqlite3.Error, OSError) as e:
+            logger.error(f"close(): {self.db_path}-wal, whose fsync had failed, "
+                         f"could not be written again: {e}")
+        return first
 
     @staticmethod
     async def _off_loop(fn: Callable[[], bool]) -> bool:
@@ -246,28 +279,40 @@ class _Lifecycle(_Schema[SchemaType]):
         if mode not in ("PASSIVE", "FULL", "RESTART", "TRUNCATE"):
             raise ValueError(f"Invalid checkpoint mode: {mode!r}")
         await self._ensure_open()               # makes the file, if it is not there
+        opened = self._file.opened
 
         def _run() -> tuple[int, int, int]:
             raw = sqlite3.connect(self._path_str, timeout=_CHECKPOINT_WAIT)
             try:
                 row = raw.execute(f"PRAGMA wal_checkpoint({mode})").fetchone()
                 return tuple(row) if row else (0, 0, 0)
+            except sqlite3.Error as e:
+                if _io_error(e):
+                    opened.holed = opened.holed or e
+                raise
             finally:
                 raw.close()
 
         if _inside_its_own_transaction(self._file):
+            if opened.holed is not None:        # other tasks of the block may be writing
+                raise _fsync_error(self._path_str, opened.holed)
             return await _own_thread_to_the_end(_run)
         deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
         lock = self._file.here().lock
         await lock.acquire_from_block()
         try:
-            if mode != "PASSIVE":
-                return await _own_thread_to_the_end(_run)
-            _, dbapi = await _open_write(lock, deadline)
-            try:
-                return await _own_thread_to_the_end(_run)
-            finally:
-                _rollback_quietly(dbapi)
+            if mode == "PASSIVE" or opened.holed is not None:
+                _, dbapi = await _open_write(lock, deadline)
+                try:
+                    try:
+                        await _own_thread_to_the_end(_mend_wal, opened)
+                    except OSError as e:
+                        raise _fsync_error(self._path_str, e) from e
+                    if mode == "PASSIVE":
+                        return await _own_thread_to_the_end(_run)
+                finally:
+                    _rollback_quietly(dbapi)
+            return await _own_thread_to_the_end(_run)
         finally:
             lock.release()
 

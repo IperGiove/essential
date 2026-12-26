@@ -22,6 +22,7 @@ import sqlalchemy.exc as sa_exc
 from sqlalchemy import text
 
 import esuls.db_cli as db_cli
+from esuls._db import checkpoints
 from esuls.db_cli import AsyncDB, IdModel
 
 
@@ -571,6 +572,86 @@ def test_a_child_forked_as_a_thread_is_inside_sqlite_does_not_hang(tmp_path):
         sys.exit(f"hung or failed: {bad}" if bad else 0)
     """
     subprocess.run([sys.executable, "-W", "ignore", "-c", code, str(tmp_path)], check=True)
+
+
+@pytest.fixture
+def disk(monkeypatch):
+    """`disk.fails`: how many of the next fsyncs of a -wal do. `disk.after`: what was in the
+    database file as each of the others was made."""
+    class disk:
+        fails, after, path = 0, [], None
+
+    def _sync(fd):
+        if disk.fails:
+            disk.fails -= 1
+            raise OSError(errno.EIO, "Input/output error")
+        if disk.path is not None:
+            disk.after.append(disk.path.read_bytes())
+    monkeypatch.setattr(db_cli, "_sync_fd", _sync)
+    return disk
+
+
+@pytest.mark.parametrize("synchronous", ["NORMAL", "FULL"])
+@pytest.mark.parametrize("how", ["PASSIVE", "TRUNCATE", "background", "close"])
+async def test_after_a_failed_fsync_the_wal_is_written_again_before_a_checkpoint(
+        tmp_path, disk, synchronous, how):
+    """Linux had forgotten the pages it could not write. With the file already newer than
+    what was left of the WAL, a power cut made it malformed."""
+    path = tmp_path / "a.db"
+    db = await _save(path, 1, synchronous=synchronous)
+    await db.checkpoint("TRUNCATE")
+    disk.fails, disk.path, before = 1, path, path.read_bytes()
+    if synchronous == "FULL":
+        with pytest.raises(sa_exc.OperationalError, match="fsync"):
+            await db.save(_Row(name="2", n=2), skip_errors=False)
+    else:
+        await db.save(_Row(name="2", n=2), skip_errors=False)
+        with contextlib.suppress(OSError):
+            db_cli._fsync_wal(db._file.opened, False)
+    assert disk.fails == 0
+    wal = Path(f"{path}-wal").read_bytes()
+    if how == "close":
+        await db.close()
+    elif how == "background":
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(checkpoints, "_wal_salts_at", lambda *_: b"")
+            await db_cli._run_checkpoint(db._file)
+    else:
+        await db.checkpoint(how)
+        assert Path(f"{path}-wal").read_bytes() in (wal, b"")
+    assert before in disk.after                     # an fsync of the WAL, and then the file
+    assert path.read_bytes() != before
+    await db.close()
+    assert _rows_in(path) == [1, 2]
+
+
+@pytest.mark.parametrize("synchronous", ["NORMAL", "FULL"])
+async def test_a_wal_that_cannot_be_written_again_is_not_moved_into_the_file(
+        tmp_path, disk, synchronous):
+    path = tmp_path / "a.db"
+    db = await _save(path, 1, synchronous=synchronous)
+    await db.checkpoint("TRUNCATE")
+    disk.fails, before = 1000, path.read_bytes()
+    await db.save(_Row(name="2", n=2))
+    with contextlib.suppress(OSError):
+        db_cli._fsync_wal(db._file.opened, False)
+    for mode in "PASSIVE", "TRUNCATE":
+        with pytest.raises(sa_exc.OperationalError, match="fsync"):
+            await db.checkpoint(mode)
+    with contextlib.suppress(sa_exc.OperationalError):      # FULL: its own fsync, too
+        async with db.transaction():
+            with pytest.raises(sa_exc.OperationalError, match="fsync"):
+                await db.checkpoint()
+    await db.close()
+    assert path.read_bytes() == before              # and the rows are in the -wal
+    assert _rows_in(path) == [1, 2]
+    await db.count()                                # it knows, opened again
+    with pytest.raises(sa_exc.OperationalError, match="fsync"):
+        await db.checkpoint()
+    disk.fails = 0
+    await db.close()
+    assert not os.path.exists(f"{path}-wal")
+    assert _rows_in(path) == [1, 2]
 
 
 # ─── a file closed by two loops, or as it is opened ──────────────────────
