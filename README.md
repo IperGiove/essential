@@ -398,7 +398,6 @@ async def example2():
         method="POST",
         json_data={"name": "Alice", "email": "alice@example.com"},
         headers={"Authorization": "Bearer token"},
-        max_attempt=5,
         force_response=True  # Return response even on error
     )
     if response:
@@ -418,12 +417,15 @@ asyncio.run(example1())
 - `files` - Multipart file upload
 - `proxy` - Proxy URL
 - `timeout_request` - Timeout in seconds (default: 60)
-- `max_attempt` - Max retry attempts (default: 10)
+- `max_attempt` - Max attempts (default: 10). Retried: network errors, 408, 429 and 5xx
+- `retry_status_codes` - Other statuses to retry, e.g. `[403]`
+- `no_retry_status_codes` - Statuses not to retry
+- `retry_post` - Retry POST and PATCH too (default: False). They are sent once, as they could act twice; pass True for a search or a query
 - `force_response` - Return response even on error (default: False)
 - `json_response` - Validate JSON response (default: False)
 - `json_response_check` - Check for key in JSON response
 - `skip_response` - Skip if text contains pattern(s)
-- `exception_sleep` - Delay between retries in seconds (default: 10)
+- `exception_sleep` - Delay between retries in seconds (default: 10); on 429 it doubles each time, up to 120
 - `add_user_agent` - Add random User-Agent header (default: False)
 
 ### CloudFlare Bypass
@@ -614,7 +616,7 @@ class User(BaseModel):
 
 The HTTP client uses:
 - Shared connection pool (prevents "too many open files" errors)
-- Automatic retry with exponential backoff
+- Automatic retry of what can succeed the next time, with exponential backoff on 429
 - SSL optimization
 - Random User-Agent rotation
 - Cookie and header persistence

@@ -2,19 +2,17 @@
 from __future__ import annotations
 
 from typing import Union, Optional, Dict, Any
-import asyncio
 from loguru import logger
 
 from ._response import (
     _DEFAULT_MAX_BODY_BYTES,
-    _SUCCESS_STATUS_RANGE,
     Headers,
     HttpMethod,
     JsonType,
     Response,
     _missing,
 )
-from ._retry import _apply_jitter
+from ._retry import _with_retry
 from ._state import _req_loop_state
 
 
@@ -56,12 +54,17 @@ async def make_request_cffi(
     jitter: float = 0.1,
     verify_ssl: bool = True,
     max_body_bytes: Optional[int] = _DEFAULT_MAX_BODY_BYTES,
+    retry_status_codes: Optional[list[int]] = None,
+    retry_post: bool = False,
 ) -> Optional[Response]:
     """HTTP client using curl_cffi for browser TLS impersonation.
 
     Falls back to this when standard httpx is blocked by TLS fingerprinting
     (Cloudflare, Wix, Akamai, etc.). Returns the same Response object as
     make_request for drop-in compatibility.
+
+    Retried like `make_request`: network errors, 408, 429, 5xx and
+    `retry_status_codes`; POST and PATCH only with `retry_post=True`.
 
     `max_body_bytes` caps the response body. Unlike `make_request`, this
     path cannot abort mid-download (curl_cffi buffers the whole response
@@ -70,61 +73,44 @@ async def make_request_cffi(
     """
     session = await _get_session_cffi(verify_ssl=verify_ssl)
 
-    for attempt in range(max_attempt):
-        try:
-            cffi_resp = await session.request(
-                method=method,
-                url=url,
-                headers=headers,
-                cookies=cookies,
-                params=params,
-                json=json_data,
-                data=data,
-                timeout=timeout_request,
+    async def send() -> Optional[Response]:
+        cffi_resp = await session.request(
+            method=method,
+            url=url,
+            headers=headers,
+            cookies=cookies,
+            params=params,
+            json=json_data,
+            data=data,
+            timeout=timeout_request,
+        )
+
+        content = cffi_resp.content
+        if max_body_bytes is not None and len(content) > max_body_bytes:
+            logger.warning(
+                f"cffi response body {len(content)} exceeds cap "
+                f"{max_body_bytes} — rejecting. URL: {url}"
             )
+            return None
 
-            content = cffi_resp.content
-            if max_body_bytes is not None and len(content) > max_body_bytes:
-                logger.warning(
-                    f"cffi response body {len(content)} exceeds cap "
-                    f"{max_body_bytes} — rejecting. URL: {url}"
-                )
-                return None
+        return Response(
+            status_code=cffi_resp.status_code,
+            headers=dict(cffi_resp.headers),
+            _content=content,
+            text=cffi_resp.text,
+            url=str(cffi_resp.url),
+        )
 
-            response = Response(
-                status_code=cffi_resp.status_code,
-                headers=dict(cffi_resp.headers),
-                _content=content,
-                text=cffi_resp.text,
-                url=str(cffi_resp.url),
-            )
-
-            if response.status_code not in _SUCCESS_STATUS_RANGE:
-                logger.debug(
-                    f"cffi request: {response.status_code} - {url} "
-                    f"- attempt {attempt + 1}/{max_attempt}"
-                )
-
-                if (no_retry_status_codes
-                        and response.status_code in no_retry_status_codes):
-                    return response if force_response else None
-
-                if attempt + 1 == max_attempt:
-                    return response if force_response else None
-
-                if response.status_code == 429:
-                    backoff = min(120.0, exception_sleep * (2 ** attempt))
-                    await asyncio.sleep(_apply_jitter(backoff, jitter))
-                else:
-                    await asyncio.sleep(_apply_jitter(exception_sleep, jitter))
-                continue
-
-            return response
-
-        except Exception as e:
-            logger.debug(f"cffi request error: {e} - {url} - attempt {attempt + 1}/{max_attempt}")
-            if attempt + 1 == max_attempt:
-                return None
-            await asyncio.sleep(_apply_jitter(exception_sleep, jitter))
-
-    return None
+    return await _with_retry(
+        send,
+        method=method,
+        url=url,
+        errors=(Exception,),
+        max_attempt=max_attempt,
+        exception_sleep=exception_sleep,
+        jitter=jitter,
+        force_response=force_response,
+        no_retry_status_codes=no_retry_status_codes,
+        retry_status_codes=retry_status_codes,
+        retry_post=retry_post,
+    )

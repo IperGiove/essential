@@ -1,7 +1,22 @@
-"""Retry timing shared by the clients."""
+"""When a request is repeated, and after how long: one rule for every client."""
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable, Collection
+from typing import Optional
+import asyncio
 import random
+from loguru import logger
+
+from ._response import _SUCCESS_STATUS_RANGE, Response
+
+# Answers that can change when the same request is sent again: a timeout, a
+# rate limit, a server in trouble. Any other (404, 403, a redirect that was not
+# followed) would come back the same.
+_RETRY_STATUS_CODES = frozenset({408, 429, *range(500, 600)})
+
+# Sent twice, these can act twice: after a 500 or a lost connection nobody
+# knows whether the first one was carried out.
+_SENT_ONCE_METHODS = frozenset({"POST", "PATCH"})
 
 
 def _apply_jitter(delay: float, jitter: float) -> float:
@@ -9,3 +24,78 @@ def _apply_jitter(delay: float, jitter: float) -> float:
     if jitter <= 0:
         return delay
     return delay + random.uniform(0, delay * jitter)
+
+
+async def _with_retry(
+    send: Callable[[], Awaitable[Optional[Response]]],
+    *,
+    method: str,
+    url: str,
+    errors: tuple[type[Exception], ...],
+    permanent_errors: tuple[type[Exception], ...] = (),
+    max_attempt: int,
+    exception_sleep: float,
+    jitter: float,
+    force_response: bool,
+    no_retry_status_codes: Optional[Collection[int]] = None,
+    retry_status_codes: Optional[Collection[int]] = None,
+    retry_post: bool = False,
+    is_final: Optional[Callable[[Response], bool]] = None,
+    is_valid: Optional[Callable[[Response], bool]] = None,
+) -> Optional[Response]:
+    """Call `send` until it gives a good answer, at most `max_attempt` times.
+
+    `send` makes one attempt: it returns the Response, or None to give up at
+    once (a body over the cap would be over it again).
+
+    - Repeated: `errors`, except the `permanent_errors`; the statuses in
+      `_RETRY_STATUS_CODES` and in `retry_status_codes`, except those in
+      `no_retry_status_codes`; a 2xx that `is_valid` refuses.
+    - Not repeated: any other status, and a failure that `is_final` recognizes.
+    - POST and PATCH are sent once, whatever happens, unless `retry_post`.
+    - Between attempts it sleeps `exception_sleep`; on 429 that doubles each
+      time, up to 120 s. Every sleep is jittered.
+    - After a failure it returns None or, with `force_response`, the last
+      Response if that is what failed and it is not a 2xx.
+    """
+    if method.upper() in _SENT_ONCE_METHODS and not retry_post:
+        max_attempt = min(max_attempt, 1)
+    repeated = _RETRY_STATUS_CODES.union(retry_status_codes or ()).difference(no_retry_status_codes or ())
+
+    for attempt in range(max_attempt):
+        last = attempt + 1 == max_attempt
+        delay = exception_sleep
+        try:
+            response = await send()
+        except errors as e:
+            logger.debug(
+                f"Request error: {type(e).__name__}: {e} - {url} "
+                f"- attempt {attempt + 1}/{max_attempt}"
+            )
+            if last or isinstance(e, permanent_errors):
+                return None
+        else:
+            if response is None:
+                return None
+            if response.status_code in _SUCCESS_STATUS_RANGE:
+                if is_valid is None or is_valid(response):
+                    return response
+                if last:
+                    return None
+            else:
+                logger.debug(
+                    f"Request: {response.status_code}\n"
+                    f"Attempt {attempt + 1}/{max_attempt}\n"
+                    f"Url: {url}\n"
+                    f"Response: {response.text[:1000]}"
+                )
+                if (last or response.status_code not in repeated
+                        or (is_final is not None and is_final(response))):
+                    return response if force_response else None
+                if response.status_code == 429:
+                    delay = min(120.0, exception_sleep * (2 ** attempt))
+                    logger.debug(f"Rate limited (429), backing off for {delay:.1f}s")
+
+        await asyncio.sleep(_apply_jitter(delay, jitter))
+
+    return None

@@ -5,8 +5,8 @@ from typing import Optional
 import asyncio
 from loguru import logger
 
-from ._response import _SUCCESS_STATUS_RANGE, Response, _missing
-from ._retry import _apply_jitter
+from ._response import Response, _missing
+from ._retry import _with_retry
 from ._state import _req_loop_state
 
 
@@ -119,6 +119,7 @@ async def make_request_playwright(
     force_response: bool = False,
     exception_sleep: float = 5,
     jitter: float = 0.1,
+    retry_status_codes: list[int] | None = None,
 ) -> Optional[Response]:
     """Stealth-driven Playwright client for JS-rendered pages.
 
@@ -135,6 +136,10 @@ async def make_request_playwright(
     network activity to settle. Pages with persistent traffic
     (analytics, polling, websockets) are cut off at `wait_seconds`
     and we proceed with the partial render.
+
+    Retried: errors, 408, 429, 5xx, `retry_status_codes`, and 3xx: a browser
+    follows redirects, so a 3xx left at the end is a cookie challenge that had
+    no time to load the real page.
     """
     # set_default_timeout() below governs only Playwright actions issued
     # AFTER it; it never covers browser.new_page(), stealth_async(), or
@@ -152,7 +157,7 @@ async def make_request_playwright(
 
     attempt_budget = 2 * timeout_request + wait_seconds + 15
 
-    for attempt in range(max_attempt):
+    async def send() -> Response:
         page = None
         try:
             browser = await _get_playwright_browser()
@@ -205,7 +210,7 @@ async def make_request_playwright(
                 final_url = page.url
                 status_code = doc_resp.status if doc_resp else 200
 
-                response = Response(
+                return Response(
                     status_code=status_code,
                     headers=dict(doc_resp.headers) if doc_resp else {},
                     _content=page_source.encode("utf-8"),
@@ -213,46 +218,20 @@ async def make_request_playwright(
                     url=final_url,
                 )
 
-                if status_code not in _SUCCESS_STATUS_RANGE:
-                    logger.debug(
-                        f"playwright request: {status_code} - {url} "
-                        f"- attempt {attempt + 1}/{max_attempt}"
-                    )
-                    if (no_retry_status_codes
-                            and status_code in no_retry_status_codes):
-                        return response if force_response else None
-                    if attempt + 1 == max_attempt:
-                        return response if force_response else None
-                    await asyncio.sleep(_apply_jitter(exception_sleep, jitter))
-                    continue
-
-                return response
-
         except TimeoutError:
             # Hard wall-clock budget exceeded. This is the builtin
             # TimeoutError from asyncio.timeout() — distinct from Playwright's
-            # own TimeoutError (a separate class, caught below as an ordinary
-            # slow-page retry). Reaching here means an await with no inner
+            # own TimeoutError (a separate class, retried as an ordinary slow
+            # page). Reaching here means an await with no inner
             # bound hung (almost always new_page() on a wedged browser), so
             # discard the shared browser; the next attempt relaunches a clean
             # Chromium instead of hanging on the same dead process.
             logger.debug(
                 f"playwright attempt exceeded {attempt_budget}s budget "
-                f"(browser likely wedged) - {url} "
-                f"- attempt {attempt + 1}/{max_attempt}"
+                f"(browser likely wedged) - {url}"
             )
             await _reset_playwright_browser()
-            if attempt + 1 == max_attempt:
-                return None
-            await asyncio.sleep(_apply_jitter(exception_sleep, jitter))
-        except Exception as e:
-            logger.debug(
-                f"playwright request error: {e} - {url} "
-                f"- attempt {attempt + 1}/{max_attempt}"
-            )
-            if attempt + 1 == max_attempt:
-                return None
-            await asyncio.sleep(_apply_jitter(exception_sleep, jitter))
+            raise
         finally:
             # page.close() can itself hang or fail when the browser is in a
             # bad state. Bound it and swallow errors so the retry loop can run
@@ -265,4 +244,15 @@ async def make_request_playwright(
                 except Exception as close_err:
                     logger.debug(f"page.close() failed (ignored): {close_err}")
 
-    return None
+    return await _with_retry(
+        send,
+        method="GET",
+        url=url,
+        errors=(Exception,),
+        max_attempt=max_attempt,
+        exception_sleep=exception_sleep,
+        jitter=jitter,
+        force_response=force_response,
+        no_retry_status_codes=no_retry_status_codes,
+        retry_status_codes=[*range(300, 400), *(retry_status_codes or ())],
+    )

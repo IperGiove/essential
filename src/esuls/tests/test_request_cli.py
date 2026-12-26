@@ -435,7 +435,7 @@ async def test_async_request_jitter_applied():
         "esuls.request_cli._httpx.httpx.AsyncClient",
         return_value=mock_client,
     ), patch(
-        "esuls.request_cli._httpx._apply_jitter",
+        "esuls.request_cli._retry._apply_jitter",
         wraps=_apply_jitter,
     ) as jitter_spy:
         async with AsyncRequest() as req:

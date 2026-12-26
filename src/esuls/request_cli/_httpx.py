@@ -4,7 +4,6 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Union, Optional, Dict, Any, AsyncContextManager
 from urllib.parse import urlparse
-import asyncio
 import json
 import ssl
 import threading
@@ -13,15 +12,17 @@ import httpx
 
 from ._response import (
     _DEFAULT_MAX_BODY_BYTES,
-    _SUCCESS_STATUS_RANGE,
     FileData,
     Headers,
     HttpMethod,
     JsonType,
     Response,
 )
-from ._retry import _apply_jitter
+from ._retry import _with_retry
 from ._state import _req_loop_state
+
+# Errors that no new attempt can solve: "ftp://", a redirect loop.
+_PERMANENT_ERRORS = (httpx.UnsupportedProtocol, httpx.TooManyRedirects)
 
 _FALLBACK_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
@@ -234,103 +235,55 @@ async def _run_with_retry(
     json_response_check: Optional[str],
     skip_response: Optional[Union[str, list[str]]],
     max_body_bytes: Optional[int] = _DEFAULT_MAX_BODY_BYTES,
+    retry_status_codes: Optional[list[int]] = None,
+    retry_post: bool = False,
 ) -> Optional[Response]:
-    """Execute an HTTP request with retry, backoff, skip-pattern, and JSON validation.
+    """Execute an HTTP request for `make_request` and `AsyncRequest.request`,
+    which differ only in how they obtain the `client`.
 
-    Single source of truth for retry semantics across `make_request` and
-    `AsyncRequest.request`. Both wrappers should differ only in how they
-    obtain the `client`; the retry/backoff/skip/json-validation contract
-    lives here.
-
-    Behaviour:
-    - Up to `max_attempt` attempts on httpx.HTTPError, OSError, or non-2xx.
-    - 429 → exponential backoff capped at 120s; other failures sleep
-      `exception_sleep`. Every sleep is jittered via `_apply_jitter`.
-    - `no_retry_status_codes` short-circuits retries for the listed codes.
-    - `skip_response` short-circuits when the body matches one of the
-      given patterns (string or list of strings).
+    When a request is repeated is decided by `_with_retry`, the same for every
+    client. What this one adds:
+    - `skip_response`: a non-2xx whose body has one of the given patterns
+      (string or list of strings) is not repeated.
     - `json_response=True` requires a JSON-parsable body; if
       `json_response_check` is set, that key must be present in the
-      decoded body.
+      decoded body. A 2xx without it is repeated, and in the end gives None,
+      `force_response` or not.
     - `max_body_bytes` caps the response body. A Content-Length header
       that already exceeds the cap aborts the download before reading
       any body bytes; otherwise the body is streamed and aborted as
       soon as the accumulated size crosses the cap. Body-cap rejections
       short-circuit retries — re-asking the same URL would just download
       the same oversize response. Pass `None` to disable.
-    - On final failure returns None unless `force_response=True`, in
-      which case the last failing Response is returned.
     """
-    for attempt in range(max_attempt):
+    patterns = [skip_response] if isinstance(skip_response, str) else skip_response or []
+
+    def has_skip_pattern(response: Response) -> bool:
+        return any(pattern in response.text for pattern in patterns if pattern)
+
+    def is_expected_json(response: Response) -> bool:
         try:
-            response = await _stream_with_body_cap(
-                client, method, url, request_kwargs, max_body_bytes,
-            )
-            if response is None:
-                # Body cap hit — re-asking won't help, surface as failure.
-                return None
+            data = response.json()
+        except json.JSONDecodeError:
+            return False
+        return not json_response_check or json_response_check in data
 
-            if response.status_code not in _SUCCESS_STATUS_RANGE:
-                logger.debug(
-                    f"Request: {response.status_code}\n"
-                    f"Attempt {attempt + 1}/{max_attempt}\n"
-                    f"Url: {url}\n"
-                    f"Response: {response.text[:1000]}"
-                )
-
-                if (no_retry_status_codes
-                        and response.status_code in no_retry_status_codes):
-                    return response if force_response else None
-
-                if skip_response:
-                    patterns = (
-                        [skip_response]
-                        if isinstance(skip_response, str)
-                        else skip_response
-                    )
-                    if patterns and any(
-                        pattern in response.text
-                        for pattern in patterns if pattern
-                    ):
-                        return response if force_response else None
-
-                if attempt + 1 == max_attempt:
-                    return response if force_response else None
-
-                if response.status_code == 429:
-                    backoff = min(120.0, exception_sleep * (2 ** attempt))
-                    logger.debug(
-                        f"Rate limited (429), backing off for {backoff:.1f}s"
-                    )
-                    await asyncio.sleep(_apply_jitter(backoff, jitter))
-                else:
-                    await asyncio.sleep(_apply_jitter(exception_sleep, jitter))
-                continue
-
-            if json_response:
-                try:
-                    response_data = response.json()
-                    if json_response_check and json_response_check not in response_data:
-                        if attempt + 1 == max_attempt:
-                            return None
-                        await asyncio.sleep(_apply_jitter(exception_sleep, jitter))
-                        continue
-                except json.JSONDecodeError:
-                    if attempt + 1 == max_attempt:
-                        return None
-                    await asyncio.sleep(_apply_jitter(exception_sleep, jitter))
-                    continue
-
-            return response
-
-        except (httpx.HTTPError, OSError) as e:
-            logger.debug(f"Request error: {e} - {url} - attempt {attempt + 1}/{max_attempt}")
-            if attempt + 1 == max_attempt:
-                return None
-            await asyncio.sleep(_apply_jitter(exception_sleep, jitter))
-            continue
-
-    return None
+    return await _with_retry(
+        lambda: _stream_with_body_cap(client, method, url, request_kwargs, max_body_bytes),
+        method=method,
+        url=url,
+        errors=(httpx.HTTPError, OSError),
+        permanent_errors=_PERMANENT_ERRORS,
+        max_attempt=max_attempt,
+        exception_sleep=exception_sleep,
+        jitter=jitter,
+        force_response=force_response,
+        no_retry_status_codes=no_retry_status_codes,
+        retry_status_codes=retry_status_codes,
+        retry_post=retry_post,
+        is_final=has_skip_pattern,
+        is_valid=is_expected_json if json_response else None,
+    )
 
 
 def _build_request_kwargs(
@@ -435,12 +388,19 @@ class AsyncRequest(AsyncContextManager['AsyncRequest']):
         no_retry_status_codes: Optional[list[int]] = None,
         jitter: float = 0.1,
         max_body_bytes: Optional[int] = _DEFAULT_MAX_BODY_BYTES,
+        retry_status_codes: Optional[list[int]] = None,
+        retry_post: bool = False,
     ) -> Optional[Response]:
         """Execute an HTTP request with retry/backoff against the persistent client.
 
         Per-call headers/cookies/proxy/timeout are applied to this call only.
         When `proxy` is set, a one-shot client is created and closed for
         that single call (the instance's persistent client is untouched).
+
+        Network errors, 408, 429 and 5xx are retried; any other status only if
+        listed in `retry_status_codes`. POST and PATCH are sent once, as they could
+        act twice, unless `retry_post=True`: pass it when repeating is harmless
+        (a search, a query).
 
         `max_body_bytes` caps the response body to protect against
         accidentally OOM-ing on a multi-GB download; pass None to
@@ -494,6 +454,8 @@ class AsyncRequest(AsyncContextManager['AsyncRequest']):
                 json_response_check=json_response_check,
                 skip_response=skip_response,
                 max_body_bytes=max_body_bytes,
+                retry_status_codes=retry_status_codes,
+                retry_post=retry_post,
             )
         finally:
             if one_shot:
@@ -535,10 +497,17 @@ async def make_request(
     http2: bool = True,
     jitter: float = 0.1,
     max_body_bytes: Optional[int] = _DEFAULT_MAX_BODY_BYTES,
+    retry_status_codes: Optional[list[int]] = None,
+    retry_post: bool = False,
 ) -> Optional[Response]:
     """Execute an HTTP request via a per-domain pooled client (or a one-shot
     client when `proxy` is set). Retry/backoff/skip-pattern semantics are
     delegated to `_run_with_retry` so they stay identical to AsyncRequest.
+
+    Network errors, 408, 429 and 5xx are retried; any other status only if
+    listed in `retry_status_codes`. POST and PATCH are sent once, as they could
+    act twice, unless `retry_post=True`: pass it when repeating is harmless
+    (a search, a query).
 
     `max_body_bytes` caps the response body (default 100 MB) to protect
     against accidentally OOM-ing on multi-GB responses from attacker-
@@ -597,6 +566,8 @@ async def make_request(
             json_response_check=json_response_check,
             skip_response=skip_response,
             max_body_bytes=max_body_bytes,
+            retry_status_codes=retry_status_codes,
+            retry_post=retry_post,
         )
     finally:
         if own_client:
