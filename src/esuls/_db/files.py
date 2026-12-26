@@ -43,7 +43,8 @@ class _Opened:
         "ready", "in_wal", "moves",
         "dates_checked", "dates_looks", "dates_tasks",
         "wal_fd", "wal_sync", "flushing", "disk_fast", "off_loop_until",
-        "not_looked_at", "checkpointed", "holed", "emptied", "disposed",
+        "not_looked_at", "checkpointed", "holed", "mend_after",
+        "mend_pause", "emptied", "disposed",
     )
 
     def __init__(self, path: str) -> None:
@@ -88,6 +89,8 @@ class _Opened:
         # The error of an fsync of the WAL, until it has been written again (`_mend_wal`):
         # no checkpoint before.
         self.holed: BaseException | None = None
+        # The disk refused that too: when to try again (monotonic), and how long a pause.
+        self.mend_after = self.mend_pause = 0.0
         # `close()` has moved the whole WAL into the file, and synced it.
         self.emptied = False
         # `close()` is done with it, one way or the other.

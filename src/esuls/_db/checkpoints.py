@@ -11,7 +11,7 @@ from loguru import logger
 
 from .connections import _CHECKPOINT_FRAMES, _WRITE_LOCK_TIMEOUT, _rollback_quietly, _Writer
 from .errors import _io_error
-from .fsync import _SLOW_DISK, _fsync_wal, _FsyncFailed, _mend_wal, _note_fsync_time
+from .fsync import _SLOW_DISK, _fsync_wal, _FsyncFailed, _keep_wal_fd, _mend_wal, _note_fsync_time
 from .locks import _begin_immediate, _WriteLock
 from .threads import _CTRL_C, _in_own_thread, _wait_for_threads_of, _wait_out
 
@@ -117,8 +117,10 @@ def _sync_wal(opened: _Opened, salts: bytes, pages: int) -> None:
         _fsync_wal(opened, sync.done[0] is None)
         sync.done = (salts, pages)
     except Exception as e:
-        logger.log("ERROR" if isinstance(e, _FsyncFailed) else "DEBUG",
-                   f"background fsync of {opened.path}-wal failed: {e}")
+        if isinstance(e, _FsyncFailed):
+            logger.error(f"background fsync of {opened.path}-wal failed: {e}")
+        else:
+            logger.debug(f"background fsync of {opened.path}-wal failed: {e}")
     finally:
         opened.flushing = None
         took = monotonic() - t0
@@ -160,6 +162,8 @@ def _after_commit(file: _File, writer: _Writer) -> None:
     if opened.not_looked_at < _LOOK_EVERY:
         return
     opened.not_looked_at = 0
+    # From here on, not to miss the errors of the other processes (`_mend_wal`).
+    _keep_wal_fd(opened)
     sync = opened.wal_sync
     synced_salts, synced = sync.done
     salts, (long, unsynced, unsynced_new) = _wal_reaches(
@@ -167,9 +171,12 @@ def _after_commit(file: _File, writer: _Writer) -> None:
     )
     if salts != synced_salts:           # the WAL has started over since
         synced, unsynced = 0, unsynced_new
-    if unsynced and salts is not None and not sync.running() and not writer.shares_fsync:
+    if (unsynced and salts is not None and not sync.running() and not writer.shares_fsync
+            and opened.holed is None):          # else the next checkpoint does
         _start_sync(opened, salts, synced + _SYNC_FRAMES)
     if not long or (here.checkpoint is not None and not here.checkpoint.done()):
+        return
+    if monotonic() < opened.mend_after:
         return
     # The same WAL the last checkpoint left: a reader on an old snapshot keeps
     # it from starting over. Wait for as many new pages, not for every commit.
@@ -281,7 +288,7 @@ async def _run_checkpoint(file: _File) -> None:
         if _io_error(e) or isinstance(e, _FsyncFailed):
             # SQLite fsyncs the WAL before a checkpoint: an I/O error there is
             # an fsync that failed, and was then seen by no esuls round.
-            opened.holed = opened.holed or e
+            opened.holed = e
             file.distrust(opened, e)
             logger.error(f"checkpoint of {key} failed: {e}")
         else:

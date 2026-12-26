@@ -6,11 +6,13 @@ import errno
 import functools
 import math
 import os
+import sqlite3
 from collections.abc import Callable, Coroutine
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 import sqlalchemy.exc as sa_exc
+from loguru import logger
 
 from .threads import _YIELD_EVERY, _Guard, _WriterThread
 
@@ -153,7 +155,9 @@ def _mend_wal(opened: _Opened) -> None:
     cut SQLite reads the WAL up to the hole, and puts older pages over them: "database disk
     image is malformed".
     """
-    if opened.holed is None:
+    _learn_of_a_failure(opened)
+    was = opened.holed
+    if was is None:
         return
     try:
         # SQLite holds no locks on the -wal (`_wal_reaches`).
@@ -161,8 +165,6 @@ def _mend_wal(opened: _Opened) -> None:
     except FileNotFoundError:
         opened.holed = None             # nothing to copy
         return
-    # Before: another fsync may fail meanwhile.
-    was, opened.holed = opened.holed, None
     try:
         at = 0
         while part := memoryview(os.pread(fd, 1 << 20, at)):
@@ -171,13 +173,44 @@ def _mend_wal(opened: _Opened) -> None:
                 part, at = part[written:], at + written
         _sync_fd(fd)
     except OSError as e:
+        opened.mend_pause = min(2 * opened.mend_pause or 1.0, 60.0)
+        opened.mend_after = monotonic() + opened.mend_pause
         opened.holed = _FsyncFailed(*e.args)
         raise opened.holed from e
-    except BaseException:
-        opened.holed = was
-        raise
     finally:
         os.close(fd)
+    opened.mend_pause = opened.mend_after = 0.0
+    if opened.holed is was:             # no other has failed meanwhile
+        opened.holed = None
+
+
+def _learn_of_a_failure(opened: _Opened) -> None:
+    """The error of an fsync of another process, which Linux tells to every descriptor that
+    was open."""
+    kept = opened.wal_fd
+    with kept.guard:
+        if kept.fd is not None:
+            try:
+                _sync_fd(kept.fd)
+            except OSError as e:
+                opened.holed = kept.failed = _FsyncFailed(*e.args)
+
+
+def _mend_apart(opened: _Opened, timeout: float) -> sqlite3.Connection | None:
+    """`_mend_wal`, on a connection of its own. Given back, to be closed after all the
+    others: if the WAL could not be written again, none must move it into the file."""
+    conn = None
+    try:
+        conn = sqlite3.connect(opened.path, timeout=timeout, isolation_level=None)
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            _mend_wal(opened)
+        finally:
+            conn.execute("ROLLBACK")
+    except (sqlite3.Error, OSError) as e:
+        logger.error(f"{opened.path}-wal, whose fsync had failed, could not be written "
+                     f"again: {e}")
+    return conn
 
 
 class _FsyncFailed(OSError):

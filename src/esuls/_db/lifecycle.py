@@ -1,6 +1,7 @@
 """`AsyncDB`: opening the file, closing it, checkpoints.
 """
 import asyncio
+import atexit
 import contextlib
 import functools
 import os
@@ -18,15 +19,22 @@ from sqlalchemy.engine import Engine
 from .block import ConnLike
 from .connections import _WRITE_LOCK_TIMEOUT, _has_wal_reset_bug, _open_reader, _rollback_quietly
 from .errors import _io_error
-from .files import _Opened
-from .fsync import _drop_wal_fd, _fsync_error, _FsyncRounds, _mend_wal
+from .files import _kept, _Opened
+from .fsync import (
+    _drop_wal_fd,
+    _fsync_error,
+    _FsyncRounds,
+    _learn_of_a_failure,
+    _mend_apart,
+    _mend_wal,
+)
 from .locks import _ensure_wal, _inside_its_own_transaction, _open_write, _transaction_here
 from .migrations import _discover_migrations
 from .models import SchemaType
 from .moves import _forget_moves
 from .old_json import _end_date_checks
 from .schema import _Schema
-from .state import _db_state_guard, _refuse_if_open_in_the_parent, _this_loop
+from .state import _db_state_guard, _readers, _refuse_if_open_in_the_parent, _this_loop
 from .threads import _YIELD_EVERY, _in_own_thread, _own_thread_to_the_end, _wait_out, _yielded
 
 # How long `close()` waits for a reader that keeps the WAL from being emptied, when an
@@ -161,8 +169,9 @@ class _Lifecycle(_Schema[SchemaType]):
             try:
                 was.wal_sync.wait()             # it has the -wal open
                 self._file.let_go_in_other_loops(loop, was)
+                _learn_of_a_failure(was)
                 if was.holed is not None:
-                    first = self._mend_to_close(was)
+                    first = _mend_apart(was, _PATIENCE)
                 # The last connection closed moves the WAL into the file; here no loop
                 # waits for it. There are no new ones: the file is shut.
                 while was.spare:
@@ -239,22 +248,6 @@ class _Lifecycle(_Schema[SchemaType]):
 
         await self._off_loop(_teardown)
 
-    def _mend_to_close(self, was: _Opened) -> sqlite3.Connection | None:
-        """`_mend_wal`, for `close()`. The connection it used, to be closed after all the
-        others: if the WAL could not be written again, none must move it into the file."""
-        first = None
-        try:
-            first = sqlite3.connect(self._path_str, timeout=_PATIENCE, isolation_level=None)
-            first.execute("BEGIN IMMEDIATE")
-            try:
-                _mend_wal(was)
-            finally:
-                _rollback_quietly(first)
-        except (sqlite3.Error, OSError) as e:
-            logger.error(f"close(): {self.db_path}-wal, whose fsync had failed, "
-                         f"could not be written again: {e}")
-        return first
-
     @staticmethod
     async def _off_loop(fn: Callable[[], Any]) -> Any:
         """In a thread of its own: those of the loop's pool may all be waiting for this
@@ -293,7 +286,7 @@ class _Lifecycle(_Schema[SchemaType]):
                 return tuple(row) if row else (0, 0, 0)
             except sqlite3.Error as e:
                 if _io_error(e):
-                    opened.holed = opened.holed or e
+                    opened.holed = e
                 raise
             finally:
                 raw.close()
@@ -355,3 +348,19 @@ class _Lifecycle(_Schema[SchemaType]):
             }
             for m in migs
         ]
+
+
+@atexit.register
+def _mend_at_exit() -> None:
+    """The interpreter closes the connections that `close()` has not, and the last one of
+    a file moves the WAL into it."""
+    for opened in [file.opened for file in list(_kept)]:
+        if opened.holed is None:
+            continue
+        mine = _mend_apart(opened, 1.0)
+        for conn in (mine, *(w.dbapi for w in list(opened.writers)), *list(_readers)):
+            if opened.holed is not None and conn is not None:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+        if mine is not None:
+            mine.close()

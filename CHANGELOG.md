@@ -140,8 +140,10 @@ On such a column `find(order_by="c", limit=10)` sorted the table on the event lo
   is malformed"), in either mode. Linux forgets what it could not write, and the next
   checkpoint, or `close()`, copied the newest pages into the file with a hole in the WAL
   that SQLite reads again after the cut: 2 of 17 cuts simulated around a checkpoint, none
-  now. The WAL is written again first; and a background fsync that fails is an error in
-  the log, no longer a debug line.
+  now. The WAL is written again first, whichever process on the file met the error, and
+  no COMMIT nor the end of the program moves it before. On a disk that refuses that too,
+  it is tried again after 1 s, then 2, up to 60. A background fsync that fails is an error
+  in the log, no longer a debug line.
 - Under `synchronous="FULL"` writes were confirmed with no fsync once another program had
   deleted the `-wal` of the open file. They are refused now, until `close()`, which moves
   into the file what they had written.

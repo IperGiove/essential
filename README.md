@@ -373,7 +373,8 @@ print(await db.list_migrations())
   error in a checkpoint counts too. Failing to open the WAL (no descriptors
   left) fails that write's confirmation only. In either mode, the next checkpoint
   first writes the WAL again; if the disk refuses that too, the WAL stays as it is,
-  `checkpoint()` raises, and `close()` says so in the log.
+  `checkpoint()` raises, and `close()` says so in the log. A process that opens the file
+  after the error cannot know of it: Linux tells those that had it open.
 - Inside `transaction()`: SQL that ends the transaction (`COMMIT`, `END`,
   `ROLLBACK`) is refused, as the block commits when it ends; `conn.commit()`
   ends it early (under `synchronous="FULL"` what it commits is known to be on disk

@@ -696,6 +696,108 @@ async def test_a_wal_that_cannot_be_written_again_is_not_moved_into_the_file(
     assert _rows_in(path) == [1, 2]
 
 
+async def _fsync_fails(db, disk) -> None:
+    disk.fails += 1
+    with contextlib.suppress(OSError):
+        db_cli._fsync_wal(db._file.opened, False)
+    assert db._file.opened.holed is not None
+
+
+async def test_a_failure_during_the_rewriting_of_the_wal_is_not_forgotten(
+        tmp_path, disk, monkeypatch):
+    db = await _save(tmp_path / "a.db", 1)
+    await _fsync_fails(db, disk)
+    real, opened = os.pwrite, db._file.opened
+
+    def _pwrite(*args):
+        assert opened.holed is not None             # other loops look at it meanwhile
+        opened.holed = OSError(errno.EIO, "another")
+        return real(*args)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "pwrite", _pwrite)
+        db_cli._mend_wal(opened)
+    assert str(opened.holed) == "[Errno 5] another"
+    await db.close()
+
+
+async def test_the_error_of_another_process_is_seen_before_a_checkpoint(tmp_path, disk):
+    """Linux tells it to the descriptors that were open: under NORMAL there was none."""
+    db = await _save(tmp_path / "a.db", 1)
+    opened = db._file.opened
+    assert opened.wal_fd.fd is not None
+    mended, disk.fails = [], 1
+    real = os.pwrite
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(os, "pwrite", lambda *args: mended.append(1) or real(*args))
+        await db.checkpoint()
+    assert mended and opened.holed is None
+    await db.close()
+
+
+async def test_sqlite_does_not_move_a_wal_with_a_hole_inside_a_commit(tmp_path, disk):
+    path = tmp_path / "a.db"
+    db = await _save(path, 1)
+    await db.checkpoint("TRUNCATE")
+    before = path.read_bytes()
+    await _fsync_fails(db, disk)
+    disk.fails = 1000
+    await db.save_batch([_Row(id=f"{i:0>3000}") for i in range(12_000)])
+    assert os.path.getsize(f"{path}-wal") > 10_000 * 4096
+    assert path.read_bytes() == before
+    disk.fails = 0
+    await db.close()
+    assert not os.path.exists(f"{path}-wal")
+
+
+async def test_a_disk_that_always_fails_is_not_tried_at_every_write(tmp_path, disk, monkeypatch):
+    db = await _save(tmp_path / "a.db", 1)
+    await _fsync_fails(db, disk)
+    disk.fails, tries = 10_000, []
+    real = db_cli._checkpoint_and_end
+
+    def _tried(*args):
+        tries.append(1)
+        return real(*args)
+    monkeypatch.setattr(db_cli, "_checkpoint_and_end", _tried)
+    monkeypatch.setattr(checkpoints, "_CHECKPOINT_FRAMES", 2)
+    for n in range(300):
+        await db.save(_Row(id=str(n), n=n), skip_errors=False)
+        await asyncio.sleep(0)
+    assert 1 <= len(tries) <= 3                     # 1 s, 2 s, 4 s...
+    disk.fails = 0
+    await db.close()
+
+
+def test_a_program_that_ends_without_close_does_not_move_a_wal_with_a_hole(tmp_path):
+    code = """if True:
+        import asyncio, errno, sys
+        from dataclasses import dataclass, field
+        from esuls._db import fsync
+        from esuls.db_cli import AsyncDB
+        @dataclass
+        class Row:
+            n: int = field(metadata={"primary_key": True})
+        def fails(fd):
+            raise OSError(errno.EIO, "Input/output error")
+        async def main():
+            db = AsyncDB(sys.argv[1], "rows", Row)
+            await db.save(Row(1), skip_errors=False)
+            await db.checkpoint("TRUNCATE")
+            await db.save(Row(2), skip_errors=False)
+            fsync._sync_fd = fails
+            try:
+                fsync._fsync_wal(db._file.opened, False)
+            except OSError:
+                pass
+            print(len(open(sys.argv[1], "rb").read().split(b"\\x02")), flush=True)
+        asyncio.run(main())
+    """
+    path = tmp_path / "a.db"
+    subprocess.run([sys.executable, "-W", "ignore", "-c", code, str(path)], check=True)
+    assert os.path.getsize(f"{path}-wal") > 0       # left for the next who opens it
+    assert _rows_in(path) == [1, 2]
+
+
 # ─── a file closed by two loops, or as it is opened ──────────────────────
 
 async def test_close_waits_for_the_one_of_another_loop(tmp_path, monkeypatch):

@@ -107,7 +107,10 @@ class _WriteLock(asyncio.Lock):
                 self._let_go()
                 _this_loop().files[self.file] = self.here      # for `close()` to find
                 self._writer = _writer_of(self.file)
-            return self._writer
+            writer = self._writer
+            if writer.opened.holed is not None:
+                writer.stop_own_checkpoints()
+            return writer
 
     def _let_go(self) -> None:
         self.turn.drop()

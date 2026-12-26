@@ -82,7 +82,8 @@ class _Writer:
     one; the point writes use it directly (`dbapi`). Both under the loop's
     `_WriteLock`, which opens it and closes it.
     """
-    __slots__ = ("engine", "dialect", "opened", "durable", "shares_fsync", "dbapi", "rows")
+    __slots__ = ("engine", "dialect", "opened", "durable", "shares_fsync", "dbapi", "rows",
+                 "checkpoints")
 
     def __init__(self, opened: _Opened) -> None:
         self.opened = opened
@@ -99,6 +100,7 @@ class _Writer:
         # And do so by one fsync for many (`_durability_ticket`): the file is in WAL.
         self.shares_fsync = False
         self.rows = 0                   # `total_changes`, at its last commit
+        self.checkpoints = True         # SQLite's own, in a COMMIT (`_CHECKPOINT_BACKSTOP`)
         _listen_on_writer(self)
         try:
             # Opening it runs the `connect` PRAGMAs. `raw_connection()` does not
@@ -111,6 +113,13 @@ class _Writer:
 
     def connect(self) -> Connection:
         return self.engine.connect()
+
+    def stop_own_checkpoints(self) -> None:
+        """They would not write the WAL again before (`_mend_wal`)."""
+        if self.checkpoints:
+            with contextlib.suppress(sqlite3.Error):        # closed: `_open_write` sees it
+                self.dbapi.execute("PRAGMA wal_autocheckpoint=0")
+            self.checkpoints = False
 
     def leave_to_the_next(self) -> bool:
         """To the next event loop that writes: this one ended with nobody writing. False
