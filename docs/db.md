@@ -778,6 +778,9 @@ have `to_dict()`, with values that JSON takes, and the class `from_dict(data)`, 
   up to 0.28; the log says so) is compared as a number, but for `=` and `in`: they look for the
   text, and a `10` that something else wrote in a `float` is not found by `x=10`, which looks for
   `10.0`. Rebuild the column.
+- On a table with such a column, an `AsyncDB` of one class, then one of another class, then one of the
+  first again, in one program: the last does not see that the column is TEXT, and a `False` comes
+  back `True`. Make one object per table and keep it, or rebuild the column.
 - `sum` and `avg` of a `float` column with both infinities are `None`.
 - `update_many({"n_1": ...}, n=3)` raises `CompileError`: a column with the name of another
   and `_1`. Write the filter as `n__in=[3]`.
