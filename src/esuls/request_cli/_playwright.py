@@ -7,15 +7,41 @@ from loguru import logger
 
 from ._response import Response, _missing
 from ._retry import _DEFAULT_TOTAL_TIMEOUT, _with_retry
-from ._state import _req_loop_state
+from ._state import _CLOSE_SECONDS, _close_browser, _in_background, _req_loop_state, _take_browser
+from ._url import _can_be_requested
 
 _REDIRECT_STATUS_RANGE = range(300, 400)
 # Seconds a browser has to show that it still answers.
 _ANSWER_SECONDS = 5
+# How the errors that no new attempt can solve end, before the URL. ERR_ABORTED
+# is not one: it is for "ftp://", but for a 204 and other things too.
+_PERMANENT_REASONS = (
+    "invalid URL", "net::ERR_TOO_MANY_REDIRECTS", "net::ERR_INVALID_REDIRECT",
+    "net::ERR_UNSAFE_REDIRECT", "net::ERR_UNSAFE_PORT",
+)
+
+
+def _is_permanent(error: Exception) -> bool:
+    """Playwright has one type for all that can happen to a page: only the text
+    says what, "Page.goto: net::ERR_TOO_MANY_REDIRECTS at http://...".
+    """
+    return str(error).partition("\n")[0].partition(" at ")[0].endswith(_PERMANENT_REASONS)
 
 
 async def _get_playwright_browser():
     """Get or create cached Playwright Chromium browser for the current loop.
+
+    In the background: if the caller leaves during the launch the browser is
+    for the next one, while a launch interrupted halfway would leave behind a
+    driver that nobody can stop.
+    """
+    getting = _in_background(_cached_browser())
+    await asyncio.wait([getting])
+    return getting.result()
+
+
+async def _cached_browser():
+    """The browser in the cache slot, or a new one if there is none.
 
     Auto-refreshes if the cached browser process has died (crash, OOM, OS
     kill). Without this, a single browser crash would poison every
@@ -28,23 +54,7 @@ async def _get_playwright_browser():
         cached = state["playwright_browser"]
         if cached is not None and not cached.is_connected():
             logger.debug("Cached Playwright browser is disconnected; refreshing.")
-            # Bound the teardown: a dead/wedged browser can hang its own
-            # close()/stop(), and this runs while holding playwright_lock —
-            # an unbounded await here would block every other caller.
-            try:
-                async with asyncio.timeout(5):
-                    await cached.close()
-            except Exception:
-                pass
-            try:
-                instance = state["playwright_instance"]
-                if instance is not None:
-                    async with asyncio.timeout(5):
-                        await instance.stop()
-            except Exception:
-                pass
-            state["playwright_browser"] = None
-            state["playwright_instance"] = None
+            _in_background(_close_browser(*_take_browser()))
 
         if state["playwright_browser"] is None:
             try:
@@ -70,63 +80,64 @@ async def _get_playwright_browser():
                         ],
                     )
             except BaseException:
-                inst = state["playwright_instance"]
-                state["playwright_browser"] = None
-                state["playwright_instance"] = None
-                if inst is not None:
-                    try:
-                        async with asyncio.timeout(5):
-                            await inst.stop()
-                    except Exception:
-                        pass
+                await _close_browser(*_take_browser())
                 raise
         return state["playwright_browser"]
 
 
-async def _browser_answers(browser) -> bool:
-    """Whether the browser still does what it is asked.
+async def _keep_browser(browser) -> bool:
+    """Whether the browser still opens a page. If not, it is discarded; unless
+    another has already taken its place: a call that finds out late must not
+    close that one.
 
     A script in an endless loop blocks the process of its own page and not the
-    browser, where the pages of other callers go on.
-    """
-    try:
-        async with asyncio.timeout(_ANSWER_SECONDS):
-            context = await browser.new_context()
-            await context.close()
-        return True
-    except Exception:
-        return False
+    browser, where the pages of other callers go on. A browser that hangs is
+    still a live process, and is_connected() keeps returning True.
 
-
-async def _discard_playwright_browser(browser) -> None:
-    """Discard a browser that hangs, so the next _get_playwright_browser()
-    launches a fresh process; if it is still the cached one: a call that finds
-    out late must not close the browser that has already replaced it.
-
-    The process stays alive, so is_connected() keeps returning True and every
-    new_page() on it would block. The cache slot is cleared under the lock
-    first; the actual close() runs *outside* the lock and is bounded, so a hung
-    close() can't stop other callers from acquiring the lock to launch a
-    replacement.
+    It holds the lock: the calls that arrive meanwhile wait to know, instead of
+    getting a browser that hangs.
     """
     state = _req_loop_state()
+    clock = asyncio.get_running_loop().time
+    asked = clock()
     async with state["playwright_lock"]:
         if state["playwright_browser"] is not browser:
-            return
-        instance = state["playwright_instance"]
-        state["playwright_browser"] = None
-        state["playwright_instance"] = None
-    try:
-        async with asyncio.timeout(5):
-            await browser.close()
-    except Exception:
-        pass
-    if instance is not None:
+            return False
+        if state["playwright_answered"] > asked:
+            return True  # to another call, that asked after this one
+        began = clock()
         try:
-            async with asyncio.timeout(5):
-                await instance.stop()
+            async with asyncio.timeout(_ANSWER_SECONDS):
+                page = await browser.new_page()
+                await page.close()
         except Exception:
-            pass
+            logger.debug("playwright browser wedged, discarding it")
+            _in_background(_close_browser(*_take_browser()))
+            return False
+        state["playwright_answered"] = began
+        return True
+
+
+async def _end_page(browser, opening: asyncio.Task, ended: asyncio.Queue[bool]) -> None:
+    """When an attempt has `ended`, close its page, without leaving to the
+    others a browser that hangs.
+
+    `ended` says whether the attempt hung. Then the browser is judged first, so
+    that the next calls find a good one; otherwise only if the page does not
+    close.
+    """
+    hung = await ended.get()
+    if hung and not await _keep_browser(browser):
+        opening.cancel()  # its page, if any, goes with the browser
+        return
+    try:
+        async with asyncio.timeout(_CLOSE_SECONDS):
+            page = await opening
+            await page.close()
+    except Exception as e:
+        logger.debug(f"page.close() failed (ignored): {e!r}")
+        if not hung:
+            await _keep_browser(browser)
 
 
 async def _wait_network_idle(page, wait_seconds: float) -> None:
@@ -174,10 +185,14 @@ async def make_request_playwright(
     A browser follows redirects, so a page left on a 3xx is a cookie challenge
     still running: it has up to `timeout_request` more to load the real page.
 
-    Retried like the other clients: errors, 408, 429, 5xx and
-    `retry_status_codes`. The whole call lasts `total_timeout` seconds at most;
-    None for no limit.
+    Fails like the other clients: None, or an exception for a mistake in the
+    call. Retried like them too: network errors, a browser that crashes or
+    hangs, 408, 429, 5xx and `retry_status_codes`. The whole call lasts
+    `total_timeout` seconds at most; None for no limit.
     """
+    if not _can_be_requested(url):
+        return None
+
     # set_default_timeout() below governs only Playwright actions issued
     # AFTER it; it never covers browser.new_page(), stealth_async(), or
     # page.close(). A wedged Chromium (a prior page hung the process while
@@ -192,15 +207,26 @@ async def make_request_playwright(
         from playwright_stealth import stealth_async
     except ImportError:
         raise _missing("playwright_stealth", "scraping")
+    try:
+        from playwright.async_api import Error
+    except ImportError:
+        raise _missing("playwright", "scraping")
 
     attempt_budget = 2 * (timeout_request + wait_seconds) + 15
 
-    async def send() -> Response:
-        browser = page = None
+    async def attempt() -> Response:
+        browser = await _get_playwright_browser()
+        # A task, so that a page opened after the end of the attempt is closed.
+        opening = asyncio.create_task(browser.new_page())
+        # Made now: a task made at the end, if that is the end of the program,
+        # would never run.
+        ended: asyncio.Queue[bool] = asyncio.Queue()
+        ending = asyncio.create_task(_end_page(browser, opening, ended))
+        hung = False
         try:
-            browser = await _get_playwright_browser()
             async with asyncio.timeout(attempt_budget):
-                page = await browser.new_page()
+                await asyncio.wait([opening])
+                page = opening.result()
                 await stealth_async(page)
                 page.set_default_timeout(timeout_request * 1000)
 
@@ -260,36 +286,40 @@ async def make_request_playwright(
                     url=final_url,
                 )
 
-        except TimeoutError:
-            # Hard wall-clock budget exceeded. This is the builtin
-            # TimeoutError from asyncio.timeout() — distinct from Playwright's
-            # own TimeoutError (a separate class, retried as an ordinary slow
-            # page). Reaching here means an await with no inner bound hung:
+        except (TimeoutError, asyncio.CancelledError):
+            # Something with no inner bound was still going on at the end of
+            # the budget (this is the builtin TimeoutError of asyncio.timeout();
+            # Playwright's own is a separate class, retried as an ordinary slow
+            # page), or of `total_timeout`, or when the caller was cancelled:
             # content() on a page whose script never ends, and then it is
-            # enough to close the page, or any on a wedged browser. That one
-            # is discarded, and the next attempt launches a clean Chromium.
-            # Without a browser it was the launch, that cleans up on its own.
-            if browser is not None and (page is None or not await _browser_answers(browser)):
-                logger.debug(f"playwright browser wedged, discarding it - {url}")
-                await _discard_playwright_browser(browser)
+            # enough to close the page, or any await on a wedged browser.
+            hung = True
             raise
         finally:
-            # page.close() can itself hang or fail when the browser is in a
-            # bad state. Bound it and swallow errors so the retry loop can run
-            # its remaining attempts; we'd rather lose the page (it's about to
-            # be GC'd anyway) than block on cleanup.
-            if page is not None:
-                try:
-                    async with asyncio.timeout(5):
-                        await page.close()
-                except Exception as close_err:
-                    logger.debug(f"page.close() failed (ignored): {close_err}")
+            # Wakes `ending` before anything the caller does next: a new call
+            # made at once finds the lock taken, and waits for the judgement.
+            ended.put_nowait(hung)
+            _in_background(ending)
+            task = asyncio.current_task()
+            if task is None or not task.cancelling():
+                # Before another attempt; who has no more time does not wait.
+                await asyncio.wait([ending])
+
+    async def send() -> Response:
+        try:
+            return await attempt()
+        except Exception as e:
+            if type(e) is not Exception:
+                raise
+            # Playwright has no type for the death of its driver.
+            raise Error(str(e)) from e
 
     return await _with_retry(
         send,
         method="GET",
         url=url,
-        errors=(Exception,),
+        errors=(Error, OSError),  # OSError: a TimeoutError too, and a launch that fails
+        is_permanent=_is_permanent,
         max_attempt=max_attempt,
         total_timeout=total_timeout,
         exception_sleep=exception_sleep,

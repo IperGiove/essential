@@ -1,0 +1,221 @@
+"""
+Every client fails in the same way: None at once for a request that cannot
+succeed, an exception for a mistake in the call, another attempt for a failure
+of the network. Chromium is a real one, as Playwright tells its errors apart
+only by their text; without it those tests are skipped.
+"""
+import asyncio
+import sys
+from unittest.mock import patch
+
+import pytest
+import pytest_asyncio
+from loguru import logger
+
+from esuls.request_cli import (
+    AsyncRequest, close_shared_client, make_request, make_request_cffi, make_request_playwright,
+)
+from esuls.request_cli._state import _req_loop_state
+from esuls.tests._server import DROP
+
+
+async def _async_request(url, **kwargs):
+    async with AsyncRequest() as client:
+        return await client.request(url, **kwargs)
+
+
+async def _playwright(url, **kwargs):
+    return await make_request_playwright(url, wait_seconds=0, timeout_request=5, **kwargs)
+
+
+def clients(*functions):
+    names = {make_request: "make_request", _async_request: "AsyncRequest",
+             make_request_cffi: "cffi", _playwright: "playwright"}
+    return pytest.mark.parametrize("client", functions, ids=[names[f] for f in functions])
+
+
+every = clients(make_request, _async_request, make_request_cffi, _playwright)
+no_browser = clients(make_request, _async_request, make_request_cffi)
+on_httpx = clients(make_request, _async_request)
+AGAIN = {"max_attempt": 3, "exception_sleep": 0, "jitter": 0}
+
+
+@pytest_asyncio.fixture
+async def chromium(request):
+    """Skips the tests of Playwright where its browser is not installed."""
+    if request.node.callspec.params.get("client", _playwright) is not _playwright:
+        return
+    from playwright.async_api import Error
+
+    from esuls.request_cli._playwright import _get_playwright_browser
+    try:
+        await _get_playwright_browser()
+    except Error as e:
+        if "Executable doesn't exist" not in str(e):
+            raise
+        pytest.skip("Chromium is not installed: playwright install chromium")
+
+
+@pytest.fixture
+def warnings():
+    lines = []
+    sink = logger.add(lambda line: lines.append(line.record["message"]), level="WARNING")
+    yield lines
+    logger.remove(sink)
+
+
+@every
+@pytest.mark.parametrize("url", [
+    "ftp://127.0.0.1/x", "file:///etc/hostname", "data:text/html,x", "javascript:void(0)", "mailto:a@site.test",
+    "", "/page", "//127.0.0.1/page", "127.0.0.1", "http://", "https:///page",
+    "http://[bad", "http://[bad]/", "http://127.0.0.1:99999/", "http://127.0.0.1:0/", "http://127.0.0.1:port/", "http://127.0.0.1/\ud800",
+])
+async def test_a_url_that_cannot_be_requested(client, url, warnings):
+    """Whoever takes URLs from a page must not have to look at them first; and
+    curl and Chromium would open a file of this machine."""
+    async with asyncio.timeout(20):
+        assert await client(url, force_response=True, **AGAIN) is None
+    assert len(warnings) == 1 and repr(url) in warnings[0]
+
+
+@clients(make_request, _async_request, _playwright)
+async def test_a_url_that_only_the_library_refuses(client, chromium, warnings):
+    assert await client("http://999.1.1.1/", **AGAIN) is None
+    assert len(warnings) == 1 and "http://999.1.1.1/" in warnings[0]
+
+
+@on_httpx
+async def test_a_name_that_is_not_international(client, server, warnings):
+    """httpx finds out late, with an exception of another library; also after
+    a redirect, that is up to the server."""
+    server.reply = lambda request: (302, ["Location: http://xn--.invalid/"], b"")
+    assert await client("http://xn--.invalid/", **AGAIN) is None
+    assert await client(server.url, **AGAIN) is None
+    assert len(server.requests) == 1 and len(warnings) == 2
+
+
+@every
+async def test_a_redirect_loop(client, server, chromium, warnings):
+    server.reply = lambda request: (302, ["Location: /loop"], b"")
+    assert await client(server.url + "start", **AGAIN) is None
+    assert [r.target for r in server.requests].count("/start") == 1
+    assert len(warnings) == 1
+
+
+@no_browser
+async def test_a_redirect_to_another_protocol(client, server):
+    """curl would go on by FTP."""
+    server.reply = lambda request: (302, ["Location: ftp://127.0.0.1/x"], b"")
+    assert await client(server.url, **AGAIN) is None
+    assert len(server.requests) == 1
+
+
+@every
+async def test_a_lost_connection_is_tried_again(client, server, chromium):
+    server.answers = [DROP, DROP, 200]
+    assert (await client(server.url, **AGAIN)).status_code == 200
+    assert len(server.requests) == 3
+
+
+@no_browser
+@pytest.mark.parametrize("mistake, error", [
+    ({"json_data": {"a": {1}}}, TypeError),
+    ({"json_data": {"a": float("nan")}}, ValueError),
+    ({"data": 5}, TypeError),
+], ids=["json", "nan", "data"])
+async def test_a_mistake_in_the_call_raises(client, server, mistake, error):
+    with pytest.raises(error):
+        await client(server.url, method="PUT", **mistake, **AGAIN)
+    assert not server.requests
+
+
+@every
+async def test_a_url_that_is_not_text_raises(client):
+    with pytest.raises(TypeError, match="url"):
+        await client(None, **AGAIN)
+
+
+@on_httpx
+@pytest.mark.parametrize("body, found", [
+    (b'{"key": null}', True), (b'{"other": 1}', False),
+    (b"5", False), (b"null", False), (b'"the key"', False), (b'["key"]', False),
+])
+async def test_the_key_is_looked_for_in_an_object(client, server, body, found):
+    server.body = body
+    response = await client(server.url, json_response=True, json_response_check="key", **AGAIN)
+    assert (response is not None) is found
+    assert await client(server.url, json_response=True, **AGAIN) is not None
+    assert len(server.requests) == 2
+
+
+@no_browser
+@pytest.mark.parametrize("charset", ["wrong", "\xe8", "base64", "idna", "undefined"])
+async def test_a_charset_that_is_not_one(client, server, charset):
+    server.reply = lambda request: (200, [f"Content-Type: text/html; charset={charset}"], b"caff\xe8")
+    assert (await client(server.url, **AGAIN)).text == "caff\ufffd"
+    assert len(server.requests) == 1
+
+
+@no_browser
+async def test_a_cookie_that_is_not_text(client, server):
+    server.reply = lambda request: (
+        (302, ["Set-Cookie: \xe8=1", "Set-Cookie: good=1", "Location: /next"], b"") if request.target == "/"
+        else (200, [], request.headers.get("cookie", "").encode()))
+    assert "good=1" in (await client(server.url, **AGAIN)).text
+
+
+@no_browser
+@pytest.mark.parametrize("place", ["http://\xe8.invalid/", "http://127.0.0.1:99999/"])
+async def test_a_redirect_to_a_wrong_url(client, server, place):
+    """The mistake is of the server: it is not the caller that gets an exception."""
+    server.reply = lambda request: (302, [f"Location: {place}"], b"")
+    assert await client(server.url, **AGAIN) is None
+
+
+@clients(make_request, make_request_cffi)
+@pytest.mark.parametrize("during_the_wait", [True, False])
+async def test_everything_is_closed_during_the_call(client, server, during_the_wait):
+    """The next attempt has another client."""
+    reached = asyncio.Event()
+
+    async def slow_answer(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        reached.set()
+        await asyncio.sleep(5)
+
+    if during_the_wait:
+        server.answers, url = [503, 200], server.url
+        server.reply = lambda request: (reached.set(), (503 if len(server.requests) == 1 else 200, [], b""))[1]
+    else:
+        listener = await asyncio.start_server(slow_answer, "127.0.0.1", 0)
+        port = listener.sockets[0].getsockname()[1]
+        url = f"http://127.0.0.1:{port}/"
+    call = asyncio.create_task(client(url, max_attempt=3, exception_sleep=0.2, jitter=0))
+    async with asyncio.timeout(5):
+        await reached.wait()
+        await asyncio.sleep(0.05)
+        await close_shared_client()
+        if not during_the_wait:
+            listener.close()
+            server._listeners.append(await asyncio.start_server(server._handle, "127.0.0.1", port))
+        assert (await call).status_code == 200
+
+
+@pytest.mark.parametrize("client, module", [(make_request_cffi, "curl_cffi"), (_playwright, "playwright.async_api"),
+                                            (_playwright, "playwright_stealth")])
+async def test_a_missing_extra_says_what_to_install(client, module, server):
+    await close_shared_client()
+    with patch.dict(sys.modules, {module: None}), pytest.raises(ModuleNotFoundError, match=r"esuls\[scraping\]"):
+        await client(server.url, **AGAIN)
+
+
+@pytest.mark.parametrize("dead", ["browser", "driver"])
+async def test_a_crash_is_not_a_failure_of_the_page(dead, server, chromium):
+    """Playwright has no type for the error of a driver that has died."""
+    state = _req_loop_state()
+    if dead == "driver":
+        state["playwright_instance"]._impl_obj._connection._transport._proc.kill()
+    else:
+        session = await state["playwright_browser"].new_browser_cdp_session()
+        asyncio.ensure_future(session.send("Browser.crash")).add_done_callback(lambda crash: crash.exception())
+    assert (await _playwright(server.url, **AGAIN)).status_code == 200

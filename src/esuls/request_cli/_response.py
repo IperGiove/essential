@@ -30,6 +30,15 @@ def _missing(pkg: str, extra: str) -> ModuleNotFoundError:
     )
 
 
+def _decode(body: bytes, charset: str) -> str:
+    """The text of a body. If the server names a `charset` that does not exist,
+    or is not one of text, as utf-8."""
+    try:
+        return body.decode(charset, errors="replace")
+    except (LookupError, UnicodeError):
+        return body.decode("utf-8", errors="replace")
+
+
 @dataclass(frozen=True)
 class Response:
     """Immutable response object with strong typing"""

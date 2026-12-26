@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 from typing import Union, Optional, Dict, Any
+import json
 from loguru import logger
 
 from ._response import (
+    _decode,
     _DEFAULT_MAX_BODY_BYTES,
     Headers,
     HttpMethod,
@@ -14,7 +16,7 @@ from ._response import (
 )
 from ._retry import _DEFAULT_TOTAL_TIMEOUT, _with_retry
 from ._state import _req_loop_state
-from ._url import _with_params
+from ._url import _can_be_requested, _with_params
 
 
 async def _get_session_cffi(verify_ssl: bool = True) -> AsyncSession:
@@ -25,23 +27,23 @@ async def _get_session_cffi(verify_ssl: bool = True) -> AsyncSession:
     A session keeps no cookies, as it is of every call: with each response it
     gives all those curl holds, and `make_request_cffi` decides.
     """
-    state = _req_loop_state()
-    async with state["cffi_lock"]:
-        sessions: Dict[bool, Optional[AsyncSession]] = state["cffi_sessions"]
-        if sessions[verify_ssl] is None:
-            try:
-                from curl_cffi import CurlInfo
-                from curl_cffi.requests import AsyncSession
-            except ImportError:
-                raise _missing("curl_cffi", "scraping")
-            sessions[verify_ssl] = AsyncSession(
-                impersonate="chrome",
-                timeout=30,
-                verify=verify_ssl,
-                discard_cookies=True,
-                curl_infos=[CurlInfo.COOKIELIST],
-            )
-        return sessions[verify_ssl]
+    sessions: Dict[bool, Optional[AsyncSession]] = _req_loop_state()["cffi_sessions"]
+    if sessions[verify_ssl] is None:
+        try:
+            from curl_cffi import CurlInfo, CurlOpt
+            from curl_cffi.requests import AsyncSession
+        except ImportError:
+            raise _missing("curl_cffi", "scraping")
+        sessions[verify_ssl] = AsyncSession(
+            impersonate="chrome",
+            timeout=30,
+            verify=verify_ssl,
+            discard_cookies=True,
+            curl_infos=[CurlInfo.COOKIELIST],
+            # Or a redirect could go on by FTP.
+            curl_options={CurlOpt.PROTOCOLS_STR: "http,https"},
+        )
+    return sessions[verify_ssl]
 
 
 async def make_request_cffi(
@@ -71,7 +73,8 @@ async def make_request_cffi(
     (Cloudflare, Wix, Akamai, etc.). Returns the same Response object as
     make_request for drop-in compatibility.
 
-    Retried like `make_request`: network errors, 408, 429, 5xx and
+    Fails like `make_request`: None, or an exception for a mistake in the call.
+    Retried like it too: network errors, 408, 429, 5xx and
     `retry_status_codes`; POST and PATCH only with `retry_post=True`. `params`
     are added to the query of `url` in the same way too. `timeout_request` is
     for each attempt, `total_timeout` for the whole call; None for no limit.
@@ -85,15 +88,23 @@ async def make_request_cffi(
     before returning), so the cap is enforced post-read: oversize bodies
     are rejected instead of returned. Pass None to disable.
     """
-    session = await _get_session_cffi(verify_ssl=verify_ssl)
-
-    from curl_cffi import CurlInfo
-    from curl_cffi.requests.cookies import Cookies, CurlMorsel
+    if not _can_be_requested(url):
+        return None
+    if json_data is not None:
+        json.dumps(json_data, allow_nan=False)  # raises as httpx does: curl_cffi would send NaN
+    try:
+        from curl_cffi import CurlError, CurlInfo
+        from curl_cffi.requests import exceptions
+        from curl_cffi.requests.cookies import Cookies, CurlMorsel
+    except ImportError:
+        raise _missing("curl_cffi", "scraping")
     jar = Cookies()
     if keep_cookies:
         jar = _req_loop_state()["cffi_cookies"].setdefault(verify_ssl, jar)
 
     async def send() -> Optional[Response]:
+        # At each attempt: the one before may have been closed in the meantime.
+        session = await _get_session_cffi(verify_ssl=verify_ssl)
         sent = Cookies(jar)
         sent.update(cookies)
         cffi_resp = await session.request(
@@ -105,8 +116,13 @@ async def make_request_cffi(
             data=data,
             timeout=timeout_request,
         )
-        jar.update_cookies_from_curl(
-            [CurlMorsel.from_curl_format(line) for line in cffi_resp.infos[CurlInfo.COOKIELIST]])
+        if not cffi_resp.status_code:
+            raise exceptions.SessionClosed("Session closed during the request.")
+        for line in cffi_resp.infos[CurlInfo.COOKIELIST]:
+            try:
+                jar.update_cookies_from_curl([CurlMorsel.from_curl_format(line)])
+            except UnicodeDecodeError:
+                logger.debug(f"cookie that is not utf-8, ignored - {url}")
 
         content = cffi_resp.content
         if max_body_bytes is not None and len(content) > max_body_bytes:
@@ -120,7 +136,7 @@ async def make_request_cffi(
             status_code=cffi_resp.status_code,
             headers=dict(cffi_resp.headers),
             _content=content,
-            text=cffi_resp.text,
+            text=_decode(content, cffi_resp.encoding),
             url=str(cffi_resp.url),
         )
 
@@ -128,7 +144,10 @@ async def make_request_cffi(
         send,
         method=method,
         url=url,
-        errors=(Exception,),
+        # UnicodeDecodeError: curl_cffi wants utf-8 in the headers.
+        errors=(CurlError, OSError, UnicodeDecodeError),
+        is_permanent=lambda e: isinstance(
+            e, (exceptions.InvalidSchema, exceptions.InvalidURL, exceptions.TooManyRedirects)),
         max_attempt=max_attempt,
         total_timeout=total_timeout,
         exception_sleep=exception_sleep,

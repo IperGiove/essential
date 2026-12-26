@@ -132,14 +132,16 @@ def test_request_cross_loop_domain_client():
     pooled = []
 
     async def one_call():
-        async with _domain_client("https://example.com", CookieJar()):
+        async with _domain_client("https://example.com", CookieJar()) as client:
             await asyncio.sleep(0)
+            return client._transport  # with the connections; the rest is of the call
 
     async def calls_together():
-        await asyncio.gather(*[one_call() for _ in range(8)])
+        transports = await asyncio.gather(*[one_call() for _ in range(8)])
         # One client for all of them, and not that of a previous loop (which
         # had already closed it via close_shared_client).
         [entry] = _req_loop_state()["domain_clients"].values()
+        assert all(transport is entry.client._transport for transport in transports)
         assert entry not in pooled and not entry.client.is_closed
         pooled.append(entry)
         await close_shared_client()

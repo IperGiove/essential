@@ -14,6 +14,7 @@ import threading
 import time
 from loguru import logger
 import httpx
+import idna
 
 from ._response import (
     _DEFAULT_MAX_BODY_BYTES,
@@ -23,13 +24,18 @@ from ._response import (
     HttpMethod,
     JsonType,
     Response,
+    _decode,
 )
 from ._retry import _DEFAULT_TOTAL_TIMEOUT, _with_retry
-from ._state import _req_loop_state
-from ._url import _extract_domain, _with_params
+from ._state import _AsciiCookieJar, _close_all, _req_loop_state
+from ._url import _can_be_requested, _extract_domain, _with_params
 
-# Errors that no new attempt can solve: "ftp://", a redirect loop.
-_PERMANENT_ERRORS = (httpx.UnsupportedProtocol, httpx.TooManyRedirects)
+# Errors that no new attempt can solve: a redirect to "ftp://" or in a loop, a
+# URL that `_can_be_requested` lets through and httpx does not, a redirect to
+# port 99999 (the ExceptionGroup, from the library that opens the connection).
+_PERMANENT_ERRORS = (
+    httpx.UnsupportedProtocol, httpx.TooManyRedirects, httpx.InvalidURL, idna.IDNAError, ExceptionGroup,
+)
 
 # Seconds a connection stays open without being used, and so its client: after
 # them it has none left to use again.
@@ -165,15 +171,20 @@ async def _domain_client(
             http2=http2,
             limits=_LIMITS,
         ))
+    client = _with_cookies(pooled.client, jar)
     pooled.calls += 1
     try:
         await _close_idle_clients(pool)
-        yield _with_cookies(pooled.client, jar)
+        yield client
     finally:
         pooled.calls -= 1
         pooled.last_used = time.monotonic()
         if pool.get(cache_key) is pooled:
             pool[cache_key] = pool.pop(cache_key)  # last: the pool goes by last use
+        elif not pooled.calls:
+            # Taken out and closed during the call: an attempt made after that
+            # has opened a connection again, and nobody else would close it.
+            await _close_all([client.aclose()])
 
 
 async def _close_idle_clients(pool: Dict[str, _PooledClient]) -> None:
@@ -183,15 +194,14 @@ async def _close_idle_clients(pool: Dict[str, _PooledClient]) -> None:
     A client looks at its idle connections only when it is used: that of a
     domain never asked again would keep them for ever, one socket each.
     """
+    idle = []
     while (key := next((k for k, p in pool.items() if not p.calls), None)) is not None:
         if (len(pool) <= _MAX_DOMAIN_CLIENTS
                 and time.monotonic() - pool[key].last_used < _KEEPALIVE_SECONDS):
-            return
-        client = pool.pop(key).client
-        try:
-            await client.aclose()
-        except Exception as e:
-            logger.debug(f"closing the idle client of {key} failed (ignored): {e}")
+            break
+        idle.append(pool.pop(key).client)
+    if idle:
+        await _close_all(client.aclose() for client in idle)
 
 
 async def close_domain_client(url: str, http2: Optional[bool] = None) -> None:
@@ -201,24 +211,11 @@ async def close_domain_client(url: str, http2: Optional[bool] = None) -> None:
     if http2 is None, both h1 and h2 variants are closed. The cookies kept with
     `keep_cookies=True` stay until `close_shared_client`.
     """
-    state = _req_loop_state()
-    domain = _extract_domain(url)
-    async with state["client_lock"]:
-        clients: Dict[str, _PooledClient] = state["domain_clients"]
-        if http2 is None:
-            prefixes = (f"{domain}:h1:", f"{domain}:h2:")
-        else:
-            prefixes = (f"{domain}:{'h2' if http2 else 'h1'}:",)
-
-        keys_to_close = [
-            k for k in list(clients.keys())
-            if k.startswith(prefixes)
-        ]
-
-        for key in keys_to_close:
-            client = clients.pop(key).client
-            if not client.is_closed:
-                await client.aclose()
+    pool: Dict[str, _PooledClient] = _req_loop_state()["domain_clients"]
+    protocols = ("h1", "h2") if http2 is None else ("h2" if http2 else "h1",)
+    prefixes = tuple(f"{_extract_domain(url)}:{protocol}:" for protocol in protocols)
+    closed = [pool.pop(key).client for key in list(pool) if key.startswith(prefixes)]
+    await _close_all(client.aclose() for client in closed)
 
 
 async def _stream_with_body_cap(
@@ -264,11 +261,7 @@ async def _stream_with_body_cap(
         body_bytes = bytes(body)
         # httpx normally decodes lazily through `.text` against
         # `resp.encoding`; we replicate that here because we own the body.
-        encoding = resp.encoding or "utf-8"
-        try:
-            text = body_bytes.decode(encoding, errors="replace")
-        except LookupError:
-            text = body_bytes.decode("utf-8", errors="replace")
+        text = _decode(body_bytes, resp.encoding or "utf-8")
 
         return Response(
             status_code=resp.status_code,
@@ -307,8 +300,8 @@ async def _run_with_retry(
     - `skip_response`: a non-2xx whose body has one of the given patterns
       (string or list of strings) is not repeated.
     - `json_response=True` requires a JSON-parsable body; if
-      `json_response_check` is set, that key must be present in the
-      decoded body. A 2xx without it gives None, `force_response` or not,
+      `json_response_check` is set, the body must be an object with that
+      key. A 2xx without it gives None, `force_response` or not,
       and is not repeated: the server has answered.
     - `max_body_bytes` caps the response body. A Content-Length header
       that already exceeds the cap aborts the download before reading
@@ -327,14 +320,14 @@ async def _run_with_retry(
             data = response.json()
         except json.JSONDecodeError:
             return False
-        return not json_response_check or json_response_check in data
+        return not json_response_check or (isinstance(data, dict) and json_response_check in data)
 
     response = await _with_retry(
         lambda: _stream_with_body_cap(client, method, url, params, request_kwargs, max_body_bytes),
         method=method,
         url=url,
-        errors=(httpx.HTTPError, OSError),
-        permanent_errors=_PERMANENT_ERRORS,
+        errors=(httpx.HTTPError, OSError, *_PERMANENT_ERRORS),
+        is_permanent=lambda e: isinstance(e, _PERMANENT_ERRORS),
         max_attempt=max_attempt,
         total_timeout=total_timeout,
         exception_sleep=exception_sleep,
@@ -415,7 +408,7 @@ class AsyncRequest(AsyncContextManager['AsyncRequest']):
         )
         self._http2 = http2
         self._client: Optional[httpx.AsyncClient] = None
-        self._cookies = CookieJar()
+        self._cookies = _AsciiCookieJar()
 
     async def _ensure_client(self) -> httpx.AsyncClient:
         """Lazily create the persistent client on first use."""
@@ -463,6 +456,9 @@ class AsyncRequest(AsyncContextManager['AsyncRequest']):
         When `proxy` is set, a one-shot client is created and closed for
         that single call (the instance's persistent client is untouched).
 
+        None if it fails, also for a URL that cannot be requested (a warning says
+        why); a mistake in the call, as a `json_data` that is not JSON, raises.
+
         Network errors, 408, 429 and 5xx are retried; any other status only if
         listed in `retry_status_codes`. POST and PATCH are sent once, as they could
         act twice, unless `retry_post=True`: pass it when repeating is harmless
@@ -478,6 +474,8 @@ class AsyncRequest(AsyncContextManager['AsyncRequest']):
         accidentally OOM-ing on a multi-GB download; pass None to
         disable.
         """
+        if not _can_be_requested(url):
+            return None
         one_shot: Optional[httpx.AsyncClient] = None
         try:
             if proxy:
@@ -579,6 +577,9 @@ async def make_request(
     The client of a domain is closed when others are asked and it was not for
     30 s, or when it is the oldest of more than 100.
 
+    None if it fails, also for a URL that cannot be requested (a warning says
+    why); a mistake in the call, as a `json_data` that is not JSON, raises.
+
     Network errors, 408, 429 and 5xx are retried; any other status only if
     listed in `retry_status_codes`. POST and PATCH are sent once, as they could
     act twice, unless `retry_post=True`: pass it when repeating is harmless
@@ -600,7 +601,9 @@ async def make_request(
     controlled URLs. Pass None to disable, or a larger value when
     legitimately downloading big files.
     """
-    jar = _req_loop_state()["cookies"][verify_ssl] if keep_cookies else CookieJar()
+    if not _can_be_requested(url):
+        return None
+    jar = _req_loop_state()["cookies"][verify_ssl] if keep_cookies else _AsciiCookieJar()
     client_of_call: AsyncContextManager[httpx.AsyncClient]
     if proxy:
         client_of_call = httpx.AsyncClient(

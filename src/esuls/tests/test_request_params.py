@@ -47,6 +47,14 @@ async def test_a_key_given_again_is_replaced(query):
     assert await query("?page=1&a=1&page=3&my%20key=1", {"page": 2, "my key": 5}) == "a=1&page=2&my+key=5"
 
 
+async def test_an_empty_list_adds_nothing(query):
+    """It still replaces the key of the URL, as any other value does."""
+    assert await query("?a=1", {"id": []}) == "a=1"
+    assert await query("?id=3&a=1", {"id": []}) == "a=1"
+    assert await query("?id=3", {"id": [], "b": 2}) == "b=2"
+    assert await query("", {"id": []}) == ""
+
+
 async def test_params_do_not_reach_the_log(server):
     server.answers = [500]
     lines = []
