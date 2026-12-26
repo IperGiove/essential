@@ -51,6 +51,15 @@ def normalize_target(target: str) -> str:
     return target.rstrip("/")
 
 
+def new_client(options: ProbeOptions) -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        follow_redirects=False,
+        verify=not options.insecure,
+        timeout=options.timeout,
+        limits=httpx.Limits(max_connections=max(options.concurrency, 1) * 2),
+    )
+
+
 class Session:
     """Counts requests, applies options, never raises on transport errors."""
 
@@ -67,13 +76,7 @@ class Session:
 
     async def __aenter__(self) -> "Session":
         if self._client is None:
-            o = self.options
-            self._client = httpx.AsyncClient(
-                follow_redirects=False,
-                verify=not o.insecure,
-                timeout=o.timeout,
-                limits=httpx.Limits(max_connections=max(o.concurrency, 1) * 2),
-            )
+            self._client = new_client(self.options)
         self._t0 = time.monotonic()
         return self
 

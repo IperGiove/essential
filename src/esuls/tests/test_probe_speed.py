@@ -1,0 +1,92 @@
+"""What a run of the probe costs, counted on a local server: connections, requests."""
+import threading
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from esuls.probe import ProbeOptions, run_full_probe
+
+
+@contextmanager
+def serving(handle):
+    """A keep-alive server that runs `handle(request)` for every method and
+    yields its URL and the list of (connection, path, headers) received."""
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def _any(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            seen.append((self.client_address[1], self.path, dict(self.headers)))
+            handle(self)
+
+        do_GET = do_POST = do_OPTIONS = do_TRACE = _any
+
+        def handle_one_request(self):
+            try:
+                super().handle_one_request()
+            except ConnectionError:
+                self.close_connection = True
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{srv.server_address[1]}", seen
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def reply(h, code, body=b"", extra=()):
+    h.send_response(code)
+    for k, v in extra:
+        h.send_header(k, v)
+    h.send_header("Content-Length", str(len(body)))
+    h.end_headers()
+    h.wfile.write(body)
+
+
+def not_found(h):
+    reply(h, 404, b"not found")
+
+
+# ── one client for the checks of a full run ───────────────────────────────
+
+LIGHT = ("headers", "exposed", "cors", "methods", "paths")
+
+
+async def test_full_reuses_connections_between_checks():
+    with serving(not_found) as (url, seen):
+        rep = await run_full_probe(url, ProbeOptions(concurrency=4), checks=LIGHT,
+                                   wordlist=["a", "b", "c", "d", "e", "f"])
+    assert rep.errors == []
+    assert len(seen) > 60
+    assert len({conn for conn, _, _ in seen}) <= 4
+
+
+async def test_full_does_not_carry_cookies_to_the_next_check():
+    def handle(h):
+        reply(h, 404, b"not found", [("Set-Cookie", "sid=1; Path=/")])
+
+    with serving(handle) as (url, seen):
+        await run_full_probe(url, checks=("headers", "cors"))
+    # cors is the second check: its first request has a jar with nothing in it.
+    first_cors = next(headers for _, _, headers in seen if "Origin" in headers)
+    assert "Cookie" not in first_cors
+
+
+async def test_full_ratelimit_and_auth_open_their_own_connections():
+    """A warm connection could change what a limiter on new connections does."""
+    with serving(not_found) as (url, seen):
+        await run_full_probe(url, checks=("headers", "cors", "ratelimit", "methods", "auth"),
+                             ratelimit_requests=5, auth_max_attempts=3)
+    by_check = {}                               # one simulated client IP per check
+    for conn, _, headers in seen:
+        by_check.setdefault(headers["X-Forwarded-For"], set()).add(conn)
+    headers_, cors, ratelimit, methods, auth = by_check.values()
+    assert headers_ & cors
+    assert not ratelimit & (headers_ | cors | methods)
+    assert not auth & (headers_ | cors | ratelimit | methods)
