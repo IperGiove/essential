@@ -2095,3 +2095,17 @@ async def test_on_conflict_takes_what_is_unique(tmp_path):
         for half in ("a", ("b",)):
             with pytest.raises(ValueError, match="on_conflict="):
                 await db.save(_TwoKeys("x", "z"), on_conflict=half)
+
+
+async def test_what_is_read_whole_leaves_the_loop(tmp_path):
+    """None is in any number of rows of a unique column: `find(email=None)` made 100,000
+    objects on the loop. And the second column of a primary key has no index of its own."""
+    async with AsyncDB(tmp_path / "a.db", "t", _Contact) as db:
+        assert db._bounded({"email": "a"}, None) and db._bounded({"email__in": ["a", None]}, None)
+        assert db._bounded({"email": None, "id": "1"}, None) and db._bounded({"email": None}, 10)
+        for filters in ({"email": None}, {"email__eq": None}, {"email": None, "place": 1}):
+            assert not db._bounded(filters, None), filters
+        assert not db._bounded({"email": None, "place": 1}, 10)
+    async with AsyncDB(tmp_path / "a.db", "two", _TwoKeys) as db:
+        assert db._bounded({"a": "x"}, 10) and db._bounded({}, 10, "a")
+        assert not db._bounded({"b": "x"}, 10) and not db._bounded({}, 10, "b")

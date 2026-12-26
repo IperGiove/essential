@@ -113,10 +113,10 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
         rows. `rows=False`: they are only counted, which costs little each.
         """
         # On an index, only `eq` and `in`: a range may read the whole table. On a
-        # unique column that is one row a value; on another index any number, so a
-        # LIMIT is needed too. And a LIMIT bounds the work only if SQLite can stop
-        # early: no filter to test row by row, no ORDER BY it has to sort, no OFFSET
-        # with many rows to skip.
+        # unique column that is one row a value; on another index, and for None on a
+        # unique one, any number, so a LIMIT is needed too. And a LIMIT bounds the work
+        # only if SQLite can stop early: no filter to test row by row, no ORDER BY it has
+        # to sort, no OFFSET with many rows to skip.
         small = (type(limit) is int and type(offset) in (int, type(None))
                  and 0 <= limit and limit + (offset or 0) <= _INLINE_LIMIT)
         on_index = bool(filters)
@@ -129,7 +129,7 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
                                or len(value) > _INLINE_LIMIT):
                 on_index = False
                 continue
-            if name in self._unique_columns:
+            if value is not None and name in self._unique_columns:
                 return True
         # SQLite uses one index: a second filter, indexed or not, is tested row
         # by row, and so is a second ORDER BY column sorted (300,000 rows held

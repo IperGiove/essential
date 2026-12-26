@@ -458,6 +458,8 @@ ON_THE_LOOP = {
     "1000 ids": lambda db: db.find(id__in=THOUSAND[:1000]),
     "unique": lambda db: db.find_columns(["name"], email="x"),
     "index, limit": lambda db: db.find(name="a", limit=600, offset=400),
+    "unique, None, limit": lambda db: db.find(email=None, limit=10),
+    "unique, None, count": lambda db: db.count(email=None),
     "find_one": lambda db: db.find_one(name="a"),
     "count": lambda db: db.count(name="a"),
     "exists": lambda db: db.exists(name="a"),
@@ -473,6 +475,8 @@ ON_THE_LOOP = {
 IN_A_THREAD = {
     "1001 ids": lambda db: db.find(id__in=THOUSAND),
     "index, no limit": lambda db: db.find(name="a"),
+    "unique, None": lambda db: db.find(email=None),
+    "unique, None, and another": lambda db: db.find_one(email=None, other="x"),
     "index, long limit": lambda db: db.find(name="a", limit=600, offset=401),
     "index, ordered": lambda db: db.find(name="a", limit=10, order_by="rank"),
     "two filters": lambda db: db.find(name="a", rank=0, limit=10),
@@ -487,6 +491,7 @@ IN_A_THREAD = {
     "save_batch": lambda db: db.save_batch([_Indexed("1")]),
     "update_many": lambda db: db.update_many({"rank": 1}, name="a"),
     "delete_many": lambda db: db.delete_many(name="a"),
+    "update_many, None": lambda db: db.update_many({"rank": 1}, email=None),
 }
 
 

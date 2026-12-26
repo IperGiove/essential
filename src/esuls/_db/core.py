@@ -67,11 +67,12 @@ def _columns_with_index(table: Table) -> tuple[set[str], set[str]]:
     # Not a Decimal one: it is compared by number, and its index by text cannot
     # serve that (see `_DEC_COLLATION`).
     served = {c.name for c in table.columns if not isinstance(c.type, _DecimalDecorator)}
-    pk = {c.name for c in table.primary_key}
+    # Of a primary key of two columns only the first: its index serves no search by the other.
+    pk = {c.name for c in list(table.primary_key)[:1]}
     unique = {c.name for c in table.columns if c.unique} | {
         ix.columns[0].name for ix in table.indexes if ix.unique and len(ix.columns) == 1}
     indexed = pk | unique | {c.name for ix in table.indexes for c in ix.columns}
-    if len(pk) == 1:
+    if len(table.primary_key) == 1:
         unique |= pk
     return indexed & served, unique & served
 

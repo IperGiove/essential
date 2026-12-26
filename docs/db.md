@@ -336,11 +336,11 @@ A short read runs on the event loop, which does nothing else meanwhile; what may
 many rows runs in a thread. The library decides from the call, not from the data. On
 the loop:
 
-- one filter, equal or `in` with up to 1000 values, on `id` or on a unique column.
-  Other filters may go with it;
-- `find`, `find_one`, `find_columns` with one such filter on another indexed column,
-  no `order_by`, and `limit` plus `offset` up to 1000; `count` and `exists` with that
-  filter only;
+- one filter, equal or `in` with up to 1000 values, on `id` or on a unique column, but
+  not `=None`, which many rows may have. Other filters may go with it;
+- `find`, `find_one`, `find_columns` with one such filter on another indexed column, or
+  `=None` on a unique one, no `order_by`, and `limit` plus `offset` up to 1000; `count` and
+  `exists` with that filter only;
 - no filter, `limit` plus `offset` up to 1000, and at most one `order_by` column,
   indexed; `exists()`;
 - `save`, `update_fields`, `delete`, and `update_many` or `delete_many` on such an `id`

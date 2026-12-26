@@ -28,6 +28,9 @@ there, as any other. Tables without such a column were never touched by it.
 - `on_conflict` with columns that are not unique together, `("email", "phone")` with each
   unique by itself, or one of a primary key of two, is a ValueError, as any other column that is
   not unique: SQLite refused it, and `save` gave False as if the row were wrong.
+- `find(email=None)`, with `email` unique, ran on the event loop, as if one row at most had no
+  email: 100,000 of them held it for a quarter of a second. It runs in a thread, as a filter on
+  any index; the same of a filter by the second column of a primary key of two.
 
 ### Docs
 
