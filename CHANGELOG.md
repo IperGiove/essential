@@ -30,11 +30,10 @@
   `Client("playwright")` failed with `net::ERR_INVALID_ARGUMENT`, and were
   repeated: tf-playwright-stealth sent an `Accept-Encoding` drawn at random, and
   Chromium now refuses those with a `*`.
-- The site sees the Chromium that is installed, the same in the page, its frames,
-  its workers and their requests. It was told a Chrome from 92 to 99, a language
-  and a `Referer` at random, and `HeadlessChrome` after a redirect; and frames
-  filled with `srcdoc` stayed empty. Popups, shared and service workers still say
-  `HeadlessChrome`.
+- With Playwright a page and its frames see the Chromium that is installed, in
+  English. They were told a Chrome from 92 to 99, a language and a `Referer` at
+  random, and `HeadlessChrome` after a redirect; scripts wrote dates and numbers
+  in the language of the system; and frames filled with `srcdoc` stayed empty.
 
 `esuls[scraping]` no longer installs tf-playwright-stealth.
 [Upgrading from 0.34](https://github.com/IperGiove/essential/blob/main/docs/requests.md#upgrading-from-034)

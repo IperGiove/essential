@@ -5,6 +5,7 @@ from collections.abc import Coroutine
 from typing import TYPE_CHECKING, Any, Optional
 from urllib.parse import unquote
 import asyncio
+import os
 import platform
 from loguru import logger
 
@@ -76,6 +77,9 @@ class _Chromium:
                         # navigator.webdriver is false, as for a person.
                         "--disable-blink-features=AutomationControlled",
                     ],
+                    # In English for Intl and the workers too, that take the language
+                    # of the system: this one wins over LC_ALL and LANG.
+                    env={**os.environ, "LANGUAGE": "en_US"},
                     proxy=_proxy_settings(self.owner.proxy) if self.owner.proxy else None,
                 )
             if not self.browser.is_connected():
@@ -232,13 +236,13 @@ def _identity(product: str, user_agent: str) -> dict[str, Any]:
 
 async def _hide_headless(page: Page) -> None:
     """Many sites refuse a "HeadlessChrome". Chromium itself is told what to say,
-    and so says the same in the headers, also after a redirect, in the page, its
-    frames and its workers. A script put into the page, or headers added to those
-    of Chromium, contradict it somewhere.
+    and so the page and its frames say the same, in the headers too, also after a
+    redirect. A script put into the page, or headers added to those of Chromium,
+    contradict it somewhere.
 
-    The windows that the page opens, and its shared and service workers, are not
-    told: they say "HeadlessChrome". The user agent of the context does not reach
-    them all either, and takes the brands away from the workers.
+    Nothing is promised of what is not the page or a frame of it, as a popup or a
+    worker. The user agent of the context does not reach them all either, and
+    takes the brands away from the workers.
     """
     chromium = await page.context.new_cdp_session(page)
     version = await chromium.send("Browser.getVersion")

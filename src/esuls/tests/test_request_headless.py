@@ -82,3 +82,33 @@ async def test_a_site_sees_one_browser_the_real_one(server, chromium):
         assert request.headers["accept-language"] == "en-US,en;q=0.9"
         assert request.headers["accept-encoding"].startswith("gzip, deflate")
     assert "referer" not in server.requests[0].headers
+
+
+@pytest.mark.parametrize("system", [
+    {"LC_ALL": "it_IT.UTF-8"}, {"LANG": "it_IT.UTF-8", "LANGUAGE": "it:en"}], ids=["LC_ALL", "LANGUAGE"])
+async def test_on_a_system_in_another_language(server, chromium, monkeypatch, system):
+    """The workers and Intl, in the page too, spoke that of the system."""
+    for name in ("LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in system.items():
+        monkeypatch.setenv(name, value)
+    said = "`${navigator.language} ${Intl.DateTimeFormat().resolvedOptions().locale}`"
+    page = f"""<p id=page></p><p id=worker></p><script>
+document.getElementById("page").textContent = {said};
+new Worker("/worker").onmessage = e => document.getElementById("worker").textContent = e.data;
+</script>"""
+    server.reply = lambda request: (
+        (200, ["Content-Type: text/javascript"], f"postMessage({said})".encode()) if request.target == "/worker"
+        else (200, ["Content-Type: text/html"], page.encode()))
+    response = await make_request_playwright(server.url, max_attempt=1)
+    assert '<p id="page">en-US en-US</p><p id="worker">en-US en-US</p>' in response.text
+
+
+async def test_the_proxy_of_the_environment(server, chromium, monkeypatch):
+    """Chromium itself reads it, when there is no desktop with its settings."""
+    for name in ("XDG_CURRENT_DESKTOP", "DESKTOP_SESSION", "GNOME_DESKTOP_SESSION_ID", "KDE_FULL_SESSION",
+                 "no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("http_proxy", server.url)
+    assert await make_request_playwright("http://site.test/", max_attempt=1, wait_seconds=0) is not None
+    assert server.requests[0].target == "http://site.test/"
