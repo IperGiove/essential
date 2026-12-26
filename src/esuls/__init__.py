@@ -47,6 +47,15 @@ _LAZY = {
     "AsyncRequest":            ("request_cli", "http"),
     "make_request":            ("request_cli", "http"),
     "Response":                ("request_cli", "http"),
+    # Client(kind="cffi") and "playwright" need `scraping`, at the first request
+    "Client":                  ("request_cli", "http"),
+    "Retry":                   ("request_cli", "http"),
+    "RequestError":            ("request_cli", "http"),
+    "NetworkError":            ("request_cli", "http"),
+    "TotalTimeoutError":       ("request_cli", "http"),
+    "BodyTooLargeError":       ("request_cli", "http"),
+    "InvalidURLError":         ("request_cli", "http"),
+    "ClientClosedError":       ("request_cli", "http"),
     # Browser-grade scraping (curl_cffi / playwright — resolved at call time)
     "make_request_cffi":       ("request_cli", "scraping"),
     "make_request_playwright": ("request_cli", "scraping"),
@@ -125,6 +134,8 @@ __all__ = [
     'TimestampedIntModel', 'discover_migrations', 'utcnow',
     # http / scraping (lazy)
     'AsyncRequest', 'make_request', 'make_request_cffi', 'make_request_playwright', 'Response',
+    'Client', 'Retry', 'RequestError', 'NetworkError', 'TotalTimeoutError', 'BodyTooLargeError',
+    'InvalidURLError', 'ClientClosedError',
     # icons (lazy)
     'download_icon',
     # pdf (lazy)

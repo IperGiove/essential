@@ -25,17 +25,18 @@ from ._response import (
     HttpMethod,
     JsonType,
     Response,
+    _check_size,
     _decode,
 )
-from ._retry import _DEFAULT_TOTAL_TIMEOUT, _with_retry
+from ._retry import _DEFAULT_TOTAL_TIMEOUT, Retry, _or_none, _with_retry
 from ._state import _Owner, _req_loop_state
-from ._url import _can_be_requested, _extract_domain, _with_params
+from ._url import _check_url, _extract_domain, _with_params
 
 if TYPE_CHECKING:
     from fake_useragent import UserAgent
 
 # Errors that no new attempt can solve: a redirect to "ftp://" or in a loop, a
-# URL that `_can_be_requested` lets through and httpx does not, a redirect to
+# URL that `_check_url` lets through and httpx does not, a redirect to
 # port 99999 (the ExceptionGroup, from the library that opens the connection).
 _PERMANENT_ERRORS = (
     httpx.UnsupportedProtocol, httpx.TooManyRedirects, httpx.InvalidURL, idna.IDNAError, ExceptionGroup,
@@ -171,6 +172,7 @@ def _domain_client(
     key = f"{domain}:{'h2' if http2 else 'h1'}:{'v' if verify_ssl else 'nv'}"
     pooled = pool.get(key)
     if pooled is None:
+        owner.can_open()
         pooled = pool[key] = _PooledClient(httpx.AsyncClient(
             verify=(_create_secure_ssl_context() if verify_ssl
                     else _create_insecure_ssl_context()),
@@ -214,15 +216,17 @@ def _close_idle_clients(owner: _Owner) -> None:
 
 @asynccontextmanager
 async def _through(proxy: Optional[str], owner: _Owner) -> AsyncIterator[_Owner]:
-    """`owner` or, for a call with a `proxy`, one that lasts as long as the call."""
+    """`owner` or, for a call with a `proxy`, one that lasts as long as the call,
+    with the same cookies."""
     if not proxy:
         yield owner
         return
-    owner = _Owner(proxy)
+    once = _Owner(proxy)
+    once.cookies = owner.cookies
     try:
-        yield owner
+        yield once
     finally:
-        await owner.close()
+        await once.close()
 
 
 async def close_domain_client(url: str, http2: Optional[bool] = None) -> None:
@@ -248,38 +252,24 @@ async def _stream_with_body_cap(
     params: Optional[Dict[str, Any]],
     request_kwargs: Dict[str, Any],
     max_body_bytes: Optional[int],
-) -> Optional[Response]:
-    """Issue one request and read its body with a size cap.
+) -> Response:
+    """Issue one request and read its body with a size cap: BodyTooLargeError
+    if it exceeds `max_body_bytes`, either declared via Content-Length or
+    observed during streaming. None for no cap.
 
     `params` comes apart from `url`, which is logged: it can hold an API key.
-
-    Returns a Response object, or None if the body exceeds `max_body_bytes`
-    (either declared via Content-Length or observed during streaming).
-    Caps when `max_body_bytes is None` are disabled — caller opts out.
     """
     async with client.stream(method, _with_params(url, params), **request_kwargs) as resp:
-        if max_body_bytes is not None:
-            cl = resp.headers.get("content-length")
-            if cl:
-                try:
-                    if int(cl) > max_body_bytes:
-                        logger.warning(
-                            f"Response body Content-Length={cl} exceeds cap "
-                            f"{max_body_bytes} — aborting download. URL: {url}"
-                        )
-                        return None
-                except ValueError:
-                    pass
+        try:
+            declared = int(resp.headers.get("content-length") or 0)
+        except ValueError:
+            declared = 0
+        _check_size(declared, max_body_bytes, url)
 
         body = bytearray()
         async for chunk in resp.aiter_bytes():
             body.extend(chunk)
-            if max_body_bytes is not None and len(body) > max_body_bytes:
-                logger.warning(
-                    f"Response body exceeded cap {max_body_bytes} during "
-                    f"streaming — aborting download. URL: {url}"
-                )
-                return None
+            _check_size(len(body), max_body_bytes, url)
 
         body_bytes = bytes(body)
         # httpx normally decodes lazily through `.text` against
@@ -295,71 +285,44 @@ async def _stream_with_body_cap(
         )
 
 
-async def _request(
+async def _request_httpx(
     owner: _Owner,
-    jar: CookieJar,
     url: str,
     *,
-    domain: Optional[str],
-    method: HttpMethod,
-    headers: Optional[Headers],
-    cookies: Optional[Dict[str, str]],
-    params: Optional[Dict[str, Any]],
-    json_data: Optional[JsonType],
-    files: Optional[Dict[str, FileData]],
-    data: Optional[Union[str, bytes]],
-    form_data: Optional[Dict[str, Any]],
-    proxy: Optional[str],
-    timeout_request: int,
-    max_attempt: int,
-    force_response: bool,
-    json_response: bool,
-    json_response_check: Optional[str],
-    skip_response: Optional[Union[str, list[str]]],
-    exception_sleep: float,
-    add_user_agent: bool,
-    follow_redirects: bool,
-    verify_ssl: bool,
-    http2: bool,
-    no_retry_status_codes: Optional[list[int]],
-    jitter: float,
-    max_body_bytes: Optional[int],
-    retry_status_codes: Optional[list[int]],
-    retry_post: bool,
-    total_timeout: Optional[float],
-) -> Optional[Response]:
-    """What `make_request` and `AsyncRequest.request` do, with the clients of
-    `owner`, and `jar` for cookies. `domain` is that of the URL if None.
+    keep_cookies: bool,
+    retry: Retry,
+    domain: Optional[str] = None,
+    method: HttpMethod = "GET",
+    headers: Optional[Headers] = None,
+    cookies: Optional[Dict[str, str]] = None,
+    params: Optional[Dict[str, Any]] = None,
+    json_data: Optional[JsonType] = None,
+    files: Optional[Dict[str, FileData]] = None,
+    data: Optional[Union[str, bytes]] = None,
+    form_data: Optional[Dict[str, Any]] = None,
+    timeout_request: float = 60,
+    add_user_agent: bool = False,
+    follow_redirects: bool = True,
+    verify_ssl: bool = True,
+    http2: bool = True,
+    max_body_bytes: Optional[int] = _DEFAULT_MAX_BODY_BYTES,
+    total_timeout: Optional[float] = _DEFAULT_TOTAL_TIMEOUT,
+) -> Response:
+    """A request with the clients of `owner`; a RequestError if there is no
+    response.
 
-    When a request is repeated is decided by `_with_retry`, the same for every
-    client. What this one adds:
-    - `skip_response`: a non-2xx whose body has one of the given patterns
-      (string or list of strings) is not repeated.
-    - `json_response=True` requires a JSON-parsable body; if
-      `json_response_check` is set, the body must be an object with that
-      key. A 2xx without it gives None, `force_response` or not,
-      and is not repeated: the server has answered.
-    - `max_body_bytes` caps the response body. A Content-Length header
-      that already exceeds the cap aborts the download before reading
-      any body bytes; otherwise the body is streamed and aborted as
-      soon as the accumulated size crosses the cap. Body-cap rejections
-      short-circuit retries — re-asking the same URL would just download
-      the same oversize response. Pass `None` to disable.
+    `domain` is that of the URL if None: each has a client of its own.
+
+    `max_body_bytes` caps the response body. A Content-Length header that
+    already exceeds the cap aborts the download before reading any body bytes;
+    otherwise the body is streamed and aborted as soon as the accumulated size
+    crosses the cap. It is not repeated: re-asking the same URL would just
+    download the same oversize response.
     """
-    if not _can_be_requested(url):
-        return None
-    patterns = [skip_response] if isinstance(skip_response, str) else skip_response or []
-
-    def has_skip_pattern(response: Response) -> bool:
-        return any(pattern in response.text for pattern in patterns if pattern)
-
-    def is_expected_json(response: Response) -> bool:
-        try:
-            data = response.json()
-        except json.JSONDecodeError:
-            return False
-        return not json_response_check or (isinstance(data, dict) and json_response_check in data)
-
+    _check_url(url)
+    jar = _AsciiCookieJar()
+    if keep_cookies:
+        jar = owner.cookies.setdefault(("httpx", verify_ssl), jar)
     headers = headers.copy() if headers else {}
     if add_user_agent:
         headers["User-Agent"] = await _get_user_agent()
@@ -373,27 +336,46 @@ async def _request(
         "cookies": cookies,
         "follow_redirects": follow_redirects,
     }
+    with _domain_client(owner, _extract_domain(url) if domain is None else domain,
+                        jar, http2, verify_ssl) as client:
+        return await _with_retry(
+            owner,
+            lambda: _stream_with_body_cap(client, method, url, params, request_kwargs, max_body_bytes),
+            method=method,
+            url=url,
+            errors=(httpx.HTTPError, OSError, *_PERMANENT_ERRORS),
+            is_permanent=lambda e: isinstance(e, _PERMANENT_ERRORS),
+            retry=retry,
+            total_timeout=total_timeout,
+        )
+
+
+async def _response_or_none(
+    owner: _Owner,
+    url: str,
+    *,
+    proxy: Optional[str],
+    force_response: bool,
+    json_response: bool,
+    json_response_check: Optional[str],
+    **request: Any,
+) -> Optional[Response]:
+    """What `make_request` and `AsyncRequest.request` add to `_request_httpx`:
+    a proxy for this call only, and None for a failure.
+
+    `json_response=True` requires a JSON-parsable body; if `json_response_check`
+    is set, the body must be an object with that key. A 2xx without it gives
+    None, `force_response` or not, and is not repeated: the server has answered.
+    """
+    def is_expected_json(response: Response) -> bool:
+        try:
+            data = response.json()
+        except json.JSONDecodeError:
+            return False
+        return not json_response_check or (isinstance(data, dict) and json_response_check in data)
 
     async with _through(proxy, owner) as owner:
-        with _domain_client(owner, _extract_domain(url) if domain is None else domain,
-                            jar, http2, verify_ssl) as client:
-            response = await _with_retry(
-                owner,
-                lambda: _stream_with_body_cap(client, method, url, params, request_kwargs, max_body_bytes),
-                method=method,
-                url=url,
-                errors=(httpx.HTTPError, OSError, *_PERMANENT_ERRORS),
-                is_permanent=lambda e: isinstance(e, _PERMANENT_ERRORS),
-                max_attempt=max_attempt,
-                total_timeout=total_timeout,
-                exception_sleep=exception_sleep,
-                jitter=jitter,
-                force_response=force_response,
-                no_retry_status_codes=no_retry_status_codes,
-                retry_status_codes=retry_status_codes,
-                retry_post=retry_post,
-                is_final=has_skip_pattern,
-            )
+        response = await _or_none(_request_httpx(owner, url, **request), force_response)
     if (json_response and response is not None
             and response.status_code in _SUCCESS_STATUS_RANGE
             and not is_expected_json(response)):
@@ -483,10 +465,10 @@ class AsyncRequest(AsyncContextManager['AsyncRequest']):
         accidentally OOM-ing on a multi-GB download; pass None to
         disable.
         """
-        return await _request(
+        return await _response_or_none(
             self._owner,
-            self._owner.cookies.setdefault(("httpx", self._verify_ssl), _AsciiCookieJar()),
             url,
+            keep_cookies=True,
             domain="",  # one client for all of them
             method=method,
             headers=headers,
@@ -498,21 +480,23 @@ class AsyncRequest(AsyncContextManager['AsyncRequest']):
             form_data=form_data,
             proxy=proxy,
             timeout_request=timeout_request,
-            max_attempt=max_attempt,
+            retry=Retry(
+                attempts=max_attempt,
+                exception_sleep=exception_sleep,
+                jitter=jitter,
+                retry_status_codes=retry_status_codes or (),
+                no_retry_status_codes=no_retry_status_codes or (),
+                retry_post=retry_post,
+                skip_response=skip_response or (),
+            ),
             force_response=force_response,
             json_response=json_response,
             json_response_check=json_response_check,
-            skip_response=skip_response,
-            exception_sleep=exception_sleep,
             add_user_agent=add_user_agent,
             follow_redirects=follow_redirects,
             verify_ssl=self._verify_ssl,
             http2=self._http2,
-            no_retry_status_codes=no_retry_status_codes,
-            jitter=jitter,
             max_body_bytes=max_body_bytes,
-            retry_status_codes=retry_status_codes,
-            retry_post=retry_post,
             total_timeout=total_timeout,
         )
 
@@ -558,7 +542,7 @@ async def make_request(
 ) -> Optional[Response]:
     """Execute an HTTP request via a per-domain pooled client (or a one-shot
     client when `proxy` is set). Retry/backoff/skip-pattern semantics are
-    those of `_request`, the same as AsyncRequest.
+    the same as AsyncRequest.
     The client of a domain is closed when others are asked and it was not for
     30 s, or when it is the oldest of more than 100.
 
@@ -586,15 +570,10 @@ async def make_request(
     controlled URLs. Pass None to disable, or a larger value when
     legitimately downloading big files.
     """
-    owner = _req_loop_state()
-    jar = _AsciiCookieJar()
-    if keep_cookies:
-        jar = owner.cookies.setdefault(("httpx", verify_ssl), jar)
-    return await _request(
-        owner,
-        jar,
+    return await _response_or_none(
+        _req_loop_state(),
         url,
-        domain=None,
+        keep_cookies=keep_cookies,
         method=method,
         headers=headers,
         cookies=cookies,
@@ -605,20 +584,22 @@ async def make_request(
         form_data=form_data,
         proxy=proxy,
         timeout_request=timeout_request,
-        max_attempt=max_attempt,
+        retry=Retry(
+            attempts=max_attempt,
+            exception_sleep=exception_sleep,
+            jitter=jitter,
+            retry_status_codes=retry_status_codes or (),
+            no_retry_status_codes=no_retry_status_codes or (),
+            retry_post=retry_post,
+            skip_response=skip_response or (),
+        ),
         force_response=force_response,
         json_response=json_response,
         json_response_check=json_response_check,
-        skip_response=skip_response,
-        exception_sleep=exception_sleep,
         add_user_agent=add_user_agent,
         follow_redirects=follow_redirects,
         verify_ssl=verify_ssl,
         http2=http2,
-        no_retry_status_codes=no_retry_status_codes,
-        jitter=jitter,
         max_body_bytes=max_body_bytes,
-        retry_status_codes=retry_status_codes,
-        retry_post=retry_post,
         total_timeout=total_timeout,
     )

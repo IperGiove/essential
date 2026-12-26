@@ -9,6 +9,8 @@ import weakref
 
 from loguru import logger
 
+from ._errors import ClientClosedError
+
 if TYPE_CHECKING:
     from ._httpx import _PooledClient
     from ._playwright import _Chromium
@@ -22,6 +24,9 @@ class _Owner:
     call that starts meanwhile finds nothing, and opens its own. What was taken
     out is closed by tasks of the owner, that get to the end even if whoever
     asked for it is cancelled.
+
+    `closed` is for the owner of a `Client`, that opens nothing any more: what
+    is about to, has to ask `can_open`.
     """
 
     def __init__(self, proxy: Optional[str] = None) -> None:
@@ -32,8 +37,14 @@ class _Owner:
         # The cookies kept, by client and verify_ssl: one that came over an
         # unverified connection is not sent on the others.
         self.cookies: dict[tuple[str, bool], Any] = {}
-        self.attempts: set[asyncio.Timeout] = set()         # in progress, see `_with_retry`
+        # Those that `close` ends: of each attempt in progress, of each call of a `Client`.
+        self.limits: set[asyncio.Timeout] = set()
         self.background: set[asyncio.Task] = set()
+        self.closed = False
+
+    def can_open(self) -> None:
+        if self.closed:
+            raise ClientClosedError("The client is closed")
 
     def in_background(self, work: Coroutine) -> asyncio.Task:
         """Run what has to be finished even if the caller leaves: is cancelled,
@@ -56,11 +67,11 @@ class _Owner:
         closings += [session.close() for session in self.cffi_sessions.values()]
         self.domain_clients.clear()
         self.cffi_sessions.clear()
-        self.cookies.clear()
-        for limit in self.attempts:
+        self.cookies = {}  # the old ones may still be in use: see `_through`
+        for limit in self.limits:
             if not limit.expired():
                 limit.reschedule(asyncio.get_running_loop().time())
-        self.attempts.clear()
+        self.limits.clear()
         if self.chromium is not None:
             self.chromium.discard()
         for closing in closings:

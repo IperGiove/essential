@@ -1,10 +1,12 @@
 # Requests
 
-`make_request`, `AsyncRequest`, `make_request_cffi` and `make_request_playwright`.
-All are async and return a `Response`, or `None` when the request fails. They
-take `http://` and `https://` URLs.
+`make_request`, `AsyncRequest`, `make_request_cffi` and `make_request_playwright`
+are async and return a `Response`, or `None` when the request fails. `Client`
+makes the same requests, and raises an exception that says why there is no
+response. All take `http://` and `https://` URLs.
 
 - [Which client](#which-client)
+- [Client](#client)
 - [When a request is repeated](#when-a-request-is-repeated)
 - [When it fails](#when-it-fails)
 - [Cookies and sessions](#cookies-and-sessions)
@@ -20,6 +22,7 @@ take `http://` and `https://` URLs.
 | `AsyncRequest` | Many requests that share cookies: a site with a login | `esuls[http]` |
 | `make_request_cffi` | A site that refuses `make_request` for its TLS fingerprint, as some behind Cloudflare or Akamai do: this one connects with Chrome's. It may not be enough | `esuls[scraping]` |
 | `make_request_playwright` | A page that needs JavaScript. GET only | `esuls[scraping]`, then `playwright install chromium` |
+| `Client` | Any of these, when you want to know why a request failed, or one proxy, login or browser for many. See [Client](#client) | By kind |
 
 ```python
 import asyncio
@@ -89,6 +92,133 @@ async def main():
 asyncio.run(main())
 ```
 
+## Client
+
+`Client` makes the requests of any of the three functions. Use it when:
+
+- you want to know why a request failed: it raises an exception that says it,
+  and returns a 404 or a 403 like any other response;
+- the requests share a login, a proxy or a browser, and all of it has to be
+  closed at the end.
+
+```python
+import asyncio
+from esuls import Client, NetworkError, Retry
+
+async def main():
+    async with Client(retry=Retry(attempts=5)) as client:
+        await client.post("https://api.example.com/login",
+                          form_data={"user": "alice", "password": "secret"})
+        account = await client.get("https://api.example.com/account")
+        assert account.json()["user"] == "alice"
+
+        page = await client.get("https://api.example.com/missing")
+        assert page.status_code == 404
+
+        try:
+            await client.get("http://127.0.0.1:1/", retry=Retry(attempts=1))
+        except NetworkError as error:
+            reason = error.__cause__    # the error of httpx
+    assert "ConnectError" in repr(reason)
+
+asyncio.run(main())
+```
+
+The first parameter is the kind, the same until the end:
+
+| `Client(...)` | Same as | Install |
+|---|---|---|
+| `"httpx"`, the default | `make_request` | `esuls[http]` |
+| `"cffi"` | `make_request_cffi` | `esuls[scraping]` |
+| `"playwright"` | `make_request_playwright` | `esuls[scraping]`, then `playwright install chromium` |
+
+`get(url)`, `post(url)` and `request(url, method="PUT")` take the options below.
+The cookies received are always kept, and each client has its own. With `"cffi"`
+those you pass in `cookies=` are kept too.
+
+```python
+import asyncio
+from esuls import Client
+
+async def main():
+    async with Client("playwright") as browser:
+        page = await browser.get("https://api.example.com/app", wait_seconds=1)
+        assert "Rendered by JavaScript" in page.text
+
+asyncio.run(main())
+```
+
+### Parameters of `Client`
+
+All but the kind by name. Those marked can be given to a single request too, and
+win over those of the client.
+
+| Parameter | Default | One request | |
+|---|---|---|---|
+| `proxy` | | | URL of the proxy for every request, `http://user:password@host:port` |
+| `verify_ssl` | `True` | | `False`: no certificate check, never with secrets |
+| `http2` | `True` | | `"httpx"` only |
+| `retry` | `Retry()` | x | What is repeated, below |
+| `timeout_request` | 60, 30, 15 by kind | x | Seconds for one attempt, see [Limits](#limits) |
+| `total_timeout` | 300 | x | Seconds for the whole request, or `None` |
+| `max_body_bytes` | 100 MB | x | Or `None`. `"playwright"` checks it when the page is ready |
+
+`Retry` has `attempts` (3), `exception_sleep` (10 for every kind), `jitter`,
+`retry_status_codes`, `no_retry_status_codes`, `retry_post` and `skip_response`.
+They mean what they do in the functions, where `attempts` is `max_attempt`: see
+[When a request is repeated](#when-a-request-is-repeated).
+
+Options of a request, with the meaning they have in [Parameters](#parameters):
+
+- `"httpx"`: `headers`, `cookies`, `params`, `json_data`, `data`, `form_data`,
+  `files`, `add_user_agent`, `follow_redirects`.
+- `"cffi"`: `headers`, `cookies`, `params`, `json_data`, `data`.
+- `"playwright"`: `wait_seconds`.
+
+An option that the kind does not take raises `TypeError`.
+
+### Exceptions
+
+`get`, `post` and `request` return the response of the last attempt. When there
+is none they raise one of these, all of them `RequestError`:
+
+| Exception | Why |
+|---|---|
+| `NetworkError` | The last attempt failed: no connection or a lost one, `timeout_request`, a certificate that is not valid, an answer that cannot be read, a browser that crashes. `__cause__` is the error of the library |
+| `TotalTimeoutError` | `total_timeout` ran out and no attempt got a status |
+| `BodyTooLargeError` | The body is larger than `max_body_bytes` |
+| `InvalidURLError` | The URL cannot be requested, or it redirects in a loop or to one that cannot. `"playwright"` gives `NetworkError` for a redirect to `ftp://` |
+| `ClientClosedError` | The client was closed, before the request or during it |
+
+```python
+import asyncio
+from esuls import BodyTooLargeError, Client, InvalidURLError, RequestError
+
+async def main():
+    failed = {}
+    async with Client(max_body_bytes=10) as client:
+        for url in ("https://api.example.com/users/1", "ftp://api.example.com/", "https://api.example.com/missing"):
+            try:
+                await client.get(url)
+            except RequestError as error:
+                failed[url] = type(error)
+    assert list(failed.values()) == [BodyTooLargeError, InvalidURLError]
+
+asyncio.run(main())
+```
+
+A mistake in the call raises `TypeError` or `ValueError`, and a missing extra
+`ModuleNotFoundError`, as in the functions.
+
+### Closing
+
+At the end of the `async with`, or with `await client.close()`, the requests
+still going end with `ClientClosedError`; connections and browser are closed,
+cookies forgotten. It gets to the end even if the task that asked for it is
+cancelled. The client cannot be used again: make another one.
+
+A client works in one event loop: do not use it in two `asyncio.run`.
+
 ## When a request is repeated
 
 `max_attempt` (3) counts all the attempts, the first one included.
@@ -134,6 +264,9 @@ asyncio.run(main())
 ```
 
 ## When it fails
+
+This is about the functions and `AsyncRequest`; for `Client` see
+[Exceptions](#exceptions).
 
 A failed request does not raise: the call returns `None`. The reason is only in
 the log (loguru, mostly at DEBUG, with the start of the body of a failed
@@ -199,8 +332,9 @@ never share a session by accident (`AsyncRequest` is the exception, below).
 `make_request` and `AsyncRequest` ignore a cookie whose name or value is not
 ASCII.
 
-**Across calls** there are two ways:
+**Across calls** there are three ways:
 
+- `Client` keeps them until it is closed.
 - `AsyncRequest` keeps the cookies received until the end of its `async with`.
   Use one for each login.
 - `keep_cookies=True` (`make_request`, `make_request_cffi`) keeps them for all
@@ -313,7 +447,9 @@ closes by itself those not used for 30 s or beyond the last 100. Call
 `await close_shared_client()` (from `esuls.request_cli`) before your event loop
 ends: it closes the clients, the sessions and the browser of that loop, and
 forgets the cookies of `keep_cookies=True`. `AsyncRequest` closes itself.
-`close_domain_client(url)` closes the pooled client of one domain.
+`close_domain_client(url)` closes the pooled client of one domain. A call in
+progress when everything is closed loses its connection, and is repeated like
+after a network error.
 
 ## Parameters
 
@@ -410,4 +546,4 @@ asyncio.run(main())
 | With `params`, the query already in `url` was lost or rewritten | Kept | Remove it from `url` |
 | `make_request` and `make_request_cffi` passed cookies to the next calls, cffi also those in `cookies=` | Forgotten at the end of the call | `keep_cookies=True`, or `AsyncRequest` |
 | `AsyncRequest` calls with `proxy` did not share cookies | They do | Use `make_request` for those calls |
-| Private names (`_...`) could be imported or patched on `esuls.request_cli` | They are in its modules: `_httpx`, `_cffi`, `_playwright`, `_retry`, `_state`, `_url`, `_response` | Import or patch them there. `_get_domain_client` is now `_domain_client`; `_reset_playwright_browser` is gone |
+| Private names (`_...`) could be imported or patched on `esuls.request_cli` | They are in its modules: `_httpx`, `_cffi`, `_playwright`, `_client`, `_errors`, `_retry`, `_state`, `_url`, `_response`. `_req_loop_state()` returns an object, not a dict | Import or patch them there. `_get_domain_client` is now `_domain_client`; `_reset_playwright_browser` is gone |

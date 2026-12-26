@@ -2,17 +2,18 @@
 from __future__ import annotations
 
 from collections.abc import Coroutine
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
+from urllib.parse import unquote, urlsplit
 import asyncio
 from loguru import logger
 
-from ._response import Response, _missing
-from ._retry import _DEFAULT_TOTAL_TIMEOUT, _with_retry
+from ._response import Response, _check_size, _missing
+from ._retry import _DEFAULT_TOTAL_TIMEOUT, Retry, _or_none, _with_retry
 from ._state import _Owner, _req_loop_state
-from ._url import _can_be_requested
+from ._url import _check_url
 
 if TYPE_CHECKING:
-    from playwright.async_api import Browser, Playwright
+    from playwright.async_api import Browser, Playwright, ProxySettings
 
 _REDIRECT_STATUS_RANGE = range(300, 400)
 # Seconds a browser, a page or a driver has to close: one that hangs never does.
@@ -32,6 +33,16 @@ def _is_permanent(error: Exception) -> bool:
     says what, "Page.goto: net::ERR_TOO_MANY_REDIRECTS at http://...".
     """
     return str(error).partition("\n")[0].partition(" at ")[0].endswith(_PERMANENT_REASONS)
+
+
+def _proxy_settings(proxy: str) -> ProxySettings:
+    """A proxy URL as Playwright wants it, with the user and the password apart."""
+    parts = urlsplit(proxy)
+    return {
+        "server": parts._replace(netloc=parts.netloc.rpartition("@")[2]).geturl(),
+        "username": unquote(parts.username or ""),
+        "password": unquote(parts.password or ""),
+    }
 
 
 class _Chromium:
@@ -69,6 +80,7 @@ class _Chromium:
                         "--no-sandbox",
                         "--disable-dev-shm-usage",
                     ],
+                    proxy=_proxy_settings(self.owner.proxy) if self.owner.proxy else None,
                 )
         except Exception:
             self.discard()
@@ -121,6 +133,7 @@ async def _get_playwright_browser(owner: _Owner) -> Browser:
     """
     while True:
         if owner.chromium is None:
+            owner.can_open()
             owner.chromium = _Chromium(owner)
         chromium, ready = owner.chromium, owner.chromium.ready
         # Even if it is done: an attempt that has just ended is about to ask for
@@ -195,44 +208,32 @@ async def _wait_network_idle(page, wait_seconds: float) -> None:
         logger.debug(f"networkidle wait expired, proceeding: {wait_err}")
 
 
-async def make_request_playwright(
+def _take_cookies(jar: dict[tuple, Any], sent: dict[tuple, Any], now: list) -> None:
+    """Take to `jar` what a page did to the cookies it was `sent`, and not the
+    others: another page may have changed them in the meantime."""
+    left = {(c["name"], c["domain"], c["path"], c.get("partitionKey")): c for c in now}
+    for key in sent.keys() - left.keys():
+        jar.pop(key, None)
+    jar.update((key, cookie) for key, cookie in left.items() if sent.get(key) != cookie)
+
+
+async def _request_playwright(
+    owner: _Owner,
     url: str,
-    timeout_request: int = 15,
-    max_attempt: int = 3,
+    *,
+    keep_cookies: bool,
+    retry: Retry,
+    method: str = "GET",
+    timeout_request: float = 15,
     wait_seconds: float = 2,
-    no_retry_status_codes: list[int] | None = None,
-    force_response: bool = False,
-    exception_sleep: float = 5,
-    jitter: float = 0.1,
-    retry_status_codes: list[int] | None = None,
+    verify_ssl: bool = True,
+    max_body_bytes: Optional[int] = None,
     total_timeout: Optional[float] = _DEFAULT_TOTAL_TIMEOUT,
-) -> Optional[Response]:
-    """Stealth-driven Playwright client for JS-rendered pages.
-
-    Each new page is wrapped by tf-playwright-stealth, which owns the
-    anti-automation surface: navigator.webdriver, navigator.plugins,
-    WebGL vendor/renderer, chrome runtime, languages, UA + sec-ch-ua,
-    permissions, and a few more. We don't layer our own UA or
-    fingerprint hacks on top — stealth is the single source of truth.
-
-    Use when httpx/curl_cffi return empty shells from Angular SPAs or
-    JS-heavy sites. Same Response shape as the other clients.
-
-    `wait_seconds` upper-bounds the post-DOMContentLoaded wait for
-    network activity to settle. Pages with persistent traffic
-    (analytics, polling, websockets) are cut off at `wait_seconds`
-    and we proceed with the partial render.
-
-    A browser follows redirects, so a page left on a 3xx is a cookie challenge
-    still running: it has up to `timeout_request` more to load the real page.
-
-    Fails like the other clients: None, or an exception for a mistake in the
-    call. Retried like them too: network errors, a browser that crashes or
-    hangs, 408, 429, 5xx and `retry_status_codes`. The whole call lasts
-    `total_timeout` seconds at most; None for no limit.
-    """
-    if not _can_be_requested(url):
-        return None
+) -> Response:
+    """A page of the browser of `owner`; a RequestError if there is no response."""
+    _check_url(url)
+    if method.upper() != "GET":
+        raise ValueError(f"a browser opens a page with GET, not {method}")
 
     # set_default_timeout() below governs only Playwright actions issued
     # AFTER it; it never covers browser.new_page(), stealth_async(), or
@@ -254,12 +255,20 @@ async def make_request_playwright(
         raise _missing("playwright", "scraping")
 
     attempt_budget = 2 * (timeout_request + wait_seconds) + 15
-    owner = _req_loop_state()
+    # The cookies kept, by name, domain and path: each page has a context of its
+    # own, that starts with them, and a browser that is replaced loses none.
+    jar: dict[tuple, Any] = owner.cookies.setdefault(("playwright", verify_ssl), {}) if keep_cookies else {}
 
     async def attempt() -> Response:
         browser = await _get_playwright_browser(owner)
+        sent = dict(jar)
+        options: dict[str, Any] = {}
+        if sent:
+            options["storage_state"] = {"cookies": list(sent.values())}
+        if not verify_ssl:
+            options["ignore_https_errors"] = True
         # A task, so that a page opened after the end of the attempt is closed.
-        opening = asyncio.create_task(browser.new_page())
+        opening = asyncio.create_task(browser.new_page(**options))
         # Made now: a task made at the end, if that is the end of the program,
         # would never run.
         ended: asyncio.Queue[bool] = asyncio.Queue()
@@ -319,11 +328,15 @@ async def make_request_playwright(
                 page_source = await page.content()
                 final_url = page.url
                 status_code = doc_resp.status if doc_resp else 200
+                if keep_cookies:
+                    _take_cookies(jar, sent, await page.context.cookies())
+                content = page_source.encode("utf-8")
+                _check_size(len(content), max_body_bytes, url)
 
                 return Response(
                     status_code=status_code,
                     headers=dict(doc_resp.headers) if doc_resp else {},
-                    _content=page_source.encode("utf-8"),
+                    _content=content,
                     text=page_source,
                     url=final_url,
                 )
@@ -362,11 +375,59 @@ async def make_request_playwright(
         url=url,
         errors=(Error, OSError),  # OSError: a TimeoutError too, and a launch that fails
         is_permanent=_is_permanent,
-        max_attempt=max_attempt,
+        retry=retry,
         total_timeout=total_timeout,
-        exception_sleep=exception_sleep,
-        jitter=jitter,
-        force_response=force_response,
-        no_retry_status_codes=no_retry_status_codes,
-        retry_status_codes=retry_status_codes,
     )
+
+
+async def make_request_playwright(
+    url: str,
+    timeout_request: int = 15,
+    max_attempt: int = 3,
+    wait_seconds: float = 2,
+    no_retry_status_codes: list[int] | None = None,
+    force_response: bool = False,
+    exception_sleep: float = 5,
+    jitter: float = 0.1,
+    retry_status_codes: list[int] | None = None,
+    total_timeout: Optional[float] = _DEFAULT_TOTAL_TIMEOUT,
+) -> Optional[Response]:
+    """Stealth-driven Playwright client for JS-rendered pages.
+
+    Each new page is wrapped by tf-playwright-stealth, which owns the
+    anti-automation surface: navigator.webdriver, navigator.plugins,
+    WebGL vendor/renderer, chrome runtime, languages, UA + sec-ch-ua,
+    permissions, and a few more. We don't layer our own UA or
+    fingerprint hacks on top — stealth is the single source of truth.
+
+    Use when httpx/curl_cffi return empty shells from Angular SPAs or
+    JS-heavy sites. Same Response shape as the other clients.
+
+    `wait_seconds` upper-bounds the post-DOMContentLoaded wait for
+    network activity to settle. Pages with persistent traffic
+    (analytics, polling, websockets) are cut off at `wait_seconds`
+    and we proceed with the partial render.
+
+    A browser follows redirects, so a page left on a 3xx is a cookie challenge
+    still running: it has up to `timeout_request` more to load the real page.
+
+    Fails like the other clients: None, or an exception for a mistake in the
+    call. Retried like them too: network errors, a browser that crashes or
+    hangs, 408, 429, 5xx and `retry_status_codes`. The whole call lasts
+    `total_timeout` seconds at most; None for no limit.
+    """
+    return await _or_none(_request_playwright(
+        _req_loop_state(),
+        url,
+        keep_cookies=False,
+        retry=Retry(
+            attempts=max_attempt,
+            exception_sleep=exception_sleep,
+            jitter=jitter,
+            retry_status_codes=retry_status_codes or (),
+            no_retry_status_codes=no_retry_status_codes or (),
+        ),
+        timeout_request=timeout_request,
+        wait_seconds=wait_seconds,
+        total_timeout=total_timeout,
+    ), force_response)

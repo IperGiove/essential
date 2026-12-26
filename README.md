@@ -386,7 +386,8 @@ asyncio.run(main())
 ```
 
 Which client to use (httpx, curl_cffi with a browser's TLS fingerprint, Playwright),
-retries, failures, cookies, limits and all the parameters:
+`Client` to know why a request failed and to share a login, a proxy or a browser,
+retries, cookies, limits and all the parameters:
 [docs/requests.md](https://github.com/IperGiove/essential/blob/main/docs/requests.md).
 
 ## Probe (`esuls-probe`)

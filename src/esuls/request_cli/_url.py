@@ -6,7 +6,8 @@ from urllib.parse import unquote_plus, urlparse, urlsplit
 import json
 
 import httpx
-from loguru import logger
+
+from ._errors import InvalidURLError
 
 
 def _extract_domain(url: str) -> str:
@@ -15,8 +16,8 @@ def _extract_domain(url: str) -> str:
     return f"{parsed.scheme}://{parsed.netloc}"
 
 
-def _can_be_requested(url: str) -> bool:
-    """Whether `url` is of http or https, with a host. If not, a warning says why.
+def _check_url(url: str) -> None:
+    """Raise InvalidURLError if `url` is not of http or https, with a host.
 
     Every client asks it first. Left to the libraries, "http://[bad" is an
     exception for one and a failure to repeat for another, and "file:///etc/x"
@@ -34,11 +35,10 @@ def _can_be_requested(url: str) -> bool:
         elif parts.port == 0:  # ValueError if it is not a number, or is over 65535
             why = "port 0"
         else:
-            return True
+            return
     except ValueError as e:
         why = str(e)
-    logger.warning(f"Not a URL to request: {url[:200]!r}: {why}")
-    return False
+    raise InvalidURLError(f"Not a URL to request: {url[:200]!r}: {why}")
 
 
 def _with_params(url: str, params: Optional[Dict[str, Any]]) -> str:

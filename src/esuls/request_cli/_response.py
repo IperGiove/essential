@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TypeAlias, Union, Dict, Any, Literal
+from typing import Optional, TypeAlias, Union, Dict, Any, Literal
 import json
 
+from ._errors import BodyTooLargeError
 
 # Type definitions
 JsonType: TypeAlias = Dict[str, Any]
@@ -37,6 +38,11 @@ def _decode(body: bytes, charset: str) -> str:
         return body.decode(charset, errors="replace")
     except (LookupError, UnicodeError):
         return body.decode("utf-8", errors="replace")
+
+
+def _check_size(size: int, max_body_bytes: Optional[int], url: str) -> None:
+    if max_body_bytes is not None and size > max_body_bytes:
+        raise BodyTooLargeError(f"Response body of {size} bytes or more exceeds max_body_bytes={max_body_bytes} - {url}")
 
 
 @dataclass(frozen=True)

@@ -31,6 +31,17 @@ says how to get the old behaviour back.
 - Playwright waits for a cookie challenge instead of repeating the 3xx, and
   waits longer after each 429.
 
+### Added
+
+- `Client`: requests with httpx, curl_cffi or Chromium (`Client("cffi")`,
+  `Client("playwright")`) that share cookies, connections, a proxy and a
+  browser, all closed at the end of its `async with`. It returns the response
+  whatever its status; when there is none, the exception says why:
+  `NetworkError`, `TotalTimeoutError`, `BodyTooLargeError`, `InvalidURLError`,
+  `ClientClosedError`, all of them `RequestError`. `Retry` says what is
+  repeated. See
+  [Client](https://github.com/IperGiove/essential/blob/main/docs/requests.md#client).
+
 ### Fixed
 
 - `make_request` closes the clients of domains no longer asked: after 300
@@ -38,8 +49,15 @@ says how to get the old behaviour back.
 - A page that hangs no longer closes the Playwright browser of the other calls,
   and a browser that hangs is replaced however the call ends.
 - What a server answers no longer raises or fails the call: a charset that does
-  not exist, a redirect to port 99999, a cookie that is not ASCII.
+  not exist, a redirect to port 99999, a cookie that is not ASCII, a header that
+  curl_cffi cannot read.
 - Closing the clients no longer collides with the calls that start meanwhile.
+  Those in progress are repeated: `make_request` raised RuntimeError, and a
+  `make_request_cffi` that waited for its turn never ended.
+- Closing gets to the end if it is cancelled: connections and Chromium stayed
+  open.
+- Calls that give up while Chromium starts, or cannot start, no longer leave a
+  queue of launches, one after the other, that closing had to wait for.
 
 ### Docs
 

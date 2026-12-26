@@ -87,7 +87,7 @@ def test_the_guide_has_examples():
 
 @pytest.mark.parametrize("example", EXAMPLES)
 def test_example(example, site, monkeypatch):
-    if "make_request_playwright" in example and not chromium_is_installed():
+    if "playwright" in example and not chromium_is_installed():
         pytest.skip("run `playwright install chromium`")
     for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
         monkeypatch.delenv(name, raising=False)
@@ -96,6 +96,7 @@ def test_example(example, site, monkeypatch):
 
     code = example.replace("https://api.example.com", site)
     code = code.replace("http://proxy.example.com:8080", site)
-    outside = [u for u in re.findall(r"https?://[^\"'\s]+", code) if not u.startswith(site)]
+    here = (site, "http://127.0.0.1:1/")  # nobody listens on port 1
+    outside = [u for u in re.findall(r"https?://[^\"'\s]+", code) if not u.startswith(here)]
     assert not outside, "an example must not use the network"
     exec(compile(code, str(GUIDE), "exec"), {"__name__": "__main__"})

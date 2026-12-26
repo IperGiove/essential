@@ -212,6 +212,7 @@ def test_private_names_are_in_the_modules(module, name):
     assert hasattr(module, name) and not hasattr(request_cli, name)
 
 
-@pytest.mark.parametrize("module", ["_httpx", "_cffi", "_playwright", "_retry", "_state", "_url", "_response"])
+@pytest.mark.parametrize("module", [
+    "_httpx", "_cffi", "_playwright", "_client", "_errors", "_retry", "_state", "_url", "_response"])
 def test_the_modules_the_guide_names(module):
     __import__(f"esuls.request_cli.{module}")

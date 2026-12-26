@@ -208,11 +208,11 @@ def test_request_per_loop_state_isolated():
     seen_states = []
 
     async def capture():
-        seen_states.append(id(_req_loop_state()))
+        seen_states.append(_req_loop_state())
 
     asyncio.run(capture())
     asyncio.run(capture())
-    assert seen_states[0] != seen_states[1], (
+    assert seen_states[0] is not seen_states[1], (
         "two loops returned the same owner — registry is broken"
     )
     print("✓ request_cli per-loop state is isolated between loops")

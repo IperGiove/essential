@@ -6,6 +6,7 @@ import json
 from loguru import logger
 
 from ._response import (
+    _check_size,
     _decode,
     _DEFAULT_MAX_BODY_BYTES,
     Headers,
@@ -14,9 +15,9 @@ from ._response import (
     Response,
     _missing,
 )
-from ._retry import _DEFAULT_TOTAL_TIMEOUT, _with_retry
+from ._retry import _DEFAULT_TOTAL_TIMEOUT, Retry, _or_none, _with_retry
 from ._state import _Owner, _req_loop_state
-from ._url import _can_be_requested, _with_params
+from ._url import _check_url, _with_params
 
 
 def _get_session_cffi(owner: _Owner, verify_ssl: bool) -> Any:
@@ -25,9 +26,10 @@ def _get_session_cffi(owner: _Owner, verify_ssl: bool) -> Any:
     There are two (verify on/off), so callers that opt out of TLS verification
     get a separate session from the secure default. A session keeps no cookies,
     as it is of every call: with each response it gives all those curl holds,
-    and `make_request_cffi` decides.
+    and `_request_cffi` decides.
     """
     if verify_ssl not in owner.cffi_sessions:
+        owner.can_open()
         from curl_cffi import CurlInfo, CurlOpt
         from curl_cffi.requests import AsyncSession, exceptions
 
@@ -49,8 +51,85 @@ def _get_session_cffi(owner: _Owner, verify_ssl: bool) -> Any:
             curl_infos=[CurlInfo.COOKIELIST],
             # Or a redirect could go on by FTP.
             curl_options={CurlOpt.PROTOCOLS_STR: "http,https"},
+            proxy=owner.proxy,
         )
     return owner.cffi_sessions[verify_ssl]
+
+
+async def _request_cffi(
+    owner: _Owner,
+    url: str,
+    *,
+    keep_cookies: bool,
+    retry: Retry,
+    method: HttpMethod = "GET",
+    headers: Optional[Headers] = None,
+    cookies: Optional[Dict[str, str]] = None,
+    params: Optional[Dict[str, Any]] = None,
+    json_data: Optional[JsonType] = None,
+    data: Optional[Union[str, bytes]] = None,
+    timeout_request: float = 30,
+    verify_ssl: bool = True,
+    max_body_bytes: Optional[int] = _DEFAULT_MAX_BODY_BYTES,
+    total_timeout: Optional[float] = _DEFAULT_TOTAL_TIMEOUT,
+) -> Response:
+    """A request with the session of `owner`; a RequestError if there is no response."""
+    _check_url(url)
+    if json_data is not None:
+        json.dumps(json_data, allow_nan=False)  # raises as httpx does: curl_cffi would send NaN
+    try:
+        from curl_cffi import CurlError, CurlInfo
+        from curl_cffi.requests import exceptions
+        from curl_cffi.requests.cookies import Cookies, CurlMorsel
+    except ImportError:
+        raise _missing("curl_cffi", "scraping")
+    jar = Cookies()
+    if keep_cookies:
+        jar = owner.cookies.setdefault(("cffi", verify_ssl), jar)
+
+    async def send() -> Response:
+        # At each attempt: the one before may have been closed in the meantime.
+        session = _get_session_cffi(owner, verify_ssl)
+        sent = Cookies(jar)
+        sent.update(cookies)
+        cffi_resp = await session.request(
+            method=method,
+            url=_with_params(url, params),
+            headers=headers,
+            cookies=sent,
+            json=json_data,
+            data=data,
+            timeout=timeout_request,
+        )
+        if not cffi_resp.status_code:
+            raise exceptions.SessionClosed("Session closed during the request.")
+        for line in cffi_resp.infos[CurlInfo.COOKIELIST]:
+            try:
+                jar.update_cookies_from_curl([CurlMorsel.from_curl_format(line)])
+            except UnicodeDecodeError:
+                logger.debug(f"cookie that is not utf-8, ignored - {url}")
+
+        content = cffi_resp.content
+        _check_size(len(content), max_body_bytes, url)
+        return Response(
+            status_code=cffi_resp.status_code,
+            headers=dict(cffi_resp.headers),
+            _content=content,
+            text=_decode(content, cffi_resp.encoding),
+            url=str(cffi_resp.url),
+        )
+
+    return await _with_retry(
+        owner,
+        send,
+        method=method,
+        url=url,
+        errors=(CurlError, OSError),
+        is_permanent=lambda e: isinstance(
+            e, (exceptions.InvalidSchema, exceptions.InvalidURL, exceptions.TooManyRedirects)),
+        retry=retry,
+        total_timeout=total_timeout,
+    )
 
 
 async def make_request_cffi(
@@ -95,73 +174,26 @@ async def make_request_cffi(
     before returning), so the cap is enforced post-read: oversize bodies
     are rejected instead of returned. Pass None to disable.
     """
-    if not _can_be_requested(url):
-        return None
-    if json_data is not None:
-        json.dumps(json_data, allow_nan=False)  # raises as httpx does: curl_cffi would send NaN
-    try:
-        from curl_cffi import CurlError, CurlInfo
-        from curl_cffi.requests import exceptions
-        from curl_cffi.requests.cookies import Cookies, CurlMorsel
-    except ImportError:
-        raise _missing("curl_cffi", "scraping")
-    owner = _req_loop_state()
-    jar = Cookies()
-    if keep_cookies:
-        jar = owner.cookies.setdefault(("cffi", verify_ssl), jar)
-
-    async def send() -> Optional[Response]:
-        # At each attempt: the one before may have been closed in the meantime.
-        session = _get_session_cffi(owner, verify_ssl)
-        sent = Cookies(jar)
-        sent.update(cookies)
-        cffi_resp = await session.request(
-            method=method,
-            url=_with_params(url, params),
-            headers=headers,
-            cookies=sent,
-            json=json_data,
-            data=data,
-            timeout=timeout_request,
-        )
-        if not cffi_resp.status_code:
-            raise exceptions.SessionClosed("Session closed during the request.")
-        for line in cffi_resp.infos[CurlInfo.COOKIELIST]:
-            try:
-                jar.update_cookies_from_curl([CurlMorsel.from_curl_format(line)])
-            except UnicodeDecodeError:
-                logger.debug(f"cookie that is not utf-8, ignored - {url}")
-
-        content = cffi_resp.content
-        if max_body_bytes is not None and len(content) > max_body_bytes:
-            logger.warning(
-                f"cffi response body {len(content)} exceeds cap "
-                f"{max_body_bytes} — rejecting. URL: {url}"
-            )
-            return None
-
-        return Response(
-            status_code=cffi_resp.status_code,
-            headers=dict(cffi_resp.headers),
-            _content=content,
-            text=_decode(content, cffi_resp.encoding),
-            url=str(cffi_resp.url),
-        )
-
-    return await _with_retry(
-        owner,
-        send,
+    return await _or_none(_request_cffi(
+        _req_loop_state(),
+        url,
+        keep_cookies=keep_cookies,
+        retry=Retry(
+            attempts=max_attempt,
+            exception_sleep=exception_sleep,
+            jitter=jitter,
+            retry_status_codes=retry_status_codes or (),
+            no_retry_status_codes=no_retry_status_codes or (),
+            retry_post=retry_post,
+        ),
         method=method,
-        url=url,
-        errors=(CurlError, OSError),
-        is_permanent=lambda e: isinstance(
-            e, (exceptions.InvalidSchema, exceptions.InvalidURL, exceptions.TooManyRedirects)),
-        max_attempt=max_attempt,
+        headers=headers,
+        cookies=cookies,
+        params=params,
+        json_data=json_data,
+        data=data,
+        timeout_request=timeout_request,
+        verify_ssl=verify_ssl,
+        max_body_bytes=max_body_bytes,
         total_timeout=total_timeout,
-        exception_sleep=exception_sleep,
-        jitter=jitter,
-        force_response=force_response,
-        no_retry_status_codes=no_retry_status_codes,
-        retry_status_codes=retry_status_codes,
-        retry_post=retry_post,
-    )
+    ), force_response)
