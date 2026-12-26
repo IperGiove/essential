@@ -492,6 +492,7 @@ all = [
     { name = "pyhanko" },
     { name = "pypdf" },
     { name = "python-magic" },
+    { name = "sniffio" },
 ]
 config = [
     { name = "omegaconf" },
@@ -499,12 +500,14 @@ config = [
 http = [
     { name = "anyio" },
     { name = "httpx", extra = ["http2"] },
+    { name = "sniffio" },
 ]
 icons = [
     { name = "anyio" },
     { name = "httpx", extra = ["http2"] },
     { name = "pillow" },
     { name = "python-magic" },
+    { name = "sniffio" },
 ]
 pdf = [
     { name = "click" },
@@ -520,6 +523,7 @@ probe = [
     { name = "click" },
     { name = "dnspython" },
     { name = "httpx", extra = ["http2"] },
+    { name = "sniffio" },
 ]
 scraping = [
     { name = "anyio" },
@@ -527,6 +531,7 @@ scraping = [
     { name = "fake-useragent" },
     { name = "httpx", extra = ["http2"] },
     { name = "playwright" },
+    { name = "sniffio" },
 ]
 
 [package.dev-dependencies]
@@ -559,6 +564,7 @@ requires-dist = [
     { name = "pyhanko", marker = "extra == 'pdf-sign'", specifier = ">=0.29" },
     { name = "pypdf", marker = "extra == 'pdf'", specifier = ">=6.10.2" },
     { name = "python-magic", marker = "extra == 'icons'", specifier = ">=0.4.27" },
+    { name = "sniffio", marker = "extra == 'http'", specifier = ">=1.3.1" },
     { name = "sqlalchemy", specifier = ">=2.0.36" },
 ]
 provides-extras = ["config", "http", "scraping", "pdf", "pdf-sign", "icons", "probe", "all"]
@@ -1387,6 +1393,15 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/68/99/0965ccbdb7243221b33c89b9a7a4fbe58b3097794eeef86bd38afd405b47/ruff-0.17.8-py3-none-win32.whl", hash = "sha256:50575bffb2dca4d030675804713f9530aa96d5051af66311d42e5d791c80fdbe", size = 10031236, upload-time = "2026-12-17T17:07:16.763Z" },
     { url = "https://files.pythonhosted.org/packages/78/5d/dea1523ad4c93242561f12253f1abf8007da8f065670190e1262fc6144a5/ruff-0.17.8-py3-none-win_amd64.whl", hash = "sha256:8113402adfdac5d658656755bc8c56f457d28a9396aa6668c97d14df7f6a46d2", size = 10492674, upload-time = "2026-12-17T17:07:19.532Z" },
     { url = "https://files.pythonhosted.org/packages/e8/96/70da578a24876784bc3f79f4b7a1fa1b62e223d5583df41edd8794b23929/ruff-0.17.8-py3-none-win_arm64.whl", hash = "sha256:905fbc444636ab1625d9344b7a73053224a1012d18341d589cdce69b8f924c04", size = 9975276, upload-time = "2026-12-17T17:07:22.226Z" },
+]
+
+[[package]]
+name = "sniffio"
+version = "1.3.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/a2/87/a6771e1546d97e7e041b6ae58d80074f81b7d5121207425c964ddf5cfdbd/sniffio-1.3.1.tar.gz", hash = "sha256:f4324edc670a0f49750a81b895f35c3adb843cca46f0530f79fc1babb23789dc", size = 20372, upload-time = "2024-02-25T23:20:04.057Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/e9/44/75a9c9421471a6c4805dbf2356f7c181a29c1879239abab1ea2cc8f38b40/sniffio-1.3.1-py3-none-any.whl", hash = "sha256:2f6da418d1f1e0fddd844478f41680e794e6051915791a034ff65e5f100525a2", size = 10235, upload-time = "2024-02-25T23:20:01.196Z" },
 ]
 
 [[package]]

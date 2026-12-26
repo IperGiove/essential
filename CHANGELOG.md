@@ -23,6 +23,9 @@
   cookie that the site had deleted: always with curl_cffi 0.16 or later, that a
   new install gets, and with the others if it was in a redirect. A request in
   progress during the deletion no longer puts it back.
+- A call of `make_request`, `AsyncRequest` and `Client()` takes a quarter less
+  CPU: `esuls[http]` installs sniffio, that httpcore looks for four times in each
+  request and nothing brought any more.
 - With Playwright 1.66 two pages in five of `make_request_playwright` and
   `Client("playwright")` failed with `net::ERR_INVALID_ARGUMENT`, and were
   repeated: tf-playwright-stealth sent an `Accept-Encoding` drawn at random, and
