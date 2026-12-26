@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from functools import lru_cache
 from typing import Union, Optional, Dict, Any, AsyncContextManager
-from urllib.parse import urlparse
 import json
 import ssl
 import threading
@@ -21,6 +20,7 @@ from ._response import (
 )
 from ._retry import _with_retry
 from ._state import _req_loop_state
+from ._url import _extract_domain, _with_params
 
 # Errors that no new attempt can solve: "ftp://", a redirect loop.
 _PERMANENT_ERRORS = (httpx.UnsupportedProtocol, httpx.TooManyRedirects)
@@ -94,12 +94,6 @@ def _create_insecure_ssl_context() -> ssl.SSLContext:
     return ctx
 
 
-def _extract_domain(url: str) -> str:
-    """Extract domain from URL for connection pooling."""
-    parsed = urlparse(url)
-    return f"{parsed.scheme}://{parsed.netloc}"
-
-
 async def _get_domain_client(
     url: str,
     http2: bool = True,
@@ -170,16 +164,19 @@ async def _stream_with_body_cap(
     client: httpx.AsyncClient,
     method: HttpMethod,
     url: str,
+    params: Optional[Dict[str, Any]],
     request_kwargs: Dict[str, Any],
     max_body_bytes: Optional[int],
 ) -> Optional[Response]:
     """Issue one request and read its body with a size cap.
 
+    `params` comes apart from `url`, which is logged: it can hold an API key.
+
     Returns a Response object, or None if the body exceeds `max_body_bytes`
     (either declared via Content-Length or observed during streaming).
     Caps when `max_body_bytes is None` are disabled — caller opts out.
     """
-    async with client.stream(method, url, **request_kwargs) as resp:
+    async with client.stream(method, _with_params(url, params), **request_kwargs) as resp:
         if max_body_bytes is not None:
             cl = resp.headers.get("content-length")
             if cl:
@@ -226,6 +223,7 @@ async def _run_with_retry(
     *,
     method: HttpMethod,
     url: str,
+    params: Optional[Dict[str, Any]],
     request_kwargs: Dict[str, Any],
     max_attempt: int,
     exception_sleep: float,
@@ -270,7 +268,7 @@ async def _run_with_retry(
         return not json_response_check or json_response_check in data
 
     response = await _with_retry(
-        lambda: _stream_with_body_cap(client, method, url, request_kwargs, max_body_bytes),
+        lambda: _stream_with_body_cap(client, method, url, params, request_kwargs, max_body_bytes),
         method=method,
         url=url,
         errors=(httpx.HTTPError, OSError),
@@ -294,7 +292,6 @@ async def _run_with_retry(
 
 def _build_request_kwargs(
     *,
-    params: Optional[Dict[str, Any]],
     json_data: Optional[JsonType],
     files: Optional[Dict[str, FileData]],
     headers: Headers,
@@ -312,10 +309,7 @@ def _build_request_kwargs(
             field_name: (filename, content, content_type)
             for field_name, (filename, content, content_type) in files.items()
         }
-    if params:
-        params = {k: v for k, v in params.items() if v}
     return {
-        "params": params,
         "json": json_data,
         "files": files_dict,
         "headers": headers,
@@ -408,6 +402,8 @@ class AsyncRequest(AsyncContextManager['AsyncRequest']):
         act twice, unless `retry_post=True`: pass it when repeating is harmless
         (a search, a query).
 
+        `params` are added to the query of `url`, except the None ones.
+
         `max_body_bytes` caps the response body to protect against
         accidentally OOM-ing on a multi-GB download; pass None to
         disable.
@@ -441,8 +437,8 @@ class AsyncRequest(AsyncContextManager['AsyncRequest']):
                 client,
                 method=method,
                 url=url,
+                params=params,
                 request_kwargs=_build_request_kwargs(
-                    params=params,
                     json_data=json_data,
                     files=files,
                     headers=request_headers,
@@ -515,6 +511,8 @@ async def make_request(
     act twice, unless `retry_post=True`: pass it when repeating is harmless
     (a search, a query).
 
+    `params` are added to the query of `url`, except the None ones.
+
     `max_body_bytes` caps the response body (default 100 MB) to protect
     against accidentally OOM-ing on multi-GB responses from attacker-
     controlled URLs. Pass None to disable, or a larger value when
@@ -553,8 +551,8 @@ async def make_request(
             client,
             method=method,
             url=url,
+            params=params,
             request_kwargs=_build_request_kwargs(
-                params=params,
                 json_data=json_data,
                 files=files,
                 headers=request_headers,

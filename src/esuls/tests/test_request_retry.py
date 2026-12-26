@@ -6,58 +6,14 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-import pytest_asyncio
 
 from esuls.request_cli import (
     AsyncRequest,
-    close_shared_client,
     make_request,
     make_request_cffi,
     make_request_playwright,
 )
-
-DROP = 0  # the server closes the connection without answering
-
-
-class Server:
-    """Answers with the statuses in `answers`, one per request, the last one
-    for ever; `seen` holds the methods it was asked with."""
-
-    def __init__(self) -> None:
-        self.answers: list[int] = [200]
-        self.body = b"{}"
-        self.seen: list[str] = []
-        self.url = ""
-
-    async def handle(self, reader, writer) -> None:
-        try:
-            while True:
-                head = (await reader.readuntil(b"\r\n\r\n")).decode("latin1").lower()
-                if "content-length: " in head:
-                    await reader.readexactly(int(head.split("content-length: ")[1].split("\r\n")[0]))
-                status = self.answers[min(len(self.seen), len(self.answers) - 1)]
-                self.seen.append(head.split(" ")[0].upper())
-                if status == DROP:
-                    break
-                location = "Location: /elsewhere\r\n" if 300 <= status < 400 else ""
-                writer.write(f"HTTP/1.1 {status} X\r\n{location}Content-Length: {len(self.body)}\r\n\r\n".encode()
-                             + self.body)
-                await writer.drain()
-        except (asyncio.IncompleteReadError, ConnectionError):
-            pass
-        finally:
-            writer.close()
-
-
-@pytest_asyncio.fixture
-async def server():
-    s = Server()
-    listener = await asyncio.start_server(s.handle, "127.0.0.1", 0)
-    s.url = f"http://127.0.0.1:{listener.sockets[0].getsockname()[1]}/"
-    yield s
-    await close_shared_client()
-    listener.close()
-
+from esuls.tests._server import DROP
 
 async def _async_request(url, **kwargs):
     async with AsyncRequest() as client:
@@ -157,12 +113,12 @@ async def test_a_body_that_is_not_the_json_expected_is_asked_once(server, client
     assert await client(server.url, **options) is None
     assert len(server.seen) == 1
     # A failure before it is retried as always.
-    server.seen.clear()
+    server.requests.clear()
     server.answers, server.body = [500, 200], b'{"data": 1}'
     assert (await client(server.url, **options)).json() == {"data": 1}
     assert len(server.seen) == 2
     # The body of a failure is not looked at.
-    server.seen.clear()
+    server.requests.clear()
     server.answers, server.body = [404], body
     assert (await client(server.url, force_response=True, **options)).status_code == 404
 

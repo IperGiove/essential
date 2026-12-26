@@ -14,10 +14,11 @@ from esuls.request_cli import (
     make_request_playwright,
     close_shared_client,
 )
-from esuls.request_cli._httpx import _extract_domain, _get_user_agent
+from esuls.request_cli._httpx import _get_user_agent
 from esuls.request_cli._playwright import _get_playwright_browser
 from esuls.request_cli._retry import _apply_jitter
 from esuls.request_cli._state import _req_loop_state
+from esuls.request_cli._url import _extract_domain
 
 
 async def test_response_object():

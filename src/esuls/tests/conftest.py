@@ -29,3 +29,16 @@ async def db(temp_db: Path):
         yield instance
     finally:
         await instance.close()
+
+
+@pytest_asyncio.fixture
+async def server():
+    """A local HTTP server; the clients pooled by request_cli are closed at the end."""
+    from esuls.request_cli import close_shared_client
+    from esuls.tests._server import Server
+
+    instance = Server()
+    instance.url = await instance.listen()
+    yield instance
+    await close_shared_client()
+    instance.close()

@@ -412,7 +412,7 @@ asyncio.run(example1())
 - `method` - HTTP method (GET, POST, PUT, DELETE, etc.)
 - `headers` - Request headers
 - `cookies` - Cookies dict
-- `params` - URL parameters
+- `params` - URL parameters, added to the query already in `url`. Only `None` values are left out
 - `json_data` - JSON body
 - `files` - Multipart file upload
 - `proxy` - Proxy URL

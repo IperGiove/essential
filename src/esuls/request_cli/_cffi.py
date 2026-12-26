@@ -14,6 +14,7 @@ from ._response import (
 )
 from ._retry import _with_retry
 from ._state import _req_loop_state
+from ._url import _with_params
 
 
 async def _get_session_cffi(verify_ssl: bool = True) -> AsyncSession:
@@ -64,7 +65,8 @@ async def make_request_cffi(
     make_request for drop-in compatibility.
 
     Retried like `make_request`: network errors, 408, 429, 5xx and
-    `retry_status_codes`; POST and PATCH only with `retry_post=True`.
+    `retry_status_codes`; POST and PATCH only with `retry_post=True`. `params`
+    are added to the query of `url` in the same way too.
 
     `max_body_bytes` caps the response body. Unlike `make_request`, this
     path cannot abort mid-download (curl_cffi buffers the whole response
@@ -76,10 +78,9 @@ async def make_request_cffi(
     async def send() -> Optional[Response]:
         cffi_resp = await session.request(
             method=method,
-            url=url,
+            url=_with_params(url, params),
             headers=headers,
             cookies=cookies,
-            params=params,
             json=json_data,
             data=data,
             timeout=timeout_request,
