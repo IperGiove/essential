@@ -13,6 +13,13 @@ strings. They are written, read, compared and ordered now as what the class decl
 compares text there: '10' that something else wrote in a `float` is not found by `x=10`,
 which looks for '10.0'. Rebuild the column to be rid of it.
 
+### Wrong rows deleted or updated: `conn=None` on a table with a column named `conn`
+
+It was taken for "no connection", also as a filter: `delete_many(conn=None, n=1)` deleted
+every row with `n=1`, not only those without a `conn`, and `update_many` the same;
+`update_fields(id, conn=None)` gave False and changed nothing. Now None is a filter or a value
+there, as any other. Tables without such a column were never touched by it.
+
 ### Docs
 
 - [docs/db.md](https://github.com/IperGiove/essential/blob/main/docs/db.md) says how the

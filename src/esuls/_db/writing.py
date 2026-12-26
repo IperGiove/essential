@@ -472,7 +472,7 @@ class _Writing(_Reading[SchemaType]):
         self,
         *,
         max_retries: int = _UNSET,
-        conn: ConnLike | None = None,
+        conn: ConnLike | None = _UNSET,
         **filters: Any,
     ) -> int:
         """Delete every row matching `**filters`. `conn=` runs inline.
@@ -499,7 +499,7 @@ class _Writing(_Reading[SchemaType]):
         /,
         *,
         max_retries: int = _UNSET,
-        conn: ConnLike | None = None,
+        conn: ConnLike | None = _UNSET,
         **values: Any,
     ) -> bool:
         """Update these fields of a row, by id. Concurrency and `conn=` as in `save()`.
@@ -517,7 +517,9 @@ class _Writing(_Reading[SchemaType]):
                 # An SQL expression, `n=db.col("n") + 1`, has no value to bind for the
                 # compiled statement: `update_many` builds one, for this row.
                 key: dict[str, Any] = {self._pk_column().name: record_id}
-                return (await self.update_many(values, conn=conn, **key)) > 0
+                if conn is not None:        # None is a filter, if a column has the name
+                    key["conn"] = conn
+                return (await self.update_many(values, **key)) > 0
         self._check_enums(values)
         # Only auto-set updated_at if the schema actually declares it
         # (an IdModel-only schema has no timestamp columns).
@@ -549,7 +551,7 @@ class _Writing(_Reading[SchemaType]):
         /,
         *,
         max_retries: int = _UNSET,
-        conn: ConnLike | None = None,
+        conn: ConnLike | None = _UNSET,
         **filters: Any,
     ) -> int:
         """Set `values` on every row that matches `**filters` (as in `find()`), and

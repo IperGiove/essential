@@ -359,10 +359,10 @@ calls, `for x in items: await db.save(x)`, lets the other tasks run every 10 ms 
 | `save(item, skip_errors=None, *, on_conflict=None, max_retries=3, conn=None)` | `True`, saved | **`False`, and a warning in the log.** With `skip_errors=False`, or with `conn=`, it raises |
 | `save_batch(items, *, on_conflict=None, max_retries=3, conn=None, **deprecated_kwargs)` | How many | Raises, and saves none |
 | `save_each(items, *, on_conflict=None, max_retries=3, conn=None)` | How many it saved | Skips that item, with a warning, and saves the others |
-| `update_fields(record_id, /, *, max_retries=…, conn=None, **values)` | Whether the row is there | Raises |
-| `update_many(values, /, *, max_retries=…, conn=None, **filters)` | How many rows matched | Raises, and changes none |
+| `update_fields(record_id, /, *, max_retries=…, conn=…, **values)` | Whether the row is there | Raises |
+| `update_many(values, /, *, max_retries=…, conn=…, **filters)` | How many rows matched | Raises, and changes none |
 | `delete(record_id, *, max_retries=3, conn=None)` | Whether the row was there | Raises |
-| `delete_many(*, max_retries=…, conn=None, **filters)` | How many | Raises, and deletes none |
+| `delete_many(*, max_retries=…, conn=…, **filters)` | How many | Raises, and deletes none |
 
 When one returns, it is in the file: other processes see it.
 
@@ -754,7 +754,8 @@ The methods that are not in the tables of [Reading](#reading) and [Writing](#wri
 | `mode` | `checkpoint` | See [Files](#files-close-and-checkpoints) |
 | `name` | `col` | A column, for a filter or a value |
 
-A column called `conn` or `max_retries` can be a filter or a value like any other. The objects
+A column called `conn` or `max_retries` can be a filter or a value like any other, `None` too: on a table
+with a column `conn`, leave `conn=` out to write without a transaction. The objects
 have `to_dict()`, with values that JSON takes, and the class `from_dict(data)`, its contrary.
 
 ## Known limits
@@ -797,6 +798,7 @@ have `to_dict()`, with values that JSON takes, and the class `from_dict(data)`, 
 | Before | Now | For the old behaviour |
 |---|---|---|
 | A field declared `bool`, `int` or `float` whose column in the file is TEXT (it was a `str`, or an alias up to 0.28) came back as text; a `bool` always `True` | It is what the class declares, also in filters and order | Declare it `str` |
+| On a table with a column named `conn`, `conn=None` was left out: `delete_many(conn=None, n=1)` deleted every row with `n=1`, `update_fields(id, conn=None)` changed nothing | A filter, or a value, as the others | Leave it out |
 
 ### From 0.32
 

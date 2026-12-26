@@ -1967,3 +1967,47 @@ async def test_plain_numbers_in_a_text_column_are_numbers(text_columns):
         assert [r.id for r in await db.find(n=10)] == ["b"]
     finally:
         await db.close()
+
+
+# ─── what the review of docs/db.md found ─────────────────────────────────
+
+@dataclass
+class _Call(IdModel):
+    n: int = 0
+    conn: str | None = None
+
+
+@pytest.fixture
+async def calls(tmp_path):
+    """A table with a column named as a parameter."""
+    async with AsyncDB(tmp_path / "calls.db", "calls", _Call) as d:
+        await d.save_batch([_Call("1", 1, "x"), _Call("2", 1), _Call("3", 2)])
+        yield d
+
+
+async def test_none_for_a_column_named_conn_is_a_filter(calls):
+    """It was dropped: `delete_many(conn=None, n=1)` deleted every row with n=1."""
+    assert await calls.update_many({"n": 9}, conn=None, id="1") == 0
+    assert await calls.update_many({"n": 9}, conn=None) == 2
+    assert await calls.delete_many(conn=None, n=9) == 2
+    assert await calls.fetch_all() == [_Call("1", 1, "x")]
+
+
+async def test_none_for_a_column_named_conn_is_a_value(calls):
+    """`update_fields` gave False, and changed nothing."""
+    assert await calls.update_fields("1", conn=None)
+    assert await calls.update_fields("2", conn="y")
+    assert await calls.update_fields("2", n=calls.col("n") + 1)
+    async with calls.transaction() as conn:
+        assert await calls.update_fields("3", n=calls.col("n") + 1, conn=conn)
+        assert await calls.update_many({"conn": "z"}, id="3", conn=conn) == 1
+    assert await calls.find(order_by="id") == [_Call("1", 1), _Call("2", 2, "y"), _Call("3", 3, "z")]
+
+
+async def test_no_connection_given_by_hand(db):
+    """`conn=None` of a table with no such column: written on its own, as before."""
+    await db.save(_Row("1"))
+    assert await db.update_fields("1", n=1, conn=None)
+    assert await db.update_fields("1", n=db.col("n") + 1, conn=None)
+    assert await db.update_many({"name": "a"}, n=2, conn=None) == 1
+    assert await db.delete_many(name="a", conn=None) == 1

@@ -2,15 +2,19 @@
 "Upgrading" of docs/db.md: what each row says there is now, and that what its last column
 says gives the old behaviour does.
 
-What there was before has been seen by running it on the old source: the first row on
-0.34.0; those of "From 0.32" on 0.32.0, and the wait without end of two transactions and
-the 30 s of `checkpoint("TRUNCATE")` on 0.28.4 too; those of "From 0.28" on 0.28.4, and
-the CHECK, the UUID, the primary key and the rows a block adds on 0.30.0 too.
+What there was before has been seen by running it on the old source: the rows of "From
+0.34.0" on 0.34.0; those of "From 0.32" on 0.32.0, and the wait without end of two
+transactions and the 30 s of `checkpoint("TRUNCATE")` on 0.28.4 too; those of "From 0.28"
+on 0.28.4, and the CHECK, the UUID, the primary key and the rows a block adds on 0.30.0
+too.
 
 Rows proved elsewhere:
 - a `bool`, an `int` and a `float` in a TEXT column: test_db_after_split.py,
   test_a_plain_bool_in_a_text_column_reads_as_it_was_saved and
   test_plain_numbers_in_a_text_column_are_numbers;
+- `conn=None` on a table with a column of that name: test_db_after_split.py,
+  test_none_for_a_column_named_conn_is_a_filter and
+  test_none_for_a_column_named_conn_is_a_value;
 - two transactions, each writing to the other's file: test_db_after_split.py,
   test_two_transactions_that_wait_for_each_other_give_up;
 - the 10 s of `checkpoint()`: test_db_claims.py, test_the_limits and
