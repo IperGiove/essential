@@ -31,6 +31,8 @@ there, as any other. Tables without such a column were never touched by it.
 - `find(email=None)`, with `email` unique, ran on the event loop, as if one row at most had no
   email: 100,000 of them held it for a quarter of a second. It runs in a thread, as a filter on
   any index; the same of a filter by the second column of a primary key of two.
+- `update_fields` sets `updated_at` to now also with an expression among the values,
+  `n=db.col("n") + 1`: there it kept one given by hand. `update_many` goes on keeping it.
 
 ### Docs
 

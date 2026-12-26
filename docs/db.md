@@ -802,6 +802,7 @@ have `to_dict()`, with values that JSON takes, and the class `from_dict(data)`, 
 | On a table with a column named `conn`, `conn=None` was left out: `delete_many(conn=None, n=1)` deleted every row with `n=1`, `update_fields(id, conn=None)` changed nothing | A filter, or a value, as the others | Leave it out |
 | A `datetime` or a `date` in a `time` field, and a `time` in a `datetime` field, were saved, and every read of the table raised `ValueError` | StatementError; `save` logs it and gives False. A row already there still raises: `update_fields(id, …)` or `delete(id)` | Nothing |
 | `on_conflict` with two columns each unique by itself, or with half of a primary key of two: `save` gave False, `save_batch` raised OperationalError | `ValueError` | Nothing |
+| `update_fields(id, n=db.col("n") + 1, updated_at=…)` kept the `updated_at` given; without an expression it never did | It is always now | `update_many({…}, id=id)` |
 
 ### From 0.32
 

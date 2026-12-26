@@ -21,6 +21,8 @@ Rows proved elsewhere:
 - `on_conflict` with columns not unique together: test_db_after_split.py,
   test_columns_that_are_not_unique_together_are_no_on_conflict and
   test_on_conflict_takes_what_is_unique;
+- `updated_at` with an expression: test_db_after_split.py,
+  test_update_fields_always_sets_updated_at;
 - two transactions, each writing to the other's file: test_db_after_split.py,
   test_two_transactions_that_wait_for_each_other_give_up;
 - the 10 s of `checkpoint()`: test_db_claims.py, test_the_limits and

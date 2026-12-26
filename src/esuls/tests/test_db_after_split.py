@@ -29,7 +29,7 @@ from sqlalchemy import text
 
 import esuls.db_cli as db_cli
 from esuls._db import checkpoints, lifecycle, threads, turns
-from esuls.db_cli import AsyncDB, IdModel
+from esuls.db_cli import AsyncDB, BaseModel, IdModel, utcnow
 
 
 @dataclass
@@ -2109,3 +2109,20 @@ async def test_what_is_read_whole_leaves_the_loop(tmp_path):
     async with AsyncDB(tmp_path / "a.db", "two", _TwoKeys) as db:
         assert db._bounded({"a": "x"}, 10) and db._bounded({}, 10, "a")
         assert not db._bounded({"b": "x"}, 10) and not db._bounded({}, 10, "b")
+
+
+async def test_update_fields_always_sets_updated_at(tmp_path):
+    """With an expression among the values it kept the one given."""
+    old = datetime(2000, 1, 1, tzinfo=UTC)
+    Row = make_dataclass("Row", [("n", int, 0)], bases=(BaseModel,))
+    async with AsyncDB(tmp_path / "a.db", "t", Row) as db:
+        await db.save(Row(id="1", created_at=old, updated_at=old))
+        for given in (old, db.col("created_at")):
+            for n in (5, db.col("n") + 1):
+                async with db.transaction() as conn:
+                    await conn.execute(text("UPDATE t SET updated_at = created_at"))
+                start = utcnow()
+                assert await db.update_fields("1", n=n, updated_at=given)
+                assert (await db.get_by_id("1")).updated_at >= start, (given, n)
+        assert await db.update_many({"n": db.col("n") + 1, "updated_at": old}, id="1")
+        assert await db.fetch_all() == [Row("1", old, old, 7)]

@@ -489,6 +489,10 @@ class _Writing(_Reading[SchemaType]):
             return False
         for k in values:
             self._validate_column(k)
+        # Only auto-set updated_at if the schema actually declares it
+        # (an IdModel-only schema has no timestamp columns).
+        if self._stamps_updated:
+            values["updated_at"] = utcnow()
         for v in values.values():
             if isinstance(v, ClauseElement):
                 # An SQL expression, `n=db.col("n") + 1`, has no value to bind for the
@@ -498,10 +502,6 @@ class _Writing(_Reading[SchemaType]):
                     key["conn"] = conn
                 return (await self.update_many(values, **key)) > 0
         self._check_enums(values)
-        # Only auto-set updated_at if the schema actually declares it
-        # (an IdModel-only schema has no timestamp columns).
-        if self._stamps_updated:
-            values["updated_at"] = utcnow()
         params = {**values, _PK_BIND: record_id}
 
         if conn is not None:
