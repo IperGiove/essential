@@ -2,6 +2,7 @@
 """
 import asyncio
 import collections
+import contextlib
 import contextvars
 import sqlite3
 import threading
@@ -377,26 +378,23 @@ async def _ensure_wal(file: _File) -> None:
     opened = file.opened
     if opened.in_wal:               # once from the first use to `close()`
         return
+
+    def _switch() -> None:
+        # Opened and closed in the thread: a Ctrl-C ends the wait for it, and closed on the
+        # loop, under the thread that uses it, the connection crashed the process.
+        probe = sqlite3.connect(file.path, timeout=0, isolation_level=None)
+        with contextlib.closing(probe):
+            # Closing the last connection to a file checkpoints its WAL: after a crash
+            # that can be a large one, and nobody has asked for it.
+            probe.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+            probe.execute("PRAGMA journal_mode=WAL").fetchone()
     deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT
     try:
-        probe = sqlite3.connect(
-            file.path, timeout=0, isolation_level=None, check_same_thread=False,
-        )
-    except sqlite3.Error:
-        return
-    try:
-        # Closing the last connection to a file checkpoints its WAL: after a
-        # crash that can be a large one, and this runs on the loop.
-        probe.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
         # In a thread: a new file's switch to WAL takes four fsyncs.
         await _retry_while_busy(
-            lambda: _timed_fsync(file, lambda: probe.execute("PRAGMA journal_mode=WAL").fetchone()),
-            deadline, in_thread=True,
-        )
+            lambda: _timed_fsync(file, _switch), deadline, in_thread=True)
     except sqlite3.Error:
         return
-    finally:
-        probe.close()
     opened.in_wal = True
 
 

@@ -494,6 +494,30 @@ async def test_a_migration_whose_connection_was_closed_as_it_waited(tmp_path):
     assert _rows_in(path) == [2, 10]
 
 
+async def test_a_ctrl_c_does_not_close_the_connection_a_thread_uses(tmp_path, monkeypatch):
+    """The one that puts the file in WAL mode: the process crashed, now and then."""
+    begun, go_on, done, errors = (*(threading.Event() for _ in range(3)), [])
+
+    def slowly(file, fn, *args):
+        begun.set()
+        go_on.wait(5)
+        try:
+            fn(*args)
+        except Exception as e:
+            errors.append(e)
+        done.set()
+    monkeypatch.setattr(db_cli, "_timed_fsync", slowly)
+    db = AsyncDB(tmp_path / "a.db", "rows", _Row)
+    first_use = db_cli._ensure_wal(db._file)
+    first_use.send(None)
+    begun.wait(5)
+    with pytest.raises(KeyboardInterrupt):
+        first_use.throw(KeyboardInterrupt())
+    go_on.set()
+    await asyncio.to_thread(done.wait, 5)
+    assert not errors
+
+
 # ─── what `conn.execute()` gives, in a block that writes ─────────────────
 
 async def test_the_rows_of_a_statement_are_those_of_when_it_ran(db):

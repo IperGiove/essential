@@ -136,6 +136,7 @@ On such a column `find(order_by="c", limit=10)` sorted the table on the event lo
 - Under `synchronous="FULL"` writes were confirmed with no fsync once another program had
   deleted the `-wal` of the open file. They are refused now, until `close()`, which moves
   into the file what they had written.
+- A Ctrl-C at the first use of a file could crash the process, now and then.
 - The rows of an `insert().returning()` of many, first read after the block, were
   lost.
 - `save_batch(..., max_retries=0)` and `save_each(..., max_retries=0)` saved nothing and
