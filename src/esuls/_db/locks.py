@@ -85,6 +85,8 @@ class _WriteLock(asyncio.Lock):
         self.pending: collections.deque = collections.deque()     # `_WriteQueue`'s
         self.thread = _WriterThread()
         self._writer: _Writer | None = None
+        # Whoever has the lock waits for the file, to BEGIN: nobody uses the connection.
+        self.waits = False
         # Held by the loop while it uses a connection without the lock, to read or for a
         # point write, and by whoever closes them from another thread: the `close()` of
         # another loop, while this one goes on or is stopped. A connection closed in the
@@ -100,6 +102,7 @@ class _WriteLock(asyncio.Lock):
         """The loop's connection for writing, opened if need be. For whoever holds the
         lock, or `mutex` while nobody does."""
         with self.mutex:
+            self.waits = False          # a Ctrl-C may have left it
             if self._writer is None or self._writer.opened.shut:
                 self._let_go()
                 _this_loop().files[self.file] = self.here      # for `close()` to find
@@ -123,23 +126,32 @@ class _WriteLock(asyncio.Lock):
 
     def close_if_shut(self) -> None:
         """From any thread, after another loop has closed the file. Whoever is writing
-        does it at the end (`release`)."""
+        does it at the end (`release`). Not a loop that has stopped as it waited for its
+        turn, perhaps for a checkpoint nobody asked for: it may never run again, and if it
+        does it opens the file anew (`_open_write`)."""
         with self.mutex:
-            # In this order: under the lock a checkpoint's thread may take it away.
-            if (not self.locked() and self._writer is not None
-                    and self._writer.opened.shut):
-                self.close()
+            writer = self._writer
+            if not self.locked():
+                if writer is None:
+                    self._let_go()      # what is left of the turn
+                elif writer.opened.shut:
+                    self.close()
+            elif (self.waits and not self.loop.is_running() and writer is not None
+                    and writer.opened.shut and not _in_transaction(writer.dbapi)):
+                # The turn is the loop's, which may be starting just now.
+                self._writer = None
+                writer.close()
 
     def hand_over(self) -> None:
         """From the thread of a checkpoint, when it is over: the connection goes to
         whoever writes next, or is closed if the file is. The task that has the lock, and
         waits for this thread, gives it back when its loop runs again, which may be never:
         `close()` in another loop would wait for it."""
-        writer, self._writer = self._writer, None
-        # The turn, first: `close()` waits for the writer. It may be coming just now, on
-        # the loop (`_Turn._arrived`). Not for ever: see `free_mutex`.
+        # The turn may be coming just now, on the loop (`_Turn._arrived`). Not for ever: see
+        # `free_mutex`.
         ours = self.mutex.acquire(timeout=1)
-        try:
+        writer, self._writer = self._writer, None
+        try:                            # the turn, first: `close()` waits for the writer
             self._let_go()
         finally:
             if ours:
@@ -298,6 +310,14 @@ async def _begin_immediate(
 
     The caller holds the lock, whose release ends the turn.
     """
+    lock.waits = True
+    try:
+        await _begin_in_turn(lock, dbapi, deadline)
+    finally:
+        lock.waits = False
+
+
+async def _begin_in_turn(lock: _WriteLock, dbapi: sqlite3.Connection, deadline: float) -> None:
     loop = asyncio.get_running_loop()
     turn = lock.turn
     step = 0
@@ -312,7 +332,8 @@ async def _begin_immediate(
             if what is _WAIT or what is _AGAIN:
                 continue
             try:
-                _begin(dbapi)
+                with lock.mutex:        # `close_if_shut`
+                    _begin(dbapi)
             except sqlite3.OperationalError as e:
                 if not _is_sqlite_busy(e) or loop.time() >= deadline:
                     raise
@@ -321,7 +342,8 @@ async def _begin_immediate(
             turn.got_past(what)
             return
         try:
-            _begin(dbapi)
+            with lock.mutex:
+                _begin(dbapi)
             return
         except sqlite3.OperationalError as e:
             if not _is_sqlite_busy(e):
@@ -383,21 +405,21 @@ async def _open_write(
 ) -> tuple[_Writer, _WriterConnection]:
     """Take SQLite's write lock: this loop's writer, with its transaction open. The
     caller holds `lock`. Errors are SQLAlchemy's."""
-    for attempt in range(3):
+    broken = 0
+    while True:
         writer = lock.writer()
         try:
             await _begin_immediate(lock, writer.dbapi, deadline)
             return writer, writer.dbapi
         except sqlite3.Error as e:
-            if (
-                attempt < 2
-                and isinstance(e, sqlite3.ProgrammingError)
-                and _is_stale_connection(e)
-            ):
-                lock.close()
-                continue
+            if isinstance(e, sqlite3.ProgrammingError) and _is_stale_connection(e):
+                # Closed with its file as it waited (`close_if_shut`), or by itself: that
+                # does not go on for ever.
+                broken += not writer.opened.shut
+                if broken < 3:
+                    lock.close()
+                    continue
             raise _wrap_db_error(e, "BEGIN IMMEDIATE", None, writer.dialect) from e
-    raise AssertionError("unreachable")  # pragma: no cover
 
 
 class _TransactionToTakeOver:

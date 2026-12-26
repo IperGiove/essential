@@ -516,6 +516,75 @@ def test_a_child_refuses_a_file_the_program_has_open_with_sqlite3(temp_db, tmp_p
         assert _saved_by_a_child(db) == "saved"
 
 
+@pytest.mark.parametrize("what", ["a checkpoint", "a save"])
+@pytest.mark.parametrize("in_line", [True, False])
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")       # a fork, with threads
+@linux
+def test_close_does_not_wait_for_a_loop_that_stopped_as_it_waited_for_its_turn(
+        temp_db, what, in_line):
+    """30 s, for a program that had nothing under way: the checkpoint was esuls's own. And
+    a child was then refused the file."""
+    db = AsyncDB(temp_db, "items", TestItem)
+    loop, other = asyncio.new_event_loop(), _InAThread()
+    loop.run_until_complete(db.save(TestItem(name="a", value=0), skip_errors=False))
+    if in_line:                         # else it still has the turn, and waits for the file
+        loop.run_until_complete(asyncio.sleep(0.01))
+
+    async def _hold():
+        async with db.transaction():
+            held.set()
+            await asyncio.to_thread(go.wait, 10)
+
+    async def _stop_as_it_waits():
+        if what == "a save":
+            work = db.save(TestItem(name="late", value=0), skip_errors=False)
+        else:
+            work = db_cli._run_checkpoint(db._file)
+        kept.append(asyncio.ensure_future(work))
+        await _until(db._file.here().lock.locked)
+        await asyncio.sleep(0.05)
+        assert (db._file.here().lock.turn.place is not None) == in_line
+    held, go, kept = threading.Event(), threading.Event(), []
+    block = other.start(_hold())
+    assert held.wait(10)
+    loop.run_until_complete(_stop_as_it_waits())
+    go.set()
+    block.result(10)
+    t0 = time.monotonic()
+    other.run(db.close())
+    assert time.monotonic() - t0 < 5
+    assert _saved_by_a_child(db) == "saved"
+    # The loop goes on: what it waited to write is written, on the file opened anew.
+    loop.run_until_complete(asyncio.gather(*kept))
+    assert loop.run_until_complete(db.save(TestItem(name="next", value=0), skip_errors=False))
+    loop.run_until_complete(db.close())
+    other.stop()
+    loop.close()
+    assert not _open_files(temp_db)
+    late = {"late"} if what == "a save" else set()
+    assert _names(temp_db) == {"a", "child", "next"} | late
+
+
+@linux
+def test_a_write_waits_on_however_often_the_file_is_closed_meanwhile(temp_db):
+    """By another loop, each time its own has stopped: after the third it was told "Cannot
+    operate on a closed database"."""
+    db = AsyncDB(temp_db, "items", TestItem)
+    loop = asyncio.new_event_loop()
+    loop.run_until_complete(db.save(TestItem(name="a", value=0), skip_errors=False))
+    with contextlib.closing(sqlite3.connect(temp_db, isolation_level=None)) as another:
+        another.execute("BEGIN IMMEDIATE")
+        late = loop.create_task(db.save(TestItem(name="late", value=0), skip_errors=False))
+        for _ in range(4):
+            loop.run_until_complete(asyncio.sleep(0.15))
+            assert not late.done()
+            asyncio.run(db.close())
+    assert loop.run_until_complete(late)
+    loop.run_until_complete(db.close())
+    loop.close()
+    assert _names(temp_db) == {"a", "late"}
+
+
 async def test_a_ctrl_c_as_a_thread_starts_waits_for_its_work(monkeypatch):
     """The checkpoint's went on, on a connection that its task had given back."""
     real, over = db_cli._OwnThread.start, []
