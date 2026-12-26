@@ -41,7 +41,6 @@ async def _with_retry(
     retry_status_codes: Optional[Collection[int]] = None,
     retry_post: bool = False,
     is_final: Optional[Callable[[Response], bool]] = None,
-    is_valid: Optional[Callable[[Response], bool]] = None,
 ) -> Optional[Response]:
     """Call `send` until it gives a good answer, at most `max_attempt` times.
 
@@ -50,7 +49,7 @@ async def _with_retry(
 
     - Repeated: `errors`, except the `permanent_errors`; the statuses in
       `_RETRY_STATUS_CODES` and in `retry_status_codes`, except those in
-      `no_retry_status_codes`; a 2xx that `is_valid` refuses.
+      `no_retry_status_codes`.
     - Not repeated: any other status, and a failure that `is_final` recognizes.
     - POST and PATCH are sent once, whatever happens, unless `retry_post`.
     - Between attempts it sleeps `exception_sleep`; on 429 that doubles each
@@ -78,23 +77,19 @@ async def _with_retry(
             if response is None:
                 return None
             if response.status_code in _SUCCESS_STATUS_RANGE:
-                if is_valid is None or is_valid(response):
-                    return response
-                if last:
-                    return None
-            else:
-                logger.debug(
-                    f"Request: {response.status_code}\n"
-                    f"Attempt {attempt + 1}/{max_attempt}\n"
-                    f"Url: {url}\n"
-                    f"Response: {response.text[:1000]}"
-                )
-                if (last or response.status_code not in repeated
-                        or (is_final is not None and is_final(response))):
-                    return response if force_response else None
-                if response.status_code == 429:
-                    delay = min(120.0, exception_sleep * (2 ** attempt))
-                    logger.debug(f"Rate limited (429), backing off for {delay:.1f}s")
+                return response
+            logger.debug(
+                f"Request: {response.status_code}\n"
+                f"Attempt {attempt + 1}/{max_attempt}\n"
+                f"Url: {url}\n"
+                f"Response: {response.text[:1000]}"
+            )
+            if (last or response.status_code not in repeated
+                    or (is_final is not None and is_final(response))):
+                return response if force_response else None
+            if response.status_code == 429:
+                delay = min(120.0, exception_sleep * (2 ** attempt))
+                logger.debug(f"Rate limited (429), backing off for {delay:.1f}s")
 
         await asyncio.sleep(_apply_jitter(delay, jitter))
 

@@ -422,8 +422,8 @@ asyncio.run(example1())
 - `no_retry_status_codes` - Statuses not to retry
 - `retry_post` - Retry POST and PATCH too (default: False). They are sent once, as they could act twice; pass True for a search or a query
 - `force_response` - Return response even on error (default: False)
-- `json_response` - Validate JSON response (default: False)
-- `json_response_check` - Check for key in JSON response
+- `json_response` - Validate JSON response (default: False). A 2xx with another body gives None, without retrying
+- `json_response_check` - Check for key in JSON response, in the same way
 - `skip_response` - Skip if text contains pattern(s)
 - `exception_sleep` - Delay between retries in seconds (default: 10); on 429 it doubles each time, up to 120
 - `add_user_agent` - Add random User-Agent header (default: False)

@@ -9,6 +9,8 @@ from ._response import Response, _missing
 from ._retry import _with_retry
 from ._state import _req_loop_state
 
+_REDIRECT_STATUS_RANGE = range(300, 400)
+
 
 async def _get_playwright_browser():
     """Get or create cached Playwright Chromium browser for the current loop.
@@ -110,6 +112,20 @@ async def _reset_playwright_browser() -> None:
             pass
 
 
+async def _wait_network_idle(page, wait_seconds: float) -> None:
+    """Wait for network activity to settle (more robust than a fixed sleep for
+    SPAs). Bounded by `wait_seconds` so pages with endless background traffic
+    don't hang forever."""
+    if wait_seconds <= 0:
+        return
+    try:
+        await page.wait_for_load_state("networkidle", timeout=int(wait_seconds * 1000))
+    except Exception as wait_err:
+        # Most likely a Playwright TimeoutError: page kept making requests
+        # beyond wait_seconds. Proceed with whatever has rendered so far.
+        logger.debug(f"networkidle wait expired, proceeding: {wait_err}")
+
+
 async def make_request_playwright(
     url: str,
     timeout_request: int = 15,
@@ -137,9 +153,11 @@ async def make_request_playwright(
     (analytics, polling, websockets) are cut off at `wait_seconds`
     and we proceed with the partial render.
 
-    Retried: errors, 408, 429, 5xx, `retry_status_codes`, and 3xx: a browser
-    follows redirects, so a 3xx left at the end is a cookie challenge that had
-    no time to load the real page.
+    A browser follows redirects, so a page left on a 3xx is a cookie challenge
+    still running: it has up to `timeout_request` more to load the real page.
+
+    Retried like the other clients: errors, 408, 429, 5xx and
+    `retry_status_codes`.
     """
     # set_default_timeout() below governs only Playwright actions issued
     # AFTER it; it never covers browser.new_page(), stealth_async(), or
@@ -148,14 +166,15 @@ async def make_request_playwright(
     # with no bound, deadlocking every caller that shares the browser. Wrap
     # each attempt's whole page lifecycle in one hard wall-clock budget so a
     # single bad site can never hang the process. The budget comfortably
-    # exceeds the sum of the inner per-action timeouts (goto + networkidle +
-    # content), so it only trips on a genuine hang, not a merely slow page.
+    # exceeds the sum of the inner timeouts (goto and challenge, networkidle
+    # after each, content), so it only trips on a genuine hang, not a merely
+    # slow page.
     try:
         from playwright_stealth import stealth_async
     except ImportError:
         raise _missing("playwright_stealth", "scraping")
 
-    attempt_budget = 2 * timeout_request + wait_seconds + 15
+    attempt_budget = 2 * (timeout_request + wait_seconds) + 15
 
     async def send() -> Response:
         page = None
@@ -175,6 +194,7 @@ async def make_request_playwright(
                 # navigation response to report the status/headers of the
                 # document actually rendered.
                 final_doc: dict = {"resp": None}
+                real_page = asyncio.Event()
 
                 def _track_main_doc(r):
                     try:
@@ -185,27 +205,30 @@ async def make_request_playwright(
                         # Frame/request may already be torn down mid-event.
                         pass
 
+                def _track_dom_ready(_):
+                    doc = final_doc["resp"]
+                    if doc is not None and doc.status not in _REDIRECT_STATUS_RANGE:
+                        real_page.set()
+
                 page.on("response", _track_main_doc)
+                page.on("domcontentloaded", _track_dom_ready)
 
                 resp = await page.goto(url, wait_until="domcontentloaded")
-                # Wait for network activity to settle (more robust than a fixed
-                # sleep for SPAs). Bounded by `wait_seconds` so pages with
-                # endless background traffic don't hang forever.
-                if wait_seconds > 0:
-                    try:
-                        await page.wait_for_load_state(
-                            "networkidle",
-                            timeout=int(wait_seconds * 1000),
-                        )
-                    except Exception as wait_err:
-                        # Most likely a Playwright TimeoutError: page kept
-                        # making requests beyond wait_seconds. Proceed with
-                        # whatever has rendered so far.
-                        logger.debug(
-                            f"networkidle wait expired, proceeding: {wait_err}"
-                        )
-
+                await _wait_network_idle(page, wait_seconds)
                 doc_resp = final_doc["resp"] or resp
+
+                if doc_resp and doc_resp.status in _REDIRECT_STATUS_RANGE:
+                    # The challenge has not reloaded yet. A new attempt would
+                    # start it from the beginning, without its cookie: wait.
+                    try:
+                        async with asyncio.timeout(timeout_request):
+                            await real_page.wait()
+                    except TimeoutError:
+                        logger.debug(f"still {doc_resp.status} after {timeout_request}s - {url}")
+                    else:
+                        await _wait_network_idle(page, wait_seconds)
+                        doc_resp = final_doc["resp"]
+
                 page_source = await page.content()
                 final_url = page.url
                 status_code = doc_resp.status if doc_resp else 200
@@ -254,5 +277,5 @@ async def make_request_playwright(
         jitter=jitter,
         force_response=force_response,
         no_retry_status_codes=no_retry_status_codes,
-        retry_status_codes=[*range(300, 400), *(retry_status_codes or ())],
+        retry_status_codes=retry_status_codes,
     )

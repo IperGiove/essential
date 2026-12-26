@@ -149,14 +149,22 @@ async def test_a_redirect_not_followed_is_asked_once(server, client):
     assert len(server.seen) == 1
 
 
+@pytest.mark.parametrize("body", [b"<html>", b'{"error": 1}'])
 @pytest.mark.parametrize("client", [make_request, _async_request])
-async def test_a_body_that_is_not_the_json_expected(server, client):
-    options = {"json_response": True, "json_response_check": "data", "max_attempt": 3, "exception_sleep": 0}
+async def test_a_body_that_is_not_the_json_expected_is_asked_once(server, client, body):
+    options = {"json_response": True, "json_response_check": "data", "exception_sleep": 0}
+    server.body = body
     assert await client(server.url, **options) is None
-    assert len(server.seen) == 3
+    assert len(server.seen) == 1
+    # A failure before it is retried as always.
     server.seen.clear()
-    assert await client(server.url, method="POST", **options) is None
-    assert server.seen == ["POST"]
+    server.answers, server.body = [500, 200], b'{"data": 1}'
+    assert (await client(server.url, **options)).json() == {"data": 1}
+    assert len(server.seen) == 2
+    # The body of a failure is not looked at.
+    server.seen.clear()
+    server.answers, server.body = [404], body
+    assert (await client(server.url, force_response=True, **options)).status_code == 404
 
 
 @pytest.mark.parametrize("client", [make_request, _async_request])
@@ -212,11 +220,37 @@ async def test_playwright_follows_the_same_rule():
     assert (response.status_code, pages) == (200, 2)
 
 
-async def test_playwright_retries_a_challenge_left_halfway():
-    """A 3xx is what a cookie challenge leaves when the page had no time to
-    reload: not the answer of the site."""
-    response, pages = await _render([307, 200])
-    assert (response.status_code, pages) == (200, 2)
+async def test_playwright_waits_for_the_page_behind_a_challenge():
+    """The first answer is a 307 whose script sets a cookie and reloads. A new
+    attempt would start it again, without the cookie."""
+    page = MagicMock(url="https://example.com", close=AsyncMock(), wait_for_load_state=AsyncMock())
+    page.content = AsyncMock(return_value="<html>real</html>")
+    handlers = {}
+    page.on = lambda event, handler: handlers.__setitem__(event, handler)
+
+    def answer(status):
+        response = MagicMock(status=status, headers={}, frame=page.main_frame)
+        handlers["response"](response)
+        handlers["domcontentloaded"](page)
+        return response
+
+    async def goto(*_, **__):
+        asyncio.get_running_loop().call_later(0.05, answer, 200)
+        return answer(307)
+
+    page.goto = goto
+    browser = MagicMock(new_page=AsyncMock(return_value=page))
+    with (patch("esuls.request_cli._playwright._get_playwright_browser", return_value=browser),
+          patch("playwright_stealth.stealth_async", AsyncMock())):
+        response = await make_request_playwright("https://example.com", timeout_request=5)
+    assert (response.status_code, response.text) == (200, "<html>real</html>")
+    browser.new_page.assert_awaited_once()
+
+
+async def test_playwright_does_not_repeat_a_challenge_that_never_ends():
+    assert await _render([307], timeout_request=0.05) == (None, 1)
+    response, pages = await _render([307], timeout_request=0.05, force_response=True)
+    assert (response.status_code, pages) == (307, 1)
 
 
 async def test_playwright_restarts_a_browser_that_hangs():

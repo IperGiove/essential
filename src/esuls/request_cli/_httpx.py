@@ -12,6 +12,7 @@ import httpx
 
 from ._response import (
     _DEFAULT_MAX_BODY_BYTES,
+    _SUCCESS_STATUS_RANGE,
     FileData,
     Headers,
     HttpMethod,
@@ -247,8 +248,8 @@ async def _run_with_retry(
       (string or list of strings) is not repeated.
     - `json_response=True` requires a JSON-parsable body; if
       `json_response_check` is set, that key must be present in the
-      decoded body. A 2xx without it is repeated, and in the end gives None,
-      `force_response` or not.
+      decoded body. A 2xx without it gives None, `force_response` or not,
+      and is not repeated: the server has answered.
     - `max_body_bytes` caps the response body. A Content-Length header
       that already exceeds the cap aborts the download before reading
       any body bytes; otherwise the body is streamed and aborted as
@@ -268,7 +269,7 @@ async def _run_with_retry(
             return False
         return not json_response_check or json_response_check in data
 
-    return await _with_retry(
+    response = await _with_retry(
         lambda: _stream_with_body_cap(client, method, url, request_kwargs, max_body_bytes),
         method=method,
         url=url,
@@ -282,8 +283,13 @@ async def _run_with_retry(
         retry_status_codes=retry_status_codes,
         retry_post=retry_post,
         is_final=has_skip_pattern,
-        is_valid=is_expected_json if json_response else None,
     )
+    if (json_response and response is not None
+            and response.status_code in _SUCCESS_STATUS_RANGE
+            and not is_expected_json(response)):
+        logger.debug(f"Not the JSON expected - {url}\nResponse: {response.text[:1000]}")
+        return None
+    return response
 
 
 def _build_request_kwargs(
