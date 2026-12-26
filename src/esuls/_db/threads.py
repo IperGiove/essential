@@ -49,23 +49,61 @@ async def _a_step() -> None:
     it, the write went behind those that other tasks began meanwhile, or in the savepoint
     of one.
 
-    A cancellation that comes in it is for what the task does next (`_cancel_due`): the
-    write is done, and told cancelled it was in the file all the same."""
+    A cancellation that comes in it is put off: the write is done, and told cancelled it
+    was in the file all the same. A task that ends with the write has done what it had to;
+    one that goes on is stopped at its next write in a block or at the COMMIT
+    (`_stopped_here`), or where it waits (`_cancel_again`)."""
     _yielded.t = monotonic()
+    task = asyncio.current_task()
+    assert task is not None
+    before = task.cancelling()
     try:
         await asyncio.sleep(0)
     except asyncio.CancelledError as e:
-        task = asyncio.current_task()
-        assert task is not None
-        task.uncancel()
-        task.cancel(*e.args)
+        put_off = _yielded.put_off
+        for ended in [t for t in put_off if t.done()]:      # their loop has closed
+            del put_off[ended]
+        put_off[task] = before, task.cancelling(), e.args
+        asyncio.get_running_loop().call_soon(_cancel_again, task)
+
+
+def _of_a_scope(args: tuple) -> bool:
+    """Of an anyio scope, which cancels again by itself, but for what is shielded."""
+    return bool(args) and str(args[0]).startswith(
+        ("Cancelled via cancel scope", "Cancelled by cancel scope"))
+
+
+def _cancel_again(task: asyncio.Task) -> None:
+    before, asked, args = _yielded.put_off.pop(task, (0, 0, ()))
+    # Not if who cancelled took it back meanwhile, as a timeout does when it is left; nor
+    # beside a newer one, which is on its way.
+    if before < task.cancelling() <= asked and not _of_a_scope(args):
+        task.cancel(*args)
+        task.uncancel()                 # asked for once
 
 
 def _cancel_due() -> bool:
-    """Whether the task's next `await` that waits raises a cancellation. The writes of a
-    block do not wait: put off by `_a_step`, it would be so for ever."""
+    """Whether a cancellation of this task was put off, and stands."""
+    if not _yielded.put_off:
+        return False
     task = asyncio.current_task()
-    return task is not None and task._must_cancel       # type: ignore[attr-defined]
+    if task not in _yielded.put_off:
+        return False
+    return task.cancelling() > _yielded.put_off[task][0]
+
+
+def _stopped_here() -> None:
+    """Raise it (`_cancel_due`). Now: in a step of the loop another could come, and what
+    goes out be neither's."""
+    task = asyncio.current_task()
+    assert task is not None
+    args = _yielded.put_off[task][2]
+    if _of_a_scope(args):
+        import anyio
+        if anyio.current_effective_deadline() > float("-inf"):
+            return                      # shielded from it here
+    del _yielded.put_off[task]
+    raise asyncio.CancelledError(*args)
 
 
 # How long inline work may keep the event loop before giving it a step
@@ -78,6 +116,11 @@ class _YieldClock(threading.local):
     process let a loop in another thread reset it: this one then stopped
     yielding, 140 ms stalls."""
     t = 0.0
+
+    def __init__(self) -> None:         # in each thread
+        # The cancellations that `_a_step` has put off: the task's `cancelling()` before
+        # and after, and the exception's `args`.
+        self.put_off: dict[asyncio.Task, tuple[int, int, tuple]] = {}
 
 
 _yielded = _YieldClock()

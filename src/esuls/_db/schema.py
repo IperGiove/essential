@@ -25,7 +25,7 @@ from .old_json import _OLD_JSON, _aliases_of, _has_old_json_list, _list_old_json
 from .state import _db_state_guard, _migrating
 from .stored import _StoredValues
 from .tables import _unclash_index_names
-from .threads import _cancel_due, _own_thread_to_the_end
+from .threads import _cancel_due, _own_thread_to_the_end, _stopped_here
 
 
 class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
@@ -372,7 +372,7 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
         return self._ensure_schema_initialized(conn)
 
     async def _stopped_before(self, conn: ConnLike) -> None:
-        await asyncio.sleep(0)          # raises it
+        _stopped_here()
         await self._ensure_schema_initialized(conn)
 
     def _check_same_file(self, conn: ConnLike) -> None:

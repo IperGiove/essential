@@ -16,7 +16,7 @@ from .fsync import _commits_off_loop, _ticket_after_commit, _timed, _until_durab
 from .lifecycle import _Lifecycle
 from .locks import _open_transaction, _open_write, _refuse_to_wait_for_itself
 from .models import SchemaType
-from .threads import _INLINE_LIMIT, _cancel_due
+from .threads import _INLINE_LIMIT, _cancel_due, _stopped_here
 
 
 class _Transactions(_Lifecycle[SchemaType]):
@@ -161,7 +161,7 @@ class _WriteBlock(contextlib.AbstractAsyncContextManager[_AwaitableConn]):
         to the WAL, 60 ms for 50,000 rows on the loop."""
         conn, file = self.conn, self.db._file
         if _cancel_due():
-            await asyncio.sleep(0)      # raises it: in a thread, the COMMIT would go on
+            _stopped_here()       # in its thread, the COMMIT would go on
         await conn.end()
         if (conn.writer.durable or conn.changes > _INLINE_LIMIT
                 or _commits_off_loop(file)):

@@ -1627,6 +1627,75 @@ async def test_a_cancellation_put_off_by_the_last_write_comes_before_the_commit(
     await db.close()
 
 
+async def _save_as_it_is_cancelled(db, conn, id):
+    """A write of a block, with a `cancel()` in the step that the loop has after it."""
+    await asyncio.sleep(0.012)                  # the loop is due one
+    asyncio.get_running_loop().call_soon(asyncio.current_task().cancel)
+    return await db.save(_Row(id=id), conn=conn)
+
+
+async def test_a_task_that_ends_with_its_write_in_a_block_is_not_told_cancelled(db):
+    """`t = create_task(db.save(...)); t.cancel()`: the row was in the file."""
+    async with db.transaction() as conn:
+        task = asyncio.create_task(_save_as_it_is_cancelled(db, conn, "1"))
+        assert await task
+    assert await db.count() == 1
+
+
+async def test_a_cancellation_put_off_by_a_write_in_a_block_comes_where_the_task_waits(db):
+    async with db.transaction() as conn:
+        assert await _save_as_it_is_cancelled(db, conn, "1")
+        with pytest.raises(asyncio.CancelledError):
+            async with asyncio.timeout(5):
+                await asyncio.Event().wait()
+        assert asyncio.current_task().uncancel() == 0       # one
+        await db.save(_Row(id="2"), conn=conn)
+        await asyncio.sleep(0.001)                          # and not again
+    assert await db.count() == 2
+
+
+@pytest.mark.parametrize("kind", ["timeout", "scope"])
+async def test_a_timeout_left_with_the_write_done_cancels_nothing_after_it(db, kind):
+    """In a task cancelled before, that went on: its COMMIT was, and the block undone."""
+    anyio = pytest.importorskip("anyio")
+
+    async def _block():
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.Event().wait()
+        async with db.transaction() as conn:
+            await asyncio.sleep(0.012)
+            if kind == "timeout":
+                async with asyncio.timeout(0):
+                    await db.save(_Row(id="1"), conn=conn)
+            else:
+                with anyio.CancelScope() as scope:
+                    asyncio.get_running_loop().call_soon(scope.cancel)
+                    await db.save(_Row(id="1"), conn=conn)
+                    assert scope.cancel_called
+            await db.save(_Row(id="2"), conn=conn)
+        await asyncio.sleep(0.001)
+        return asyncio.current_task().cancelling()
+    task = asyncio.create_task(_block())
+    await asyncio.sleep(0)
+    task.cancel()
+    assert await task == 1
+    assert await db.count() == 2
+
+
+@pytest.mark.parametrize("shield", [True, False])
+async def test_what_a_scope_shields_is_written_after_a_cancellation_put_off(db, shield):
+    anyio = pytest.importorskip("anyio")
+    async with db.transaction() as conn:
+        await asyncio.sleep(0.012)
+        with anyio.CancelScope() as scope:
+            asyncio.get_running_loop().call_soon(scope.cancel)
+            await db.save(_Row(id="1"), conn=conn)
+            assert scope.cancel_called
+            with anyio.CancelScope(shield=shield):
+                await db.save(_Row(id="clean-up"), conn=conn)
+    assert await db.count() == 1 + shield
+
+
 async def test_a_close_that_is_cancelled_leaves_nothing_of_the_file(tmp_path, monkeypatch):
     from esuls._db.files import _kept
     db = await _save(tmp_path / "a.db", 1)
