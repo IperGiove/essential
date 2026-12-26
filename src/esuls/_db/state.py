@@ -5,10 +5,11 @@ import contextlib
 import contextvars
 import functools
 import os
-import threading
 import weakref
 from collections.abc import AsyncGenerator, Callable
 from typing import TYPE_CHECKING
+
+from .threads import _Guard
 
 if TYPE_CHECKING:
     from .files import _File, _InLoop
@@ -30,7 +31,7 @@ if TYPE_CHECKING:
 # Taken after a loop's `_WriteLock.mutex`, never before it. Reentrant: `close()` closes
 # under it the writers nobody uses (`_Writer.close`), and the garbage collector may run
 # any clean-up there.
-_db_state_guard = threading.RLock()
+_db_state_guard = _Guard()
 
 
 class _Loop:

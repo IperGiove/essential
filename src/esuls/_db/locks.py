@@ -5,7 +5,6 @@ import collections
 import contextlib
 import contextvars
 import sqlite3
-import threading
 from collections.abc import Callable
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Literal
@@ -24,7 +23,7 @@ from .connections import (
 from .errors import _in_transaction, _is_sqlite_busy, _is_stale_connection, _wrap_db_error
 from .fsync import _timed_fsync
 from .state import _forget_closed_loops, _migrating, _this_loop
-from .threads import _own_thread_to_the_end, _WriterThread
+from .threads import _Guard, _own_thread_to_the_end, _WriterThread
 from .turns import _AGAIN, _WAIT, _Turn
 
 if TYPE_CHECKING:
@@ -93,7 +92,7 @@ class _WriteLock(asyncio.Lock):
         # another loop, while this one goes on or is stopped. A connection closed in the
         # middle of a statement crashes the process. Reentrant: `settle()` is called
         # under it.
-        self.mutex = threading.RLock()
+        self.mutex = _Guard()
 
     @property
     def connected(self) -> bool:
@@ -157,7 +156,7 @@ class _WriteLock(asyncio.Lock):
         `close()` in another loop would wait for it."""
         # The turn may be coming just now, on the loop (`_Turn._arrived`). Not for ever: see
         # `free_mutex`.
-        ours = self.mutex.acquire(timeout=1)
+        ours = self.mutex.within(1)
         writer, self._writer = self._writer, None
         try:                            # the turn, first: `close()` waits for the writer
             self._let_go()
@@ -170,10 +169,10 @@ class _WriteLock(asyncio.Lock):
     def free_mutex(self) -> None:
         """Of a loop that has ended: a Ctrl-C may have left it held (`close_if_shut` of
         `_InLoop`), and nobody but who closes the connections takes it any more."""
-        if self.mutex.acquire(timeout=1):
+        if self.mutex.within(1):
             self.mutex.release()
         else:
-            self.mutex = threading.RLock()
+            self.mutex = _Guard()
 
     def leave_to_the_next(self) -> None:
         """The loop has ended, or is about to, with nobody writing."""

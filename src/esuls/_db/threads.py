@@ -2,6 +2,7 @@
 that may take long, waiting for either to the end, and the steps given to the loop
 by long runs of inline calls.
 """
+import _thread
 import asyncio
 import concurrent.futures
 import contextlib
@@ -15,6 +16,35 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from .block import _TransactionConn
+
+
+class _Guard(_thread.RLock):            # type: ignore[misc]    # it can be
+    """A reentrant lock that a Ctrl-C does not leave held.
+
+    Python looks for signals between the `__enter__` of an RLock and the `with` that gives it
+    back. KeyboardInterrupt raised there left it to a thread that had gone on, and the
+    others waited for it for ever: the next `close()`, or the end of the process.
+    """
+    __slots__ = ()
+
+    # Whoever has the lock already does not wait for it: interrupted here, it has taken it
+    # once more.
+    def __enter__(self) -> bool:            # type: ignore[override]
+        try:
+            return self.acquire()
+        except BaseException:
+            if self._is_owned():            # type: ignore[attr-defined]
+                self.release()
+            raise
+
+    def within(self, timeout: float) -> bool:
+        """`acquire()`, for so long."""
+        try:
+            return self.acquire(True, timeout)
+        except BaseException:
+            if self._is_owned():            # type: ignore[attr-defined]
+                self.release()
+            raise
 
 
 async def _a_step(conn: _TransactionConn | None = None) -> None:
@@ -103,7 +133,7 @@ class _WriterThread:
     def __init__(self, name: str = "esuls-writer") -> None:
         self._name = name
         self._jobs: queue.SimpleQueue = queue.SimpleQueue()
-        self._guard = threading.Lock()
+        self._guard = _Guard()
         self._thread: threading.Thread | None = None
 
     def submit(self, fn: Callable[[], Any]) -> asyncio.Future:

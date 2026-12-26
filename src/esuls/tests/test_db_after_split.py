@@ -5,6 +5,8 @@ import contextlib
 import errno
 import inspect
 import os
+import re
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -13,6 +15,7 @@ import time
 import typing
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, make_dataclass
+from pathlib import Path
 
 import pytest
 import sqlalchemy.exc as sa_exc
@@ -835,3 +838,55 @@ async def test_a_table_with_a_generated_column_can_be_read(tmp_path):
         conn.execute("INSERT INTO rows (id, a) VALUES (1, 5)")
     async with AsyncDB(path, "rows", Row) as db:
         assert await db.find(b=10) == [Row(1, 5, 10)]
+
+
+# ─── a lock a Ctrl-C leaves held ─────────────────────────────────────────
+
+def _held_by_this_thread(lock) -> bool:
+    got = []
+
+    def _try():
+        got.append(lock.acquire(blocking=False))
+        if got[0]:
+            lock.release()
+    thread = threading.Thread(target=_try)
+    thread.start()
+    thread.join()
+    return not got[0]
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_a_ctrl_c_as_a_lock_is_taken_does_not_leave_it_held(nested):
+    """It did, more than once in two of these: what waited for the lock next, in another
+    thread, waited for ever."""
+    from esuls._db.threads import _Guard
+
+    def _interrupt(*_):
+        raise KeyboardInterrupt
+
+    def _use(lock):
+        with lock:
+            if nested:
+                with lock:
+                    pass
+    was = signal.signal(signal.SIGALRM, _interrupt)
+    held = 0
+    try:
+        for n in range(400):
+            lock = _Guard()
+            try:
+                signal.setitimer(signal.ITIMER_REAL, 2e-5 + n % 20 * 1e-5)
+                while True:
+                    _use(lock)
+            except KeyboardInterrupt:
+                held += _held_by_this_thread(lock)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, was)
+    assert held == 0
+
+
+def test_every_lock_is_one_a_ctrl_c_does_not_leave_held():
+    parts = Path(db_cli.__file__).parent / "_db"
+    assert [p.name for p in parts.glob("*.py")
+            if re.search(r"threading\.R?Lock\(|with [\w.]*fewer_writers", p.read_text())] == []

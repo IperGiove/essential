@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
-from .threads import _wake
+from .threads import _Guard, _wake
 
 if TYPE_CHECKING:
     from .files import _File
@@ -137,7 +137,7 @@ if _TURNS:
 # would keep the turn of a parent that died taken. The lock is reentrant: the garbage
 # collector may close one (`_Turn._close`) in a thread that is opening another.
 _turn_fds: set[int] = set()
-_turn_fds_guard = threading.RLock()
+_turn_fds_guard = _Guard()
 
 
 def _open_turn_fd(path: str) -> int | None:
@@ -180,7 +180,7 @@ class _Place:
         self.fd: int | None = fd
         # Reentrant, as `_turn_fds_guard`: the task waiting here may be destroyed by the
         # garbage collector in the place's own thread, and `drop()` it.
-        self.mutex = threading.RLock()
+        self.mutex = _Guard()
         self.answered = threading.Event()
         self.has_next = self.got = self.dropped = False
         self.over = False               # the thread has nothing left to do

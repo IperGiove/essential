@@ -6,14 +6,13 @@ import errno
 import functools
 import math
 import os
-import threading
 from collections.abc import Callable, Coroutine
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 import sqlalchemy.exc as sa_exc
 
-from .threads import _YIELD_EVERY, _WriterThread
+from .threads import _YIELD_EVERY, _Guard, _WriterThread
 
 if TYPE_CHECKING:
     from .connections import _Writer
@@ -57,7 +56,7 @@ class _WalFd:
     def __init__(self) -> None:
         self.fd: int | None = None
         self.ino: tuple | None = None
-        self.guard = threading.Lock()
+        self.guard = _Guard()
         self.begun = 0                  # fsyncs, in any event loop
         self.closed = False             # by `close()`: nobody would close it again
         # The error of an fsync that failed. The kernel tells it once: not to the event

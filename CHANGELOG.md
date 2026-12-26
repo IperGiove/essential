@@ -140,6 +140,9 @@ On such a column `find(order_by="c", limit=10)` sorted the table on the event lo
   deleted the `-wal` of the open file. They are refused now, until `close()`, which moves
   into the file what they had written.
 - A Ctrl-C at the first use of a file could crash the process, now and then.
+- **After a Ctrl-C, another event loop could wait for ever**, in a write or in `close()`: if
+  it came as a lock was being taken, nobody gave that back. Not with `asyncio.run()`, unless
+  pressed twice. 1 of 450 interrupts at random instants, none of 1,050 now.
 - The rows of an `insert().returning()` of many, first read after the block, were
   lost.
 - `save_batch(..., max_retries=0)` and `save_each(..., max_retries=0)` saved nothing and

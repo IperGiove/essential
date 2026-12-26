@@ -21,7 +21,7 @@ from .connections import _WRITE_LOCK_TIMEOUT
 from .fsync import _FsyncRounds, _WalFd
 from .locks import _WriteLock
 from .state import _db_state_guard, _forget_closed_loops, _loops, _this_loop
-from .threads import _start_thread, _wait_for_threads_of
+from .threads import _Guard, _start_thread, _wait_for_threads_of
 from .writes import _WriteQueue
 
 if TYPE_CHECKING:
@@ -139,7 +139,7 @@ class _InLoop:
         using a connection. One that has stopped is not: a Ctrl-C came just as it took
         the mutex, before the `with` that gives it back, and it is held for good."""
         mutex = self.lock.mutex         # `free_mutex` may change it
-        if not mutex.acquire(timeout=0.1):
+        if not mutex.within(0.1):
             return not self.lock.loop.is_running()
         try:
             self.drop_read_conn_if_shut()
@@ -173,7 +173,7 @@ class _InLoop:
 class _HotRead(NamedTuple):
     """The connection of a loop's short reads, as an `AsyncDB` keeps it at hand."""
     loop: weakref.ref[asyncio.AbstractEventLoop]    # weak: an ended loop must go
-    mutex: threading.RLock
+    mutex: _Guard
     conn: Connection
     dbapi: sqlite3.Connection
 
@@ -240,7 +240,7 @@ class _File:
             for there in others:
                 if there is not None and not there.close_if_shut():
                     busy = True
-            with was.fewer_writers:
+            with _db_state_guard:           # that of `fewer_writers`
                 if was.writers.issubset(was.spare) and not busy:
                     break
                 # A loop closed or stopped in the middle of a write wakes nobody.
