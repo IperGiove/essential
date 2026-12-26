@@ -254,20 +254,21 @@ def _place_given_up(
     file: _File, gen: _Generation, loop: asyncio.AbstractEventLoop,
     arrived: Callable[[_Place], None],
 ) -> _Place | None:
-    if not file.given_up:
-        return None
-    with _turn_fds_guard:
-        places, file.given_up = file.given_up, []
-    found = None
-    kept = []
-    for place in places:
-        if found is None and place.gen is gen and place.take_over(loop, arrived):
+    found, kept = None, []
+    while found is None and file.given_up:
+        # One at a time: a loop that found the list empty meanwhile started a thread more.
+        with _turn_fds_guard:
+            place = file.given_up.pop() if file.given_up else None
+        if place is None:
+            break
+        if place.gen is gen and place.take_over(loop, arrived):
             found = place
-        elif place.fd is not None:
+        else:
             kept.append(place)
-    kept = [place for place in kept if place.fd is not None]
-    with _turn_fds_guard:
-        file.given_up += kept
+    if kept:
+        kept = [place for place in kept if place.fd is not None]
+        with _turn_fds_guard:
+            file.given_up += kept
     return found
 
 

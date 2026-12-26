@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 import typing
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, make_dataclass
@@ -24,7 +25,7 @@ import sqlalchemy.exc as sa_exc
 from sqlalchemy import text
 
 import esuls.db_cli as db_cli
-from esuls._db import checkpoints, lifecycle, threads
+from esuls._db import checkpoints, lifecycle, threads, turns
 from esuls.db_cli import AsyncDB, IdModel
 
 
@@ -1544,6 +1545,26 @@ async def test_a_close_that_is_cancelled_leaves_nothing_of_the_file(tmp_path, mo
     assert file not in _kept and len(_kept) == before - 1
     assert file.fsync_failed is None                # the WAL is in the file
     assert file not in db_cli._this_loop().files
+
+
+def test_two_loops_find_a_place_given_up_each():
+    """Looking for one, a loop took the whole list: another that looked meanwhile found it
+    empty, and started a thread more for each write that gave up under load."""
+    class _Place:
+        gen, fd = "gen", 1
+
+        def take_over(self, loop, arrived):
+            if not others:              # the other loop looks while this one is at it
+                others.append(None)
+                others[0] = turns._place_given_up(file, "gen", loop, arrived)
+            return True
+
+    others: list = []
+    first, second = _Place(), _Place()
+    file = types.SimpleNamespace(given_up=[first, second])
+    found = turns._place_given_up(file, "gen", None, None)
+    assert {id(found), id(others[0])} == {id(first), id(second)}
+    assert file.given_up == []
 
 
 def test_writes_that_give_up_do_not_leave_a_thread_each(tmp_path):
