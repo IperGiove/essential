@@ -3,7 +3,7 @@ import threading
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from esuls.probe import ProbeOptions, run_full_probe
+from esuls.probe import ProbeOptions, check_auth, run_full_probe
 
 
 @contextmanager
@@ -90,3 +90,32 @@ async def test_full_ratelimit_and_auth_open_their_own_connections():
     assert headers_ & cors
     assert not ratelimit & (headers_ | cors | methods)
     assert not auth & (headers_ | cors | ratelimit | methods)
+
+
+# ── a target that never answers ───────────────────────────────────────────
+
+def hang_up(h):
+    h.close_connection = True                   # no response at all
+
+
+async def test_auth_gives_up_on_a_target_that_never_answers():
+    with serving(hang_up) as (url, seen):
+        rep = await check_auth(url)
+    assert len(seen) == 3
+    assert rep.findings == []
+    assert rep.errors and "auth: target unreachable" in rep.errors[0]
+
+
+async def test_auth_goes_on_when_only_the_first_attempts_fail():
+    count = []
+
+    def handle(h):
+        count.append(1)
+        if len(count) <= 2:
+            return hang_up(h)
+        reply(h, 401, b"wrong credentials")
+
+    with serving(handle) as (url, seen):
+        rep = await check_auth(url, max_attempts=8)
+    assert rep.stats["auth"]["requests"] == 8
+    assert [f.title for f in rep.findings][0].startswith("No login lockout")
