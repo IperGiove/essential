@@ -5,9 +5,10 @@ import contextlib
 import contextvars
 import functools
 import os
+import sqlite3
 import weakref
 from collections.abc import AsyncGenerator, Callable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .threads import _Guard
 
@@ -123,6 +124,25 @@ def _forget(loop: asyncio.AbstractEventLoop) -> None:
 # The files the parent had open when this process was forked from it, as (device, inode):
 # so SQLite knows them too, whatever the path.
 _open_in_the_parent: set[tuple[int, int]] = set()
+
+
+class _ReaderConnection(sqlite3.Connection):
+    """A connection that reads: in a forked child it is not closed, not even by SQLAlchemy.
+    A `stream()` or a read given up has one of its own after `close()`, and nothing else
+    refers to it."""
+    __slots__ = ("inherited", "__weakref__")
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.inherited = False
+        _readers.add(self)
+
+    def close(self) -> None:
+        if not self.inherited:
+            super().close()
+
+
+_readers: weakref.WeakSet[_ReaderConnection] = weakref.WeakSet()
 
 
 class _SQLiteHere:

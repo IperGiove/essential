@@ -19,7 +19,7 @@ from sqlalchemy.pool import StaticPool
 from .decimals import _register_decimal_sql
 from .errors import _LOST, _in_transaction, _wrap_db_error
 from .json_values import _json_text
-from .state import _db_state_guard, _refuse_if_open_in_the_parent
+from .state import _db_state_guard, _ReaderConnection, _refuse_if_open_in_the_parent
 
 if TYPE_CHECKING:
     from .files import _File, _Opened
@@ -338,7 +338,8 @@ def _open(file: _File) -> _Opened:
         pool_size=4,
         max_overflow=-1,
         pool_recycle=3600,
-        connect_args={"timeout": 30.0, "check_same_thread": False},
+        connect_args={
+            "timeout": 30.0, "check_same_thread": False, "factory": _ReaderConnection},
     )
     with _db_state_guard:
         # Another thread may have opened it while we were: then ours is dropped.

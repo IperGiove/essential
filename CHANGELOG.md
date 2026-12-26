@@ -135,7 +135,7 @@ On such a column `find(order_by="c", limit=10)` sorted the table on the event lo
 - **A forked child deleted rows that others had written**, as it ended, though it had never
   used the file: if the parent had it open at the fork and nobody else did any more, and
   what was written last was still in the `-wal`. Not one of `multiprocessing`, which ends
-  another way.
+  another way. Nor, now, if a read was open across `close()` and the fork: 400 rows of 700.
 - **After a failed fsync, a power cut could leave the file unreadable** ("database disk image
   is malformed"), in either mode. Linux forgets what it could not write, and the next
   checkpoint, or `close()`, copied the newest pages into the file with a hole in the WAL

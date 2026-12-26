@@ -9,7 +9,7 @@ import weakref
 from collections.abc import Iterable
 
 from .files import _files, _kept, _Opened
-from .state import _db_state_guard, _loops, _open_in_the_parent, _sqlite_here
+from .state import _db_state_guard, _loops, _open_in_the_parent, _readers, _sqlite_here
 from .turns import _TURNS, _detach, _open_turns, _turn_fds, _turn_fds_guard
 
 # What a forked child inherited and must never use nor close: SQLite's
@@ -54,8 +54,10 @@ def _forget_the_parents_connections() -> None:
         _open_in_the_parent.update(_open_files())
         files = list(_files.values())
         _inherited_at_fork.append((
-            [file.opened for file in files], list(_loops.values()),
+            [file.opened for file in files], list(_loops.values()), list(_readers),
         ))
+        for conn in _readers:
+            conn.inherited = True
         ctypes.pythonapi.Py_IncRef(ctypes.py_object(_inherited_at_fork))
         _loops.clear()
         _kept.clear()

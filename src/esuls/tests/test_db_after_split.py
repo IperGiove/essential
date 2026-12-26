@@ -517,6 +517,48 @@ def test_a_child_that_ends_does_not_delete_what_others_wrote(tmp_path, read):
     assert _rows_in(path) == [1, 2]
 
 
+def test_a_child_forked_with_a_read_open_does_not_delete_the_wal(tmp_path):
+    """The read had a connection of its own after `close()`, which the child closed as it
+    ended: the last one of the file, for SQLite, which deletes the -wal."""
+    code = """if True:
+        import asyncio, os, signal, sys, time
+        from dataclasses import dataclass, field
+        from sqlalchemy import text
+        from esuls.db_cli import AsyncDB
+        @dataclass
+        class Row:
+            n: int = field(metadata={"primary_key": True})
+        db = AsyncDB(sys.argv[1], "rows", Row)
+        async def first():
+            await db.save(Row(0), skip_errors=False)
+            read = db.transaction(read_only=True)
+            conn = await read.__aenter__()
+            (await conn.execute(text("SELECT count(*) FROM rows"))).fetchall()
+            await db.close()
+            return read
+        async def then():
+            await read.__aexit__(None, None, None)
+            await db.close()
+            for n in range(1, 50):
+                await db.save(Row(n), skip_errors=False)
+        loop = asyncio.new_event_loop()
+        read = loop.run_until_complete(first())
+        gone, parent = os.pipe()
+        if not os.fork():
+            os.close(parent)
+            os.read(gone, 1)
+            time.sleep(0.3)
+            sys.exit(0)                     # as a program does, closing what it has
+        loop.run_until_complete(then())
+        os.kill(os.getpid(), signal.SIGKILL)
+    """
+    path = tmp_path / "a.db"
+    # With its output read to the end, the child has ended too.
+    subprocess.run([sys.executable, "-W", "ignore", "-c", code, str(path)],
+                   timeout=30, stdout=subprocess.PIPE)
+    assert _rows_in(path) == list(range(50))
+
+
 def test_a_child_forked_as_a_thread_is_inside_sqlite_does_not_hang(tmp_path):
     """It inherits a mutex of SQLite's that nobody gives back."""
     code = """if True:
