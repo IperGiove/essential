@@ -15,6 +15,8 @@ Rows proved elsewhere:
 - `conn=None` on a table with a column of that name: test_db_after_split.py,
   test_none_for_a_column_named_conn_is_a_filter and
   test_none_for_a_column_named_conn_is_a_value;
+- a datetime in a `time`: test_db_after_split.py,
+  test_a_time_and_a_datetime_do_not_take_each_other;
 - two transactions, each writing to the other's file: test_db_after_split.py,
   test_two_transactions_that_wait_for_each_other_give_up;
 - the 10 s of `checkpoint()`: test_db_claims.py, test_the_limits and

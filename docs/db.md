@@ -799,6 +799,7 @@ have `to_dict()`, with values that JSON takes, and the class `from_dict(data)`, 
 |---|---|---|
 | A field declared `bool`, `int` or `float` whose column in the file is TEXT (it was a `str`, or an alias up to 0.28) came back as text; a `bool` always `True` | It is what the class declares, also in filters and order | Declare it `str` |
 | On a table with a column named `conn`, `conn=None` was left out: `delete_many(conn=None, n=1)` deleted every row with `n=1`, `update_fields(id, conn=None)` changed nothing | A filter, or a value, as the others | Leave it out |
+| A `datetime` or a `date` in a `time` field, and a `time` in a `datetime` field, were saved, and every read of the table raised `ValueError` | StatementError; `save` logs it and gives False. A row already there still raises: `update_fields(id, …)` or `delete(id)` | Nothing |
 
 ### From 0.32
 

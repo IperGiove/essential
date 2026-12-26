@@ -20,6 +20,12 @@ every row with `n=1`, not only those without a `conn`, and `update_many` the sam
 `update_fields(id, conn=None)` gave False and changed nothing. Now None is a filter or a value
 there, as any other. Tables without such a column were never touched by it.
 
+### Fixed
+
+- **A table that could no longer be read**: a `datetime` or a `date` in a `time` field, or a
+  `time` without a zone in a `datetime` field, was saved, and every read raised ValueError.
+  Now writing it is a StatementError (`save` logs it and gives False).
+
 ### Docs
 
 - [docs/db.md](https://github.com/IperGiove/essential/blob/main/docs/db.md) says how the

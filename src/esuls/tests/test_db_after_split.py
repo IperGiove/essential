@@ -18,6 +18,8 @@ import types
 import typing
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, make_dataclass
+from datetime import UTC, date, datetime
+from datetime import time as dtime
 from decimal import Decimal
 from pathlib import Path
 
@@ -2011,3 +2013,40 @@ async def test_no_connection_given_by_hand(db):
     assert await db.update_fields("1", n=db.col("n") + 1, conn=None)
     assert await db.update_many({"name": "a"}, n=2, conn=None) == 1
     assert await db.delete_many(name="a", conn=None) == 1
+
+
+@dataclass
+class _When(IdModel):
+    at: datetime | None = None
+    clock: dtime | None = None
+
+
+@pytest.mark.parametrize("wrong", [
+    {"clock": datetime(2026, 1, 1, 10)}, {"clock": date(2026, 1, 1)}, {"clock": "10:00"},
+    {"at": dtime(10)}, {"at": dtime(10, tzinfo=UTC)}, {"at": date(2026, 1, 1)}])
+@pytest.mark.parametrize("alias", [False, True])
+async def test_a_time_and_a_datetime_do_not_take_each_other(tmp_path, wrong, alias):
+    """A datetime in a `time` was saved, having `isoformat()`, and a time without a zone in a
+    `datetime`: every read of the table raised ValueError from then on."""
+    cls = _When
+    if alias:
+        cls = make_dataclass("Aliased", [("at", typing.NewType("At", datetime), None),
+                                         ("clock", typing.NewType("Clock", dtime), None)], bases=(IdModel,))
+    async with AsyncDB(tmp_path / "a.db", "t", cls) as db:
+        await db.save(cls("1"))
+        for write in (db.save(cls("2", **wrong), skip_errors=False), db.save_batch([cls("2", **wrong)]),
+                      db.update_fields("1", **wrong), db.update_many(wrong, id="1")):
+            with pytest.raises(sa_exc.StatementError):
+                await write
+        assert await db.fetch_all() == [cls("1")]
+
+
+async def test_a_row_with_a_datetime_in_a_time_is_put_right_by_its_id(tmp_path):
+    async with AsyncDB(tmp_path / "a.db", "t", _When) as db:
+        await db.save_batch([_When("1"), _When("2")])
+        async with db.transaction() as conn:
+            await conn.execute(text("UPDATE t SET clock = '2026-01-01T10:00:00'"))
+        with pytest.raises(ValueError, match="2026-01-01T10:00:00"):
+            await db.fetch_all()
+        assert await db.update_fields("1", clock=dtime(10)) and await db.delete("2")
+        assert await db.fetch_all() == [_When("1", clock=dtime(10))]

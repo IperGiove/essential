@@ -101,6 +101,8 @@ class _UTCDateTimeDecorator(TypeDecorator):
         if value is None:
             return None
         if value.tzinfo is None:
+            if isinstance(value, time):     # one with a zone has no `astimezone`
+                raise TypeError(f"{value!r} is not a datetime")
             return value.replace(tzinfo=UTC).isoformat()
         return value.astimezone(UTC).isoformat()
 
@@ -152,6 +154,8 @@ class _TimeDecorator(TypeDecorator):
     def process_bind_param(self, value: Any, dialect: Dialect) -> str | None:
         if value is None:
             return None
+        if not isinstance(value, time):     # a datetime has `isoformat()` too
+            raise TypeError(f"{value!r} is not a time")
         return value.isoformat()
 
     def process_result_value(self, value: Any, dialect: Dialect) -> time | None:
