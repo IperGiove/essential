@@ -1182,6 +1182,25 @@ async def test_the_cancellation_raised_is_the_one_that_came(tmp_path, monkeypatc
     await db.close()
 
 
+async def test_a_close_that_is_cancelled_leaves_nothing_of_the_file(tmp_path, monkeypatch):
+    from esuls._db.files import _kept
+    db = await _save(tmp_path / "a.db", 1)
+    file, before = db._file, len(_kept)
+    file.fsync_failed = OSError("of before")
+    real = threads._wait_out
+
+    async def _cancelled(fut):
+        asyncio.get_running_loop().call_soon(task.cancel)
+        return await real(fut)
+    monkeypatch.setattr(lifecycle, "_wait_out", _cancelled)
+    task = asyncio.create_task(db.close())
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert file not in _kept and len(_kept) == before - 1
+    assert file.fsync_failed is None                # the WAL is in the file
+    assert file not in db_cli._this_loop().files
+
+
 def test_writes_that_give_up_do_not_leave_a_thread_each(tmp_path):
     """With two loops waiting, the place one gave up was taken for lost."""
     db = asyncio.run(_save(tmp_path / "a.db", 1))

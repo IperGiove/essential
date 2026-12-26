@@ -152,6 +152,7 @@ On such a column `find(order_by="c", limit=10)` sorted the table on the event lo
   loop for seconds**, and end more than its own scope. anyio cancels again at each step of
   the loop until the task ends, and esuls, waiting for its thread, left no step without
   one; then it raised a cancellation that anyio did not know for its own.
+- A `close()` cancelled as it closed the file kept what the process holds of it for good.
 - A Ctrl-C at the first use of a file could crash the process, now and then.
 - **A child forked while another thread was using SQLite could wait for ever** at its first
   use of an AsyncDB: 7 of 34, beside three threads that opened, wrote and closed other

@@ -132,20 +132,13 @@ class _Lifecycle(_Schema[SchemaType]):
             lock.leave_to_the_next()    # `_dispose` closes it, in its thread
             here.drop_read_conn()
             was = file.shut()
-            if was.reader is not None and await self._dispose(was, was.reader):
-                file.trust(was)
-            elif was.reader is not None and file.fsync_failed is not None:
-                # A reader of another process: what the failed fsync may have lost is
-                # still only in the -wal, and would be read back on reopening.
-                logger.error(
-                    f"{key} closed after an fsync failed, but its -wal could not be emptied "
-                    f"(another process reads it, or the disk fails): no write will be "
-                    f"confirmed as durable until a close() that can"
-                )
-            file.let_go()
+            if was.reader is not None:
+                await self._dispose(was, was.reader)
+            else:
+                file.let_go()
         finally:
             lock.release()
-        _this_loop().forget(file)
+            _this_loop().forget(file)
         if was.reader is None and file.disposed is not None and not file.disposed.is_set():
             # Another loop is closing it: until it has done, the rows may be in the -wal
             # alone, and the file open.
@@ -153,8 +146,8 @@ class _Lifecycle(_Schema[SchemaType]):
                     file.disposed.wait, _WRITE_LOCK_TIMEOUT + _PATIENCE)):
                 logger.warning(f"{key} closed, but another event loop is still closing it")
 
-    async def _dispose(self, was: _Opened, reader: Engine) -> bool:
-        """Whether the WAL was emptied into the file."""
+    async def _dispose(self, was: _Opened, reader: Engine) -> None:
+        """All of it in the thread: a cancelled `close()` does not wait for what follows."""
         # Mark disposed BEFORE the actual dispose so a finalizer racing
         # against close() (rare but possible if GC kicks in mid-method)
         # sees the flag set and skips the warning.
@@ -163,8 +156,8 @@ class _Lifecycle(_Schema[SchemaType]):
 
         loop = asyncio.get_running_loop()
 
-        def _teardown() -> bool:
-            first = None
+        def _teardown() -> None:
+            first, emptied = None, False
             try:
                 was.wal_sync.wait()             # it has the -wal open
                 self._file.let_go_in_other_loops(loop, was)
@@ -177,7 +170,7 @@ class _Lifecycle(_Schema[SchemaType]):
                 _drop_wal_fd(was)
                 with contextlib.suppress(Exception):
                     reader.dispose()
-                return was.holed is None and _empty()
+                emptied = was.holed is None and _empty()
             finally:
                 if first is not None:
                     first.setconfig(
@@ -185,6 +178,17 @@ class _Lifecycle(_Schema[SchemaType]):
                     first.close()
                 if was.holed is not None:
                     self._file.left_holed(was, was.holed)
+                if emptied:
+                    self._file.trust(was)
+                elif self._file.fsync_failed is not None:
+                    # What the failed fsync may have lost is still only in the -wal, and
+                    # would be read back on reopening.
+                    logger.error(
+                        f"{self._path_str} closed after an fsync failed, but its -wal could "
+                        f"not be emptied (another process reads it, or the disk fails): no "
+                        f"write will be confirmed as durable until a close() that can"
+                    )
+                self._file.let_go()
                 was.disposed.set()
 
         def _empty() -> bool:
@@ -233,7 +237,7 @@ class _Lifecycle(_Schema[SchemaType]):
             finally:
                 raw.close()
 
-        return await self._off_loop(_teardown)
+        await self._off_loop(_teardown)
 
     def _mend_to_close(self, was: _Opened) -> sqlite3.Connection | None:
         """`_mend_wal`, for `close()`. The connection it used, to be closed after all the
@@ -252,7 +256,7 @@ class _Lifecycle(_Schema[SchemaType]):
         return first
 
     @staticmethod
-    async def _off_loop(fn: Callable[[], bool]) -> bool:
+    async def _off_loop(fn: Callable[[], Any]) -> Any:
         """In a thread of its own: those of the loop's pool may all be waiting for this
         very `close()`."""
         try:
