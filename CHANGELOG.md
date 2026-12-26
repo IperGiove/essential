@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.33.0 — 2026-12-26
 
 ### Writes told True and lost, after an event loop closed at once (0.31.0, 0.32.0)
 
