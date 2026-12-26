@@ -202,6 +202,7 @@ async def test_many_calls_that_end_together_share_the_check(browsers):
     browser.loads = [forever().wait] * 20
     assert await asyncio.gather(*[ask(total_timeout=0.05) for _ in range(20)]) == [None] * 20
     await until(lambda: all(page.close.await_count for page in browser.pages))
+    browser.loads.clear()  # a slow machine: some calls did not get to load theirs
     assert await ask() == 200
     assert len(browser.pages) < 20 + 10  # one each would be 41
 
