@@ -1,5 +1,53 @@
 # Changelog
 
+## Unreleased
+
+### Requests: what a caller has to check
+
+Each of these changes what a call does.
+[Upgrading from 0.32](https://github.com/IperGiove/essential/blob/main/docs/requests.md#upgrading-from-032)
+says how to get the old behaviour back.
+
+- **POST and PATCH are sent once**: after a 500 or a lost connection they could
+  act twice. `retry_post=True` to repeat them.
+- Only network errors, 408, 429 and 5xx are repeated, and the statuses in the
+  new `retry_status_codes`. A 404 took 10 requests and 90 s.
+- `max_attempt` is 3 in `make_request` and `AsyncRequest` too, it was 10. A call
+  lasts `total_timeout` seconds at most, new, 300 by default: a server sending a
+  byte at a time kept one going for ever.
+- **Cookies are forgotten at the end of the call**: two users of one site shared
+  their session. `keep_cookies=True`, or an `AsyncRequest`, to keep them.
+- `params`: only None is left out (`page=0` was dropped, `make_request_cffi`
+  sent "None"), and the query already in the URL is kept.
+- With `json_response=True` a 2xx without the expected JSON gives None at once.
+  `json_response_check` wants a JSON object with the key.
+- Only `http://` and `https://` URLs are requested; any other, or an invalid one,
+  gives None at once with a warning. `make_request_cffi` and Playwright could
+  read local files.
+- Mistakes in the call, as `json_data` that is not JSON, raise in every client.
+  `make_request_cffi` and Playwright gave None after repeating them. A `url`
+  that is not a str is one: `AsyncRequest` took an `httpx.URL`.
+- Redirect loops and unsupported schemes are not repeated.
+- Playwright waits for a cookie challenge instead of repeating the 3xx, and
+  waits longer after each 429.
+
+### Fixed
+
+- `make_request` closes the clients of domains no longer asked: after 300
+  domains, 300 sockets stayed open.
+- A page that hangs no longer closes the Playwright browser of the other calls,
+  and a browser that hangs is replaced however the call ends.
+- What a server answers no longer raises or fails the call: a charset that does
+  not exist, a redirect to port 99999, a cookie that is not ASCII.
+- Closing the clients no longer collides with the calls that start meanwhile.
+
+### Docs
+
+- [docs/requests.md](https://github.com/IperGiove/essential/blob/main/docs/requests.md)
+  says how requests work now; its examples are run by the tests.
+- `request_cli` is a package: import from `esuls.request_cli`, as before; the
+  private names are in its modules.
+
 ## 0.32.0 — 2026-12-24
 
 ### Data loss since 0.28.0: tasks of one `transaction()` beside a long batch

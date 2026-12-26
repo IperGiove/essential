@@ -82,6 +82,7 @@ python-preference = "only-managed"
 [project.urls]
 Homepage = "https://github.com/ipergiove/esuls"
 Repository = "https://github.com/ipergiove/esuls"
+Changelog = "https://github.com/IperGiove/essential/blob/main/CHANGELOG.md"
 
 # The probe's built-in wordlist ships inside the wheel.
 [tool.setuptools.package-data]
