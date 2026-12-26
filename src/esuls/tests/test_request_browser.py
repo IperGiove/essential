@@ -347,6 +347,22 @@ async def test_a_launch_that_fails_fails_for_all_who_wait(browsers, driver):
     assert len(launches) == driver.stop.await_count == 2
 
 
+async def test_a_browser_that_is_dead_when_the_launch_ends(browsers, driver):
+    """It is an attempt that failed, for all who wait for it."""
+    await close_shared_client()
+    launches = []
+
+    async def launch(**_):
+        await asyncio.sleep(0)
+        launches.append(Browser())
+        launches[-1].closed = True
+        return launches[-1]
+
+    driver.chromium.launch = launch
+    assert await asyncio.gather(*[ask(max_attempt=2, total_timeout=1) for _ in range(5)]) == [None] * 5
+    assert len(launches) == 2
+
+
 async def test_a_call_that_waits_for_the_launch_when_everything_is_closed(browsers, driver):
     """That launch is over; the next attempt has another."""
     await close_shared_client()

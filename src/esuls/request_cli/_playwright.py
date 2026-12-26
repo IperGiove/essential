@@ -82,6 +82,8 @@ class _Chromium:
                     ],
                     proxy=_proxy_settings(self.owner.proxy) if self.owner.proxy else None,
                 )
+            if not self.browser.is_connected():
+                raise ConnectionError("Chromium was dead when its launch ended")
         except Exception:
             self.discard()
             raise
