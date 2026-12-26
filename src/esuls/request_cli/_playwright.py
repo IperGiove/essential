@@ -6,7 +6,7 @@ import asyncio
 from loguru import logger
 
 from ._response import Response, _missing
-from ._retry import _with_retry
+from ._retry import _DEFAULT_TOTAL_TIMEOUT, _with_retry
 from ._state import _req_loop_state
 
 _REDIRECT_STATUS_RANGE = range(300, 400)
@@ -153,6 +153,7 @@ async def make_request_playwright(
     exception_sleep: float = 5,
     jitter: float = 0.1,
     retry_status_codes: list[int] | None = None,
+    total_timeout: Optional[float] = _DEFAULT_TOTAL_TIMEOUT,
 ) -> Optional[Response]:
     """Stealth-driven Playwright client for JS-rendered pages.
 
@@ -174,7 +175,8 @@ async def make_request_playwright(
     still running: it has up to `timeout_request` more to load the real page.
 
     Retried like the other clients: errors, 408, 429, 5xx and
-    `retry_status_codes`.
+    `retry_status_codes`. The whole call lasts `total_timeout` seconds at most;
+    None for no limit.
     """
     # set_default_timeout() below governs only Playwright actions issued
     # AFTER it; it never covers browser.new_page(), stealth_async(), or
@@ -289,6 +291,7 @@ async def make_request_playwright(
         url=url,
         errors=(Exception,),
         max_attempt=max_attempt,
+        total_timeout=total_timeout,
         exception_sleep=exception_sleep,
         jitter=jitter,
         force_response=force_response,

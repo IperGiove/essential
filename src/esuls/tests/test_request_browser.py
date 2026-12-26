@@ -68,9 +68,9 @@ async def browsers(monkeypatch):
         await close_shared_client()
 
 
-async def ask(max_attempt=2):
+async def ask(max_attempt=2, **kwargs):
     response = await make_request_playwright(
-        "https://example.com", max_attempt=max_attempt, wait_seconds=0, exception_sleep=0, jitter=0)
+        "https://example.com", max_attempt=max_attempt, wait_seconds=0, exception_sleep=0, jitter=0, **kwargs)
     return response and response.status_code
 
 
@@ -126,3 +126,15 @@ async def test_a_launch_that_hangs_is_tried_again(browsers):
                AsyncMock(side_effect=[TimeoutError(), browsers[0]])):
         assert await ask() == 200
     assert not browsers[0].closed
+
+
+async def test_the_end_of_the_call_is_not_a_browser_that_hangs(browsers):
+    """`total_timeout` closes the page and does not judge the browser, even one
+    that would not answer: the time is that of the caller."""
+    [browser] = browsers
+    browser.wedged = True
+    browser.loads = [asyncio.Event().wait]
+    async with asyncio.timeout(5):
+        assert await ask(total_timeout=0.05) is None
+    browser.pages[0].close.assert_awaited_once()
+    assert browsers == [browser] and not browser.closed

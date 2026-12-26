@@ -24,7 +24,7 @@ from ._response import (
     JsonType,
     Response,
 )
-from ._retry import _with_retry
+from ._retry import _DEFAULT_TOTAL_TIMEOUT, _with_retry
 from ._state import _req_loop_state
 from ._url import _extract_domain, _with_params
 
@@ -287,6 +287,7 @@ async def _run_with_retry(
     params: Optional[Dict[str, Any]],
     request_kwargs: Dict[str, Any],
     max_attempt: int,
+    total_timeout: Optional[float],
     exception_sleep: float,
     jitter: float,
     force_response: bool,
@@ -335,6 +336,7 @@ async def _run_with_retry(
         errors=(httpx.HTTPError, OSError),
         permanent_errors=_PERMANENT_ERRORS,
         max_attempt=max_attempt,
+        total_timeout=total_timeout,
         exception_sleep=exception_sleep,
         jitter=jitter,
         force_response=force_response,
@@ -440,7 +442,7 @@ class AsyncRequest(AsyncContextManager['AsyncRequest']):
         form_data: Optional[Dict[str, Any]] = None,
         proxy: Optional[str] = None,
         timeout_request: int = 60,
-        max_attempt: int = 10,
+        max_attempt: int = 3,
         force_response: bool = False,
         json_response: bool = False,
         json_response_check: Optional[str] = None,
@@ -453,6 +455,7 @@ class AsyncRequest(AsyncContextManager['AsyncRequest']):
         max_body_bytes: Optional[int] = _DEFAULT_MAX_BODY_BYTES,
         retry_status_codes: Optional[list[int]] = None,
         retry_post: bool = False,
+        total_timeout: Optional[float] = _DEFAULT_TOTAL_TIMEOUT,
     ) -> Optional[Response]:
         """Execute an HTTP request with retry/backoff against the persistent client.
 
@@ -466,6 +469,10 @@ class AsyncRequest(AsyncContextManager['AsyncRequest']):
         (a search, a query).
 
         `params` are added to the query of `url`, except the None ones.
+
+        `total_timeout` is how many seconds the whole call can last, the waits
+        between attempts included; `timeout_request` is for each connection, read
+        or write. Raise it, or pass None, for a long download or many attempts.
 
         `max_body_bytes` caps the response body to protect against
         accidentally OOM-ing on a multi-GB download; pass None to
@@ -508,6 +515,7 @@ class AsyncRequest(AsyncContextManager['AsyncRequest']):
                     follow_redirects=follow_redirects,
                 ),
                 max_attempt=max_attempt,
+                total_timeout=total_timeout,
                 exception_sleep=exception_sleep,
                 jitter=jitter,
                 force_response=force_response,
@@ -547,7 +555,7 @@ async def make_request(
     form_data: Optional[Dict[str, Any]] = None,
     proxy: Optional[str] = None,
     timeout_request: int = 60,
-    max_attempt: int = 10,
+    max_attempt: int = 3,
     force_response: bool = False,
     json_response: bool = False,
     json_response_check: Optional[str] = None,
@@ -563,6 +571,7 @@ async def make_request(
     retry_status_codes: Optional[list[int]] = None,
     retry_post: bool = False,
     keep_cookies: bool = False,
+    total_timeout: Optional[float] = _DEFAULT_TOTAL_TIMEOUT,
 ) -> Optional[Response]:
     """Execute an HTTP request via a per-domain pooled client (or a one-shot
     client when `proxy` is set). Retry/backoff/skip-pattern semantics are
@@ -576,6 +585,10 @@ async def make_request(
     (a search, a query).
 
     `params` are added to the query of `url`, except the None ones.
+
+    `total_timeout` is how many seconds the whole call can last, the waits
+    between attempts included; `timeout_request` is for each connection, read
+    or write. Raise it, or pass None, for a long download or many attempts.
 
     The cookies received are sent again within the call, after a redirect or a
     retry, and then forgotten: calls for different users do not mix. With
@@ -625,6 +638,7 @@ async def make_request(
                 follow_redirects=follow_redirects,
             ),
             max_attempt=max_attempt,
+            total_timeout=total_timeout,
             exception_sleep=exception_sleep,
             jitter=jitter,
             force_response=force_response,

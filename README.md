@@ -417,8 +417,9 @@ asyncio.run(example1())
 - `json_data` - JSON body
 - `files` - Multipart file upload
 - `proxy` - Proxy URL
-- `timeout_request` - Timeout in seconds (default: 60)
-- `max_attempt` - Max attempts (default: 10). Retried: network errors, 408, 429 and 5xx
+- `timeout_request` - Timeout in seconds of each connection, read or write (default: 60)
+- `total_timeout` - Seconds the whole call can last, waits between attempts included (default: 300). Pass a larger one, or `None`, for a long download or many attempts
+- `max_attempt` - Max attempts (default: 3). Retried: network errors, 408, 429 and 5xx
 - `retry_status_codes` - Other statuses to retry, e.g. `[403]`
 - `no_retry_status_codes` - Statuses not to retry
 - `retry_post` - Retry POST and PATCH too (default: False). They are sent once, as they could act twice; pass True for a search or a query

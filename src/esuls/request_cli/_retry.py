@@ -18,6 +18,9 @@ _RETRY_STATUS_CODES = frozenset({408, 429, *range(500, 600)})
 # knows whether the first one was carried out.
 _SENT_ONCE_METHODS = frozenset({"POST", "PATCH"})
 
+# Seconds a whole call can last, for who does not say.
+_DEFAULT_TOTAL_TIMEOUT = 300.0
+
 
 def _apply_jitter(delay: float, jitter: float) -> float:
     """Add random jitter to delay to prevent thundering herd."""
@@ -34,6 +37,7 @@ async def _with_retry(
     errors: tuple[type[Exception], ...],
     permanent_errors: tuple[type[Exception], ...] = (),
     max_attempt: int,
+    total_timeout: Optional[float],
     exception_sleep: float,
     jitter: float,
     force_response: bool,
@@ -54,9 +58,27 @@ async def _with_retry(
     - POST and PATCH are sent once, whatever happens, unless `retry_post`.
     - Between attempts it sleeps `exception_sleep`; on 429 that doubles each
       time, up to 120 s. Every sleep is jittered.
+    - It all lasts `total_timeout` seconds at most, None for no limit: an
+      attempt still running is cancelled, and a wait that would end later is
+      not started. The timeouts of the clients are not enough: that of httpx is
+      for each read, and a server that sends a byte at a time never ends.
     - After a failure it returns None or, with `force_response`, the last
-      Response if that is what failed and it is not a 2xx.
+      Response if that is what failed and it is not a 2xx. When the time is
+      over, the last non-2xx Response there was.
     """
+    clock = asyncio.get_running_loop().time
+    deadline = None if total_timeout is None else clock() + total_timeout
+    failed: Optional[Response] = None
+
+    def out_of_time(attempt: int) -> Optional[Response]:
+        # A warning: a caller that asked for many attempts would not know why
+        # it got fewer.
+        logger.warning(
+            f"Gave up at attempt {attempt + 1}/{max_attempt}: total_timeout={total_timeout}s "
+            f"is over, or would be before the next one - {url}"
+        )
+        return failed if force_response else None
+
     if method.upper() in _SENT_ONCE_METHODS and not retry_post:
         max_attempt = min(max_attempt, 1)
     repeated = _RETRY_STATUS_CODES.union(retry_status_codes or ()).difference(no_retry_status_codes or ())
@@ -64,9 +86,13 @@ async def _with_retry(
     for attempt in range(max_attempt):
         last = attempt + 1 == max_attempt
         delay = exception_sleep
+        limit = asyncio.timeout_at(deadline)
         try:
-            response = await send()
+            async with limit:
+                response = await send()
         except errors as e:
+            if limit.expired():
+                return out_of_time(attempt)
             logger.debug(
                 f"Request error: {type(e).__name__}: {e} - {url} "
                 f"- attempt {attempt + 1}/{max_attempt}"
@@ -87,10 +113,14 @@ async def _with_retry(
             if (last or response.status_code not in repeated
                     or (is_final is not None and is_final(response))):
                 return response if force_response else None
+            failed = response
             if response.status_code == 429:
                 delay = min(120.0, exception_sleep * (2 ** attempt))
                 logger.debug(f"Rate limited (429), backing off for {delay:.1f}s")
 
-        await asyncio.sleep(_apply_jitter(delay, jitter))
+        wait = _apply_jitter(delay, jitter)
+        if deadline is not None and clock() + wait >= deadline:
+            return out_of_time(attempt)
+        await asyncio.sleep(wait)
 
     return None

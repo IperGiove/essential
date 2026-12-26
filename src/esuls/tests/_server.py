@@ -4,6 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 DROP = 0  # the server closes the connection without answering
+DRIP = -1  # it answers 200, and sends the body a byte at a time, without end
 
 
 @dataclass
@@ -60,6 +61,12 @@ class Server:
                 status, extra, body = self._answer(self.requests[-1])
                 if status == DROP:
                     break
+                if status == DRIP:
+                    writer.write(b"HTTP/1.1 200 X\r\nContent-Length: 1000000\r\n\r\n")
+                    while not writer.is_closing():
+                        writer.write(b"x")
+                        await writer.drain()
+                        await asyncio.sleep(0.02)
                 writer.write("\r\n".join([f"HTTP/1.1 {status} X", *extra, f"Content-Length: {len(body)}",
                                           "", ""]).encode() + body)
                 await writer.drain()

@@ -12,7 +12,7 @@ from ._response import (
     Response,
     _missing,
 )
-from ._retry import _with_retry
+from ._retry import _DEFAULT_TOTAL_TIMEOUT, _with_retry
 from ._state import _req_loop_state
 from ._url import _with_params
 
@@ -63,6 +63,7 @@ async def make_request_cffi(
     retry_status_codes: Optional[list[int]] = None,
     retry_post: bool = False,
     keep_cookies: bool = False,
+    total_timeout: Optional[float] = _DEFAULT_TOTAL_TIMEOUT,
 ) -> Optional[Response]:
     """HTTP client using curl_cffi for browser TLS impersonation.
 
@@ -72,7 +73,8 @@ async def make_request_cffi(
 
     Retried like `make_request`: network errors, 408, 429, 5xx and
     `retry_status_codes`; POST and PATCH only with `retry_post=True`. `params`
-    are added to the query of `url` in the same way too.
+    are added to the query of `url` in the same way too. `timeout_request` is
+    for each attempt, `total_timeout` for the whole call; None for no limit.
 
     The cookies received are forgotten at the end of the call, as in
     `make_request`. With `keep_cookies=True` they are kept, and so are those
@@ -128,6 +130,7 @@ async def make_request_cffi(
         url=url,
         errors=(Exception,),
         max_attempt=max_attempt,
+        total_timeout=total_timeout,
         exception_sleep=exception_sleep,
         jitter=jitter,
         force_response=force_response,
