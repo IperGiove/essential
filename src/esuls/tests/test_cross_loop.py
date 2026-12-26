@@ -11,9 +11,11 @@ import asyncio
 import gc
 import tempfile
 import weakref
+from contextlib import nullcontext
 from dataclasses import dataclass
+from http.cookiejar import CookieJar
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import patch
 
 from esuls.db_cli import (
     AsyncDB,
@@ -22,7 +24,7 @@ from esuls.db_cli import (
     _db_loop_state,
 )
 from esuls.request_cli import close_shared_client, make_request
-from esuls.request_cli._httpx import _get_domain_client
+from esuls.request_cli._httpx import _domain_client
 from esuls.request_cli._state import _req_loop_state
 
 
@@ -121,26 +123,31 @@ def test_db_per_loop_state_gced_when_loop_dies():
 
 # ─── request_cli cross-loop ───────────────────────────────────────────────
 
-def test_request_cross_loop_get_domain_client():
-    """`_get_domain_client` works across multiple asyncio.run() calls.
+def test_request_cross_loop_domain_client():
+    """The pool of clients works across multiple asyncio.run() calls.
 
     Pre-fix: the second run hit the same _client_lock bound to the dead
-    loop. Post-fix: each loop has its own pool + lock.
+    loop. Post-fix: each loop has its own pool.
     """
-    async def acquire_with_contention():
-        clients = await asyncio.gather(*[
-            _get_domain_client("https://example.com") for _ in range(8)
-        ])
-        # Cache returns the same client within a loop
-        assert all(c is clients[0] for c in clients)
-        # And it must NOT be the client from a previous loop (the previous
-        # loop already closed it via close_shared_client).
+    pooled = []
+
+    async def one_call():
+        async with _domain_client("https://example.com", CookieJar()):
+            await asyncio.sleep(0)
+
+    async def calls_together():
+        await asyncio.gather(*[one_call() for _ in range(8)])
+        # One client for all of them, and not that of a previous loop (which
+        # had already closed it via close_shared_client).
+        [entry] = _req_loop_state()["domain_clients"].values()
+        assert entry not in pooled and not entry.client.is_closed
+        pooled.append(entry)
         await close_shared_client()
 
-    asyncio.run(acquire_with_contention())
-    asyncio.run(acquire_with_contention())
-    asyncio.run(acquire_with_contention())
-    print("✓ _get_domain_client survives 3 consecutive asyncio.run() under contention")
+    asyncio.run(calls_together())
+    asyncio.run(calls_together())
+    asyncio.run(calls_together())
+    print("✓ the pool of clients survives 3 consecutive asyncio.run()")
 
 
 def test_request_make_request_cross_loop():
@@ -175,8 +182,8 @@ def test_request_make_request_cross_loop():
 
     async def burst():
         with patch(
-            "esuls.request_cli._httpx._get_domain_client",
-            return_value=make_mock(),
+            "esuls.request_cli._httpx._domain_client",
+            return_value=nullcontext(make_mock()),
         ):
             results = await asyncio.gather(*[
                 make_request(

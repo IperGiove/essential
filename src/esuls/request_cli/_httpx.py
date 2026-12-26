@@ -1,6 +1,9 @@
 """The httpx client: `make_request` and `AsyncRequest`."""
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from functools import lru_cache
 from http.cookiejar import CookieJar
 from typing import Union, Optional, Dict, Any, AsyncContextManager
@@ -8,6 +11,7 @@ import copy
 import json
 import ssl
 import threading
+import time
 from loguru import logger
 import httpx
 
@@ -26,6 +30,17 @@ from ._url import _extract_domain, _with_params
 
 # Errors that no new attempt can solve: "ftp://", a redirect loop.
 _PERMANENT_ERRORS = (httpx.UnsupportedProtocol, httpx.TooManyRedirects)
+
+# Seconds a connection stays open without being used, and so its client: after
+# them it has none left to use again.
+_KEEPALIVE_SECONDS = 30.0
+_LIMITS = httpx.Limits(
+    max_connections=20,
+    max_keepalive_connections=10,
+    keepalive_expiry=_KEEPALIVE_SECONDS,
+)
+# Clients kept for the domains used last; those of the calls in progress can be more.
+_MAX_DOMAIN_CLIENTS = 100
 
 _FALLBACK_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
@@ -96,44 +111,12 @@ def _create_insecure_ssl_context() -> ssl.SSLContext:
     return ctx
 
 
-async def _get_domain_client(
-    url: str,
-    http2: bool = True,
-    verify_ssl: bool = True,
-) -> httpx.AsyncClient:
-    """Get or create HTTP client for a specific domain with connection pooling.
-
-    The pool is keyed by (domain, http2, verify_ssl) per running event loop,
-    so callers that opt out of TLS verification get a separate client from
-    the secure default — and clients from a previous (dead) loop are never
-    reused.
-
-    `verify_ssl` defaults to True (full cert + hostname verification). Pass
-    False explicitly for scraping targets with malformed certs; see
-    `_create_insecure_ssl_context` for the security trade-off.
-    """
-    state = _req_loop_state()
-    domain = _extract_domain(url)
-    cache_key = f"{domain}:{'h2' if http2 else 'h1'}:{'v' if verify_ssl else 'nv'}"
-    async with state["client_lock"]:
-        clients: Dict[str, httpx.AsyncClient] = state["domain_clients"]
-        if cache_key not in clients or clients[cache_key].is_closed:
-            verify: ssl.SSLContext = (
-                _create_secure_ssl_context() if verify_ssl
-                else _create_insecure_ssl_context()
-            )
-            clients[cache_key] = httpx.AsyncClient(
-                verify=verify,
-                timeout=60,
-                follow_redirects=True,
-                http2=http2,
-                limits=httpx.Limits(
-                    max_connections=20,
-                    max_keepalive_connections=10,
-                    keepalive_expiry=30.0
-                )
-            )
-        return clients[cache_key]
+@dataclass
+class _PooledClient:
+    """The client of a domain, and what tells whether it can be closed."""
+    client: httpx.AsyncClient
+    calls: int = 0          # in progress, the waits between attempts included
+    last_used: float = 0.0
 
 
 def _with_cookies(client: httpx.AsyncClient, jar: CookieJar) -> httpx.AsyncClient:
@@ -148,6 +131,69 @@ def _with_cookies(client: httpx.AsyncClient, jar: CookieJar) -> httpx.AsyncClien
     return client
 
 
+@asynccontextmanager
+async def _domain_client(
+    url: str,
+    jar: CookieJar,
+    http2: bool = True,
+    verify_ssl: bool = True,
+) -> AsyncIterator[httpx.AsyncClient]:
+    """The pooled HTTP client of a domain, for one call, with `jar` for cookies.
+
+    The pool is keyed by (domain, http2, verify_ssl) per running event loop,
+    so callers that opt out of TLS verification get a separate client from
+    the secure default — and clients from a previous (dead) loop are never
+    reused. The client is not closed until the call leaves the context.
+
+    `verify_ssl` defaults to True (full cert + hostname verification). Pass
+    False explicitly for scraping targets with malformed certs; see
+    `_create_insecure_ssl_context` for the security trade-off.
+    """
+    pool: Dict[str, _PooledClient] = _req_loop_state()["domain_clients"]
+    cache_key = f"{_extract_domain(url)}:{'h2' if http2 else 'h1'}:{'v' if verify_ssl else 'nv'}"
+    # No lock: there is no await between the look at the pool and `calls`.
+    pooled = pool.get(cache_key)
+    if pooled is None or pooled.client.is_closed:
+        verify: ssl.SSLContext = (
+            _create_secure_ssl_context() if verify_ssl
+            else _create_insecure_ssl_context()
+        )
+        pooled = pool[cache_key] = _PooledClient(httpx.AsyncClient(
+            verify=verify,
+            timeout=60,
+            follow_redirects=True,
+            http2=http2,
+            limits=_LIMITS,
+        ))
+    pooled.calls += 1
+    try:
+        await _close_idle_clients(pool)
+        yield _with_cookies(pooled.client, jar)
+    finally:
+        pooled.calls -= 1
+        pooled.last_used = time.monotonic()
+        if pool.get(cache_key) is pooled:
+            pool[cache_key] = pool.pop(cache_key)  # last: the pool goes by last use
+
+
+async def _close_idle_clients(pool: Dict[str, _PooledClient]) -> None:
+    """Close the clients unused for `_KEEPALIVE_SECONDS`, and the least recently
+    used of the others while there are more than `_MAX_DOMAIN_CLIENTS`.
+
+    A client looks at its idle connections only when it is used: that of a
+    domain never asked again would keep them for ever, one socket each.
+    """
+    while (key := next((k for k, p in pool.items() if not p.calls), None)) is not None:
+        if (len(pool) <= _MAX_DOMAIN_CLIENTS
+                and time.monotonic() - pool[key].last_used < _KEEPALIVE_SECONDS):
+            return
+        client = pool.pop(key).client
+        try:
+            await client.aclose()
+        except Exception as e:
+            logger.debug(f"closing the idle client of {key} failed (ignored): {e}")
+
+
 async def close_domain_client(url: str, http2: Optional[bool] = None) -> None:
     """Close pooled HTTP client(s) for a specific domain in the current loop.
 
@@ -158,7 +204,7 @@ async def close_domain_client(url: str, http2: Optional[bool] = None) -> None:
     state = _req_loop_state()
     domain = _extract_domain(url)
     async with state["client_lock"]:
-        clients: Dict[str, httpx.AsyncClient] = state["domain_clients"]
+        clients: Dict[str, _PooledClient] = state["domain_clients"]
         if http2 is None:
             prefixes = (f"{domain}:h1:", f"{domain}:h2:")
         else:
@@ -170,9 +216,9 @@ async def close_domain_client(url: str, http2: Optional[bool] = None) -> None:
         ]
 
         for key in keys_to_close:
-            if not clients[key].is_closed:
-                await clients[key].aclose()
-            del clients[key]
+            client = clients.pop(key).client
+            if not client.is_closed:
+                await client.aclose()
 
 
 async def _stream_with_body_cap(
@@ -377,11 +423,7 @@ class AsyncRequest(AsyncContextManager['AsyncRequest']):
                 http2=self._http2,
                 cookies=self._cookies,
                 follow_redirects=True,
-                limits=httpx.Limits(
-                    max_connections=20,
-                    max_keepalive_connections=10,
-                    keepalive_expiry=30.0,
-                ),
+                limits=_LIMITS,
             )
         return self._client
 
@@ -439,11 +481,7 @@ class AsyncRequest(AsyncContextManager['AsyncRequest']):
                     proxy=proxy,
                     http2=self._http2,
                     cookies=self._cookies,
-                    limits=httpx.Limits(
-                        max_connections=20,
-                        max_keepalive_connections=10,
-                        keepalive_expiry=30.0,
-                    ),
+                    limits=_LIMITS,
                 )
                 client = one_shot
             else:
@@ -529,6 +567,8 @@ async def make_request(
     """Execute an HTTP request via a per-domain pooled client (or a one-shot
     client when `proxy` is set). Retry/backoff/skip-pattern semantics are
     delegated to `_run_with_retry` so they stay identical to AsyncRequest.
+    The client of a domain is closed when others are asked and it was not for
+    30 s, or when it is the oldest of more than 100.
 
     Network errors, 408, 429 and 5xx are retried; any other status only if
     listed in `retry_status_codes`. POST and PATCH are sent once, as they could
@@ -547,32 +587,23 @@ async def make_request(
     controlled URLs. Pass None to disable, or a larger value when
     legitimately downloading big files.
     """
-    own_client: Optional[httpx.AsyncClient] = None
     jar = _req_loop_state()["cookies"][verify_ssl] if keep_cookies else CookieJar()
-    try:
-        if proxy:
-            ssl_context: ssl.SSLContext = (
-                _create_secure_ssl_context() if verify_ssl
-                else _create_insecure_ssl_context()
-            )
-            own_client = httpx.AsyncClient(
-                verify=ssl_context,
-                timeout=timeout_request,
-                follow_redirects=follow_redirects,
-                proxy=proxy,
-                http2=http2,
-                cookies=jar,
-                limits=httpx.Limits(
-                    max_connections=20,
-                    max_keepalive_connections=10,
-                    keepalive_expiry=30.0,
-                ),
-            )
-            client = own_client
-        else:
-            client = _with_cookies(
-                await _get_domain_client(url, http2=http2, verify_ssl=verify_ssl), jar)
+    client_of_call: AsyncContextManager[httpx.AsyncClient]
+    if proxy:
+        client_of_call = httpx.AsyncClient(
+            verify=(_create_secure_ssl_context() if verify_ssl
+                    else _create_insecure_ssl_context()),
+            timeout=timeout_request,
+            follow_redirects=follow_redirects,
+            proxy=proxy,
+            http2=http2,
+            cookies=jar,
+            limits=_LIMITS,
+        )
+    else:
+        client_of_call = _domain_client(url, jar, http2=http2, verify_ssl=verify_ssl)
 
+    async with client_of_call as client:
         request_headers = headers.copy() if headers else {}
         if add_user_agent:
             request_headers["User-Agent"] = await _get_user_agent()
@@ -605,6 +636,3 @@ async def make_request(
             retry_status_codes=retry_status_codes,
             retry_post=retry_post,
         )
-    finally:
-        if own_client:
-            await own_client.aclose()

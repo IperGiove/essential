@@ -3,6 +3,7 @@ Tests for request_cli HTTP utilities.
 """
 import asyncio
 import json
+from contextlib import nullcontext
 from typing import Any, Dict, Optional
 from unittest.mock import AsyncMock, patch, MagicMock
 
@@ -14,7 +15,7 @@ from esuls.request_cli import (
     make_request_playwright,
     close_shared_client,
 )
-from esuls.request_cli._httpx import _get_user_agent
+from esuls.request_cli._httpx import _get_user_agent, _PooledClient
 from esuls.request_cli._playwright import _get_playwright_browser
 from esuls.request_cli._retry import _apply_jitter
 from esuls.request_cli._state import _req_loop_state
@@ -168,8 +169,8 @@ async def test_make_request_success():
     )
 
     with patch(
-        "esuls.request_cli._httpx._get_domain_client",
-        return_value=mock_client,
+        "esuls.request_cli._httpx._domain_client",
+        return_value=nullcontext(mock_client),
     ):
         resp = await make_request("https://example.com", method="GET")
 
@@ -184,8 +185,8 @@ async def test_make_request_retry_on_error():
     mock_client = _make_failing_mock_client(OSError("connection refused"))
 
     with patch(
-        "esuls.request_cli._httpx._get_domain_client",
-        return_value=mock_client,
+        "esuls.request_cli._httpx._domain_client",
+        return_value=nullcontext(mock_client),
     ):
         resp = await make_request(
             "https://example.com",
@@ -206,8 +207,8 @@ async def test_make_request_force_response():
     )
 
     with patch(
-        "esuls.request_cli._httpx._get_domain_client",
-        return_value=mock_client,
+        "esuls.request_cli._httpx._domain_client",
+        return_value=nullcontext(mock_client),
     ):
         resp = await make_request(
             "https://example.com",
@@ -229,8 +230,8 @@ async def test_make_request_no_retry_status():
     )
 
     with patch(
-        "esuls.request_cli._httpx._get_domain_client",
-        return_value=mock_client,
+        "esuls.request_cli._httpx._domain_client",
+        return_value=nullcontext(mock_client),
     ):
         resp = await make_request(
             "https://example.com",
@@ -253,7 +254,7 @@ async def test_close_shared_client():
     mock_client.is_closed = False
 
     state = _req_loop_state()
-    state["domain_clients"]["https://a.com:h2:nv"] = mock_client
+    state["domain_clients"]["https://a.com:h2:nv"] = _PooledClient(mock_client)
     try:
         await close_shared_client()
         mock_client.aclose.assert_awaited_once()

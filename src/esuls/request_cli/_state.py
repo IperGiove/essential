@@ -29,7 +29,7 @@ def _req_loop_state() -> dict:
         if state is None:
             state = {
                 "client_lock": asyncio.Lock(),
-                "domain_clients": {},                 # cache_key -> httpx.AsyncClient
+                "domain_clients": {},                 # cache_key -> _httpx._PooledClient
                 # What `keep_cookies=True` keeps, by verify_ssl: a cookie that
                 # came over an unverified connection is not sent on the others.
                 "cookies": {True: CookieJar(), False: CookieJar()},
@@ -52,9 +52,9 @@ async def close_shared_client() -> None:
     """
     state = _req_loop_state()
     async with state["client_lock"]:
-        for client in list(state["domain_clients"].values()):
-            if not client.is_closed:
-                await client.aclose()
+        for pooled in list(state["domain_clients"].values()):
+            if not pooled.client.is_closed:
+                await pooled.client.aclose()
         state["domain_clients"].clear()
         for jar in state["cookies"].values():
             jar.clear()
