@@ -6,9 +6,12 @@ given up after 15 s at least.
 import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 import pytest_asyncio
 
-from esuls.request_cli import _playwright, close_shared_client, make_request_playwright
+from esuls.request_cli import _playwright, _state, close_shared_client, make_request_playwright
+
+forever = asyncio.Event  # its wait() never ends
 
 
 async def hang():
@@ -16,8 +19,15 @@ async def hang():
     raise TimeoutError
 
 
+async def until(condition):
+    async with asyncio.timeout(5):
+        while not condition():
+            await asyncio.sleep(0.001)
+
+
 class Browser:
-    """Its pages load, but for the first ones, that do as `loads` says."""
+    """Its pages load, but for the first ones, that do as `loads` says. Once
+    `wedged` it does nothing it is asked, and closes only after a while."""
 
     def __init__(self) -> None:
         self.loads: list = []
@@ -28,13 +38,14 @@ class Browser:
     def is_connected(self) -> bool:
         return not self.closed
 
-    async def new_context(self):
+    async def _obey(self) -> None:
+        await asyncio.sleep(0)
         if self.wedged:
-            await asyncio.sleep(3600)
-        return MagicMock(close=AsyncMock())
+            await forever().wait()
 
     async def new_page(self):
-        page = MagicMock(url="https://example.com", close=AsyncMock(), content=AsyncMock(return_value="<html></html>"))
+        await self._obey()
+        page = MagicMock(url="https://example.com", content=AsyncMock(return_value="<html></html>"))
 
         async def goto(*_, **__):
             if self.loads:
@@ -42,15 +53,28 @@ class Browser:
             return MagicMock(status=200, headers={})
 
         page.goto = goto
+        page.close = AsyncMock(side_effect=self._obey)
         self.pages.append(page)
         return page
 
+    async def wedge(self) -> None:
+        """A page that takes the whole browser with it."""
+        self.wedged = True
+        await forever().wait()
+
     async def close(self) -> None:
+        if self.wedged:
+            await asyncio.sleep(0.1)
         self.closed = True
 
 
+@pytest.fixture
+def driver():
+    return MagicMock(stop=AsyncMock())
+
+
 @pytest_asyncio.fixture
-async def browsers(monkeypatch):
+async def browsers(monkeypatch, driver):
     """The browsers launched so far. The first is there already."""
     launched = []
 
@@ -58,20 +82,38 @@ async def browsers(monkeypatch):
         launched.append(Browser())
         return launched[-1]
 
-    driver = MagicMock(stop=AsyncMock())
     driver.chromium.launch = launch
-    monkeypatch.setattr(_playwright, "_ANSWER_SECONDS", 0.05, raising=False)
+    monkeypatch.setattr(_playwright, "_ANSWER_SECONDS", 0.05)
+    monkeypatch.setattr(_playwright, "_CLOSE_SECONDS", 0.05)
+    monkeypatch.setattr(_state, "_CLOSE_SECONDS", 0.3)
     with (patch("playwright.async_api.async_playwright", lambda: MagicMock(start=AsyncMock(return_value=driver))),
           patch("playwright_stealth.stealth_async", AsyncMock())):
         await _playwright._get_playwright_browser()
         yield launched
-        await close_shared_client()
+        async with asyncio.timeout(5):
+            await close_shared_client()
 
 
 async def ask(max_attempt=2, **kwargs):
-    response = await make_request_playwright(
-        "https://example.com", max_attempt=max_attempt, wait_seconds=0, exception_sleep=0, jitter=0, **kwargs)
+    async with asyncio.timeout(5):
+        response = await make_request_playwright(
+            "https://example.com", max_attempt=max_attempt, wait_seconds=0, exception_sleep=0, jitter=0, **kwargs)
     return response and response.status_code
+
+
+async def end_of_the_time(browser):
+    assert await ask(total_timeout=0.03) is None
+
+
+async def cancelled(browser):
+    call = asyncio.create_task(ask())
+    await until(lambda: browser.wedged or not browser.loads)
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+
+
+who_ends = pytest.mark.parametrize("end", [end_of_the_time, cancelled])
 
 
 async def test_a_page_that_hangs_is_closed_and_the_browser_stays(browsers):
@@ -79,8 +121,7 @@ async def test_a_page_that_hangs_is_closed_and_the_browser_stays(browsers):
     finish = asyncio.Event()
     browser.loads = [finish.wait, hang]
     other = asyncio.create_task(ask(max_attempt=1))
-    while not browser.pages:
-        await asyncio.sleep(0)
+    await until(lambda: browser.pages)
     assert await ask() == 200
     assert browsers == [browser] and not browser.closed
     browser.pages[1].close.assert_awaited_once()
@@ -90,35 +131,40 @@ async def test_a_page_that_hangs_is_closed_and_the_browser_stays(browsers):
 
 
 async def test_a_browser_that_hangs_is_replaced(browsers):
-    browsers[0].wedged = True
-    browsers[0].loads = [hang]
+    async def wedge():
+        browsers[0].wedged = True
+        await hang()
+
+    browsers[0].loads = [wedge]
     assert await ask() == 200
-    assert [b.closed for b in browsers] == [True, False]
+    await until(lambda: [b.closed for b in browsers] == [True, False])
 
 
 async def test_a_late_timeout_spares_the_browser_that_replaced_it(browsers):
-    [wedged] = browsers
+    [first] = browsers
     replaced = asyncio.Event()
+
+    async def wedge():
+        first.wedged = True
+        await hang()
 
     async def hang_longer():
         await replaced.wait()
         await hang()
 
-    wedged.wedged = True
-    wedged.loads = [hang_longer, hang]
+    first.loads = [hang_longer, wedge]
     late = asyncio.create_task(ask(max_attempt=1))
-    while not wedged.pages:
-        await asyncio.sleep(0)
+    await until(lambda: first.pages)
     assert await ask() == 200
     replaced.set()
     assert await late is None
-    assert [b.closed for b in browsers] == [True, False]
+    await until(lambda: [b.closed for b in browsers] == [True, False])
 
 
 async def test_a_browser_that_opens_no_page_is_replaced(browsers):
     browsers[0].new_page = hang
     assert await ask() == 200
-    assert [b.closed for b in browsers] == [True, False]
+    await until(lambda: [b.closed for b in browsers] == [True, False])
 
 
 async def test_a_launch_that_hangs_is_tried_again(browsers):
@@ -128,13 +174,110 @@ async def test_a_launch_that_hangs_is_tried_again(browsers):
     assert not browsers[0].closed
 
 
-async def test_the_end_of_the_call_is_not_a_browser_that_hangs(browsers):
-    """`total_timeout` closes the page and does not judge the browser, even one
-    that would not answer: the time is that of the caller."""
+@who_ends
+async def test_a_call_that_ends_closes_its_page_and_the_browser_stays(browsers, end):
     [browser] = browsers
-    browser.wedged = True
-    browser.loads = [asyncio.Event().wait]
-    async with asyncio.timeout(5):
-        assert await ask(total_timeout=0.05) is None
-    browser.pages[0].close.assert_awaited_once()
+    browser.loads = [forever().wait]
+    await end(browser)
+    await until(lambda: browser.pages[0].close.await_count)
+    assert await ask() == 200
     assert browsers == [browser] and not browser.closed
+
+
+@who_ends
+async def test_a_call_that_ends_does_not_leave_a_browser_that_hangs(browsers, driver, end):
+    """Who ended the call does not wait for the browser to be judged; the next
+    one does, and it does not get the one that hangs."""
+    [wedged] = browsers
+    wedged.loads = [wedged.wedge]
+    await end(wedged)
+    assert browsers == [wedged] and not wedged.closed
+    assert await ask(max_attempt=1) == 200
+    assert len(browsers) == 2
+    await until(lambda: wedged.closed and driver.stop.await_count == 1)
+
+
+async def test_many_calls_that_end_together_share_the_check(browsers):
+    [browser] = browsers
+    browser.loads = [forever().wait] * 20
+    assert await asyncio.gather(*[ask(total_timeout=0.05) for _ in range(20)]) == [None] * 20
+    await until(lambda: all(page.close.await_count for page in browser.pages))
+    assert await ask() == 200
+    assert len(browser.pages) < 20 + 10  # one each would be 41
+
+
+async def test_a_page_that_does_not_close_gives_away_the_browser(browsers):
+    """The call has its answer; the next one must not find out the hard way."""
+    [browser] = browsers
+
+    async def wedge_after():
+        browser.wedged = True
+
+    browser.loads = [wedge_after]
+    assert await ask(max_attempt=1) == 200
+    assert await ask(max_attempt=1) == 200
+    assert len(browsers) == 2
+
+
+async def test_a_page_opened_after_the_end_of_the_call_is_closed(browsers):
+    [browser] = browsers
+    open_page, started = browser.new_page, asyncio.Event()
+
+    async def slow_new_page():
+        started.set()
+        await asyncio.sleep(0.02)
+        return await open_page()
+
+    browser.new_page = slow_new_page
+    call = asyncio.create_task(ask())
+    await started.wait()
+    call.cancel()
+    await until(lambda: len(browser.pages) == 2 and all(page.close.await_count for page in browser.pages))
+    assert not browser.closed
+
+
+async def test_the_driver_is_stopped_even_if_the_time_ends_meanwhile(browsers, driver):
+    """The time ends while the browser that hangs is being closed."""
+    [wedged] = browsers
+
+    async def wedge():
+        wedged.wedged = True
+        await hang()
+
+    wedged.loads = [wedge]
+    assert await ask(max_attempt=1, total_timeout=0.1) is None
+    await until(lambda: wedged.closed and driver.stop.await_count == 1)
+
+
+async def test_the_time_that_ends_during_the_launch_does_not_lose_the_driver(browsers, driver):
+    await close_shared_client()
+    driver.stop.reset_mock()
+    starts = []
+
+    async def slow_start():
+        starts.append(1)
+        await asyncio.sleep(0.05)
+        return driver
+
+    with patch("playwright.async_api.async_playwright", lambda: MagicMock(start=slow_start)):
+        assert await ask(total_timeout=0.02) is None
+        assert await ask() == 200
+        await close_shared_client()
+    assert len(starts) == driver.stop.await_count == 1
+
+
+@who_ends
+async def test_closing_leaves_nothing_running(browsers, driver, end):
+    [wedged] = browsers
+    wedged.loads = [wedged.wedge]
+    await end(wedged)
+    await close_shared_client()
+    assert wedged.closed and driver.stop.await_count == 1
+    assert asyncio.all_tasks() == {asyncio.current_task()}
+
+
+async def test_closing_a_browser_that_hangs_ends(browsers, driver):
+    browsers[0].close = forever().wait
+    async with asyncio.timeout(2):
+        await close_shared_client()
+    driver.stop.assert_awaited_once()
