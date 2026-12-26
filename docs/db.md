@@ -159,7 +159,8 @@ as text; text in an `int` field as the number it is, `"05"` as 5, or as text if 
 What the file cannot hold is an error when you save it: a value that the `Enum` does not
 have or text that is not a `UUID` (`ValueError`), text that is no number for a `float` or a
 `Decimal`, anything but true, false, 1 and 0 for a `bool`, text for a `date`, a `datetime` or
-a `time`, an `int` beyond 64 bits, an object that is not JSON in a JSON field.
+a `time`, a `datetime` or a `date` for a `time`, a `time` for a `datetime`, an `int` beyond 64
+bits, an object that is not JSON in a JSON field.
 
 ## Reading
 
@@ -828,7 +829,7 @@ with a column `conn`, leave `conn=` out to write without a transaction. With one
 |---|---|---|
 | A field declared `bool`, `int` or `float` whose column in the file is TEXT (it was a `str`, or an alias up to 0.28) came back as text; a `bool` always `True` | It is what the class declares, also in filters and order. The `true` and `false` in a `bool` have become 1 and 0 in the file, once and for all | Declare it `str`: they stay `"1"` and `"0"` |
 | On a table with a column named `conn`, `conn=None` was left out: `delete_many(conn=None, n=1)` deleted every row with `n=1`, `update_fields(id, conn=None)` changed nothing | A filter, or a value, as the others | Leave it out |
-| A `datetime` or a `date` in a `time` field, and a `time` in a `datetime` field, were saved, and every read of the table raised `ValueError` | StatementError; `save` logs it and gives False. A row already there still raises: `update_fields(id, …)` or `delete(id)` | Nothing |
+| A `datetime` or a `date` in a `time` field, and a `time` in a `datetime` field, were saved, and every read of the table raised `ValueError`. In a filter, `clock__lt=datetime(…)`, they were compared as text | StatementError, in a filter too; `save` logs it and gives False. A row already there still raises: `update_fields(id, …)` or `delete(id)` | Nothing |
 | `on_conflict` with two columns each unique by itself, or with half of a primary key of two: `save` gave False, `save_batch` raised OperationalError | `ValueError` | Nothing |
 | `update_fields(id, n=db.col("n") + 1, updated_at=…)` kept the `updated_at` given; without an expression it never did | It is always now | `update_many({…}, id=id)` |
 

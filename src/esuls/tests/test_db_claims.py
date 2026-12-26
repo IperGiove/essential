@@ -344,6 +344,8 @@ async def test_how_a_type_is_stored(path, type_, sql, value, stored, back):
     (Decimal, "z", sa_exc.StatementError), (date, "2026-01-01", sa_exc.StatementError),
     (datetime, "2026-01-01", sa_exc.StatementError), (int, 2**63, sa_exc.StatementError),
     (list, [object()], sa_exc.StatementError), (time, "10:00", sa_exc.StatementError),
+    (time, datetime(2026, 1, 1), sa_exc.StatementError), (time, date(2026, 1, 1), sa_exc.StatementError),
+    (datetime, time(10), sa_exc.StatementError),
     (float, "z", sa_exc.StatementError), (float, "", sa_exc.StatementError),
     (bool, "true", sa_exc.StatementError), (bool, 2, sa_exc.StatementError)])
 async def test_what_a_type_refuses(path, type_, value, error):

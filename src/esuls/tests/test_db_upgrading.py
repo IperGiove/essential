@@ -16,7 +16,7 @@ Rows proved elsewhere:
   test_none_for_a_column_named_conn_is_a_filter and
   test_none_for_a_column_named_conn_is_a_value;
 - a datetime in a `time`: test_db_after_split.py,
-  test_a_time_and_a_datetime_do_not_take_each_other and
+  test_a_time_and_a_datetime_do_not_take_each_other, test_nor_do_they_in_a_filter and
   test_a_row_with_a_datetime_in_a_time_is_put_right_by_its_id;
 - `on_conflict` with columns not unique together: test_db_after_split.py,
   test_columns_that_are_not_unique_together_are_no_on_conflict and

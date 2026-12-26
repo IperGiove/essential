@@ -2041,6 +2041,22 @@ async def test_a_time_and_a_datetime_do_not_take_each_other(tmp_path, wrong, ali
         assert await db.fetch_all() == [cls("1")]
 
 
+@pytest.mark.parametrize("wrong", [
+    {"clock__lt": datetime(2026, 1, 1)}, {"clock": datetime(2026, 1, 1)}, {"clock__gte": date(2026, 1, 1)},
+    {"clock__in": [datetime(2026, 1, 1)]}, {"at__gt": dtime(10)}, {"at": dtime(10)}])
+async def test_nor_do_they_in_a_filter(tmp_path, wrong):
+    """They were compared as text: `delete_many(clock__lt=datetime(2026, 1, 1))` deleted what
+    was before 20:00."""
+    async with AsyncDB(tmp_path / "a.db", "t", _When) as db:
+        rows = [_When("1", datetime(2026, 1, 1, tzinfo=UTC), dtime(9)), _When("2", None, dtime(21))]
+        await db.save_batch(rows)
+        for call in (db.find(**wrong), db.count(**wrong), db.exists(**wrong),
+                     db.update_many({"clock": dtime(1)}, **wrong), db.delete_many(**wrong)):
+            with pytest.raises(sa_exc.StatementError):
+                await call
+        assert await db.find(order_by="id") == rows
+
+
 async def test_a_row_with_a_datetime_in_a_time_is_put_right_by_its_id(tmp_path):
     async with AsyncDB(tmp_path / "a.db", "t", _When) as db:
         await db.save_batch([_When("1"), _When("2")])
