@@ -42,6 +42,7 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
   two classes shares one compiled statement, and the second reads with the types of the first.
 - Tests: with pytest 9.2.0, pytest-asyncio 1.5.0 and loguru 0.8.0 `test_db_after_0350.py` and `test_db_claims.py` break in
   their helpers (`_Everywhere`); with the locked versions they pass. To look at before the lock is updated.
+  And run the suite with SQLAlchemy 2.1 too: only there does it see a LIKE on a column that is not text (the lock: 2.0.49).
 - Guides for pdf and probe, each the next time that part is modified.
 - Projects that move to 0.34: `profilazione` first (6 POST calls to check), `avascan` last (40). Both need anyio 4.16.0.
 

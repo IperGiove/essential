@@ -9,7 +9,8 @@ What to look for in a program:
 
 A `save`, a `delete` or an `update_fields` that found the file busy joined the ones that waited, and
 those may have stood before a `save_batch`, an `update_many` or a `transaction()` called meanwhile:
-`save(other)`, `save_batch([k=2])` and `save(k=3)`, started together while another program wrote, left k=2.
+`save(other)` while another program wrote, then, a moment later, `save_batch([k=2])` and `save(k=3)`,
+left k=2.
 Now the writes of an event loop are done in the order in which they are called, on all the tables
 of a file. So also where the older value could stay in other ways:
 
@@ -52,8 +53,8 @@ digit, a `_` or a `:` before it, nor a `:` after. From 0.26.0 to 0.30.0 the tabl
 ### A loop of calls that all fail lets the other tasks run
 
 Every 10 ms or so, as one of calls that succeed. Not so before with an object of another class, a value that is
-no member of its Enum, an unknown column, an empty list, and with `conn=` whatever the error: an import of
-bad rows with `skip_errors=True` held the program to its end, and no `asyncio.timeout()` could stop it.
+no member of its Enum, an unknown column, and with `conn=` whatever the error: an import of bad rows with
+`skip_errors=True` held the program to its end, and no `asyncio.timeout()` could stop it.
 A cancellation that comes there takes the place of the error, or of the False; with `conn=` the call tells
 its own, and the cancellation comes at the next write, at the end of the block or where the task waits.
 
@@ -64,8 +65,8 @@ its own, and the cancellation comes at the next write, at the end of the block o
   B, then one of A again, as in a program that makes one for each request. The last did not know that
   the column is TEXT: `delete_many(n__gt=9)` compared text. Each class has now one description of the
   table for as long as the program runs, and the table is not checked again when they take turns, nor
-  described: such a request takes as long as with one class, 0.25 ms against 0.53 with 5 columns, 0.52
-  against 1.6 with 40.
+  described. Such a request takes as long as with one class: 0.25 ms with 5 columns, where it took
+  0.53, and 0.52 with 40, where it took 1.6.
 - **`synchronous="FULL"`: what `conn.commit()` saved in a block that then raised could be lost in a
   power cut**: it had no fsync until a later write of the file. Now a block has ended when what it
   saved is on the disk, however it ends: a cancellation too goes on after that fsync. If the fsync
