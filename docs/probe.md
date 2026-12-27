@@ -75,7 +75,7 @@ Details that change how a result reads:
 - `auth` stops at the first defence: a 429, or, after a normal answer, a 403,
   503, 423 or a message such as "too many attempts". If 3 attempts time out and
   none was ever answered, it asks for the base URL once (not counted in the
-  report): if no status line comes from it either, it stops.
+  report): if no status and headers come from it either, it stops.
 - `ratelimit` and `auth` report "could not be assessed" when requests are
   answered but none normally: check the path, the method and the data sent. When
   none is answered there is no finding, only the error.
@@ -134,8 +134,8 @@ inflated only as far as it is kept; what follows the end of the compressed
 stream is dropped. Any other `Content-Encoding` (`br`, `zstd`,
 two codings one over the other) is kept as it arrived:
 if it really is compressed, what a check looks for in that body is not found,
-while statuses and headers are read as usual. A name that is no compression
-(`none`, `utf-8`, `identity`) is ignored. A `client` of your own that has already
+while statuses and headers are read as usual. Next to `gzip` or `deflate`, a name
+that is no HTTP coding (`none`, `utf-8`, `identity`) is ignored. A `client` of your own that has already
 read the body (an event hook, a mock transport) has decoded it with httpx,
 without this bound.
 
@@ -267,7 +267,7 @@ and `tls_port` (the `port` of `check_tls`). It does not take the `path` of
 | Before | Now | For the old behaviour |
 |---|---|---|
 | A response that kept arriving had no time limit | It ends after 3 times `--timeout` and is a failure | No switch: raise `--timeout` |
-| `auth` sent all its attempts to a target that answered none | If they time out and the base URL sends no status line either: 3, and one request for the base URL. Attempts refused or closed at once are all still sent | No switch. The report said "target unreachable" then too |
+| `auth` sent all its attempts to a target that answered none | If they time out and the base URL sends no status and headers either: 3, and one request for the base URL. Attempts refused or closed at once are all still sent | No switch. The report said "target unreachable" then too |
 | Each check of `full` opened its own connections | `headers`, `exposed`, `cors`, `methods`, `paths` share them | Run each check with its own command |
 | A body was decoded from every coding httpx knows: `gzip`, `deflate`, several one over the other, and `br` and `zstd` with their packages installed, which were then asked for | One layer of `gzip` or `deflate`; another coding, or two, is kept as it arrived, and only these two are asked for | No switch |
 | A `client` of your own chose `Accept-Encoding` | The probe sends `gzip, deflate` | `ProbeOptions(headers={"Accept-Encoding": ...})`, or `-H` |
