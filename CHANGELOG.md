@@ -27,6 +27,25 @@ A write now lets the other tasks run after it, no longer before. So a `save`, a 
 or an `update_many` or `delete_many` of one row, that is cancelled there, as when an `asyncio.timeout()`
 ends a loop of them, is in the file although it raises `CancelledError`.
 
+### A damaged index: rows that no filter found, and `database disk image is malformed`
+
+A class adds `paid: str = "true"` to a table that has rows, and a later one declares it `bool`. If
+the file had been used before by a class with a `NewType` or a `type X = ...`, the default in the table
+became 1 without the rows older than the field, which read it from there, and an index on it kept the old
+value: `count(paid=True)` was 0, and a `save` that changed the field of one of them, or a `delete`,
+raised `database disk image is malformed`. Since 0.34.2; since 0.32.0 if the `bool` is itself such an
+alias, and for a field that esuls up to 0.28 had added with a default, when the first class to use the
+table declared it without the alias, when a UNIQUE had the value already, or, for a `str`, when less than
+half of the texts were in quotes.
+
+Now those rows are written first, in the same transaction: once, 2 to 6 s on 2 million rows, less than
+0.35.0 took where it did it right. If a CHECK of the table refuses the new default, it stays as it is.
+
+**A file already hit**: the values in the rows are right, only the index is not. This version makes the
+indexes of the table again when the check that follows its first use finds it, as for a `bool` with an
+index. How to know for the others, and what to do:
+[From 0.35.0](https://github.com/IperGiove/essential/blob/main/docs/db.md#from-0350).
+
 ### With `strict_schema=True` a program may not start: what is no longer in the class is told
 
 An index, a `unique`, a `__unique_together__` or a CHECK taken out of the class stays in the table,

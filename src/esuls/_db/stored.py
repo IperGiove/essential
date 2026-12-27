@@ -4,6 +4,7 @@ import asyncio
 import contextvars
 import weakref
 
+import sqlalchemy.exc as sa_exc
 from loguru import logger
 from sqlalchemy.engine import Connection
 
@@ -12,6 +13,8 @@ from .locked import _LockedWrites
 from .models import SchemaType
 from .old_json import _aliases_of, _convert_old_json, _keys_and_triggers_off, _Look, _old_json_where
 from .values import _UTC_TEXT_GLOB, _in_utc_text, _UTCDateTimeDecorator
+
+_HOW = "https://github.com/IperGiove/essential/blob/main/docs/db.md#from-0350"
 
 
 class _StoredValues(_LockedWrites[SchemaType]):
@@ -95,6 +98,19 @@ class _StoredValues(_LockedWrites[SchemaType]):
                 dbapi = _dbapi_of(conn)
                 dbapi.create_function("esuls_utc", 1, lambda v: _in_utc_text(v) or v)
                 done = 0
+                # 0.32 to 0.35 changed a default without the rows that read it: their
+                # indexes have what it was, and there a value is found that no row has.
+                if any(len({conn.exec_driver_sql(
+                        f'SELECT count(*) FROM "{table}" {how} WHERE {_wrong(c, kind)}').scalar()
+                        for how in ("", "NOT INDEXED")}) > 1 for c, kind in found):
+                    try:
+                        conn.exec_driver_sql(f'REINDEX "{table}"')
+                        logger.info(f"{table}: its indexes had values that no row has, after esuls "
+                                    f"0.32 to 0.35 changed a default; made again")
+                    except sa_exc.IntegrityError as e:
+                        raise RuntimeError(
+                            f"an index is not as its table, and REINDEX fails: {e.orig}. See "
+                            f"{_HOW}") from e
                 with _keys_and_triggers_off(dbapi):
                     for c, kind in found:
                         if kind == "datetime":

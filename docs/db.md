@@ -959,6 +959,18 @@ either: a set or a tuple comes back as a list, a `Decimal | float` as text.
 | On a table with a `bool`, `int` or `float` in a [TEXT column](#known-limits), an `AsyncDB` of one class, then one of another, then one of the first again: the last read a `False` as `True`, and compared numbers as text, in the filters of a `delete_many` too | What the class declares, whichever class had the table before | Nothing |
 | With `synchronous="FULL"`, what `conn.commit()` had saved in a block that then raised, or was cancelled, had no fsync until a later write: a power cut could undo it | The block ends after that fsync, a cancelled one too | No option |
 | A CHECK given as text with a `:word` in it, as `CHECK (tag <> ':x')` (not with a letter, a digit, a `_` or a `:` before it, nor a `:` after), on a table made by 0.26 to 0.30, which wrote `CHECK (tag <> 'NULL')`: with SQLite 3.53 or later the right one was added beside it, and only an info line said so | The wrong one is told, or raises, as a CHECK taken out of the class, though the class has not changed. So for a `\:x`, that they wrote `':x'` | Rebuild the table without it, for a `\:x` take the `\` out of the class; or leave `strict_schema` out |
+| A field that esuls had added to a table with rows, as `paid: str = "true"`, and that is a `bool` now, in a file that a class with a `NewType` or a `type X = ...` had used before: with an index on it `count(paid=True)` did not count the rows older than the field, and a `delete` of one raised `database disk image is malformed`. So with some fields that esuls up to 0.28 had added | They are counted, and deleted. An index that is already wrong: below | Nothing |
+
+**An index left wrong by 0.32 to 0.35**, in the case of the last row. The file has it if
+`PRAGMA integrity_check` says `row 1 missing from index …`. The values in the rows are right, but that a
+`str` may have lost its quotes, the ones of the JSON of 0.28.
+
+- This version makes the indexes of a table again if the check that follows its first use, in the
+  background, finds one wrong: it does for a `bool` with an index. The log says so.
+- For the others, a `str` or an index on an expression, stop the programs and run `REINDEX` on the file, once.
+- If `REINDEX` says `UNIQUE constraint failed`, two rows have become the same, or were let in: the log says
+  so at each start, and which to keep is for you to say. `DROP INDEX` that one, `REINDEX`, delete the
+  row, and the next use of the table makes the index again.
 
 ### From 0.34.2
 

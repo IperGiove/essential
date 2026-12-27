@@ -29,14 +29,7 @@ from .decimals import _DecimalDecorator
 from .errors import _in_transaction
 from .models import SchemaType
 from .old_json import _from_old_json
-from .tables import (
-    _change_default,
-    _checks_in,
-    _clash_free_name,
-    _index_owners,
-    _sql_literal,
-    _sql_tokens,
-)
+from .tables import _checks_in, _clash_free_name, _index_owners, _sql_literal, _sql_tokens
 from .threads import _own_thread_to_the_end
 from .values import _EnumDecorator, _FromJSONText
 
@@ -81,11 +74,13 @@ class _Drift(_Core[SchemaType]):
         literal = _sql_literal(processor(value) if processor else value)
         return f" DEFAULT {literal}" if literal else ""
 
-    def _settle_json_defaults(self, conn: Connection, defaults: dict[str, str]) -> None:
+    def _json_defaults(
+        self, conn: Connection, defaults: dict[str, str],
+    ) -> list[tuple[Column, str, str]]:
         """A column esuls up to 0.28 added has its default as JSON in the table,
         `DEFAULT '"EUR"'`, which a process that does not know the column still
-        writes."""
-        dbapi = _dbapi_of(conn)
+        writes: those columns, with the default and what it stands for."""
+        dbapi, out = _dbapi_of(conn), []
         for col in self._table.columns:
             kind, old = col.info.get("esuls_was_json"), defaults.get(col.name.lower())
             if not kind or not old or old[0] != "'":        # a string, as esuls wrote it
@@ -97,7 +92,8 @@ class _Drift(_Core[SchemaType]):
                 continue
             if kind == "str" and self._default_sql(col, conn.dialect) != f" DEFAULT {literal}":
                 continue                # quotes of its own, for all we know
-            _change_default(dbapi, self.table_name, col.name, old, literal)
+            out.append((col, old, literal))
+        return out
 
     async def _ensure_checks(self, conn: Connection) -> list[str]:
         """Add the CHECKs declared since the table was made. Returns those it cannot, and
