@@ -15,8 +15,15 @@ warning for each, that names it and says how to drop it in a migration, and with
 A UNIQUE or a CHECK of a table made by hand is told too, as a foreign key and a NOT NULL already
 were: it is enforced, nothing in the file says who wrote it, and the class can declare it. An index
 of your own is not: one named in a file of `migrations`, or that has not a name of esuls's,
-`idx_<table>_<column>`, `idx_…_unique`, `uq_…`. A class that has not changed gives no new line on a
-table made by any version from 0.4.0 on.
+`idx_<table>_<column>`, `idx_…_unique`, `uq_…`.
+
+Each class is compared by itself: with two on one table, what only the first declares is told for the
+second, which with `strict_schema=True` raises. Declare it in both, or give `strict_schema=True` to the
+first only.
+
+A class that has not changed gives no new line on a table made by any version from 0.4.0 on, but for
+one case: a CHECK given as text with a `:word` in it, as `CHECK (tag <> ':x')`. From 0.26.0 to 0.30.0
+the table got `CHECK (tag <> 'NULL')` in its place, which since refuses that word, and is told now.
 
 ### Fixed
 
@@ -35,7 +42,8 @@ table made by any version from 0.4.0 on.
   `conn.commit()`, `conn.rollback()` and a `COMMIT`, an `END` or a `ROLLBACK` in SQL, and the next
   read saw what was written since. They raise InvalidRequestError now, as in the other blocks for
   those in SQL, and the block goes on with what it was reading. After a `with conn.begin():`, whose
-  end is one of them, the next read raises it. A block takes 25 µs more, 92 with one SELECT.
+  end is one of them, the next read raises it. The time of a block goes from 12 to 31 µs with
+  nothing in it, from about 65 to 85 with one SELECT, and 3 µs more for each other statement.
 - A table made by hand could not be used, OperationalError, if one of its indexes had a `"` in its
   name.
 

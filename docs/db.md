@@ -327,11 +327,13 @@ asyncio.run(main())
 
 `transaction(read_only=True)` gives a connection that reads: each `conn.execute()` of the
 block sees the file as the first that read it found it, and a write raises `OperationalError`.
-Nothing ends it before the end of the block: `conn.commit()`, `conn.rollback()` and a `COMMIT`, an
-`END` or a `ROLLBACK` in SQL raise `sqlalchemy.exc.InvalidRequestError`, and the block goes on. After
-a `with conn.begin():` of yours the next `conn.execute()` raises it. `conn.begin_nested()` can be
-used. To see a newer file open another block. `find` and the other methods do not use the connection:
-they see what was written since.
+`conn.commit()`, `conn.rollback()` and a `COMMIT`, an `END` or a `ROLLBACK` in SQL raise
+`sqlalchemy.exc.InvalidRequestError`, and the block goes on with the file it was reading. Other ways
+to end it are not refused: the end of a `with conn.begin():` of yours, a
+`conn.run_sync(lambda c: c.commit())`, a `commit()` or an `executescript()` of the connection of
+`sqlite3` under it. After one of those the next `conn.execute()` raises that error: no block reads a
+newer file. To read it open another block. `conn.begin_nested()` can be used. `find` and the other
+methods do not use the connection: they see what was written since.
 `await conn.execute(...)` takes `text("...")` with `:name` parameters, or the
 statements of SQLAlchemy, and gives an SQLAlchemy result. The values are those in
 the file: a `Decimal` or a `datetime` is text.
@@ -776,6 +778,11 @@ rebuilding the table is done; most of the rest is a warning in the log, and ever
 duplicates, at each use of the table, and then nothing of the above is done. Where nothing says so,
 it says nothing either.
 
+Each class is compared by itself. With two on one table, a field, an index, a `unique` or a CHECK that
+only the first declares is for the second one no longer declared: it has the warnings, and with
+`strict_schema=True` it raises. Declare them in both, or give `strict_schema=True` only to the
+`AsyncDB` of the class that declares them all.
+
 ### Migrations
 
 For what only you can say, put files in a folder `migrations` beside the database file:
@@ -910,7 +917,9 @@ either: a set or a tuple comes back as a list, a `Decimal | float` as text.
 - A field declared `bool`, `int` or `float` whose column in the file is TEXT (it was a `str`, or an alias
   up to 0.28; the log says so) is compared as a number, but for `=`, `neq`, `in` and `not_in`: they
   look at the text, and a `10` that something else wrote in a `float` is not found by `x=10`, which
-  looks for `10.0`. Rebuild the column.
+  looks for `10.0`. Rebuild the column. A program that has used the table before that, and is still
+  running, finds the right rows, but no index serves its comparisons and its order until it starts
+  again.
 - `sum` and `avg` of a `float` column with both infinities are `None`.
 - `update_many({"n_1": ...}, n=3)` raises `CompileError`: a column with the name of another
   and `_1`. Write the filter as `n__in=[3]`.
@@ -930,8 +939,9 @@ either: a set or a tuple comes back as a list, a `Decimal | float` as text.
 |---|---|---|
 | On a table with a `bool`, `int` or `float` in a [TEXT column](#known-limits), an `AsyncDB` of one class, then one of another, then one of the first again: the last read a `False` as `True`, and compared numbers as text, in the filters of a `delete_many` too | What the class declares, whichever class had the table before | Nothing |
 | With `synchronous="FULL"`, what `conn.commit()` had saved in a block that then raised, or was cancelled, had no fsync until a later write: a power cut could undo it | The block ends after that fsync, a cancelled one too | No option |
-| An index, a `unique`, a `__unique_together__` or a CHECK taken out of the class stayed in the table, and nothing said so. Nor of a UNIQUE or a CHECK of a table made by hand that the class does not declare | A [warning](#when-the-dataclass-changes) at the first use, and `RuntimeError` with `strict_schema=True`: **a program that has it may not start** | Declare it, or drop it in a migration as the warning says; or leave `strict_schema` out |
-| `transaction(read_only=True)` accepted `conn.commit()`, `conn.rollback()` and a `COMMIT` in SQL, and read a newer file after them | `sqlalchemy.exc.InvalidRequestError`. [See above](#sql-of-your-own) | Take them out; to read what was written since, end the block and open another |
+| An index, a `unique`, a `__unique_together__` or a CHECK taken out of the class stayed in the table, and nothing said so. Nor of a UNIQUE or a CHECK of a table made by hand that the class does not declare, nor, with two classes on one table, of what only the other declares | A [warning](#when-the-dataclass-changes) at the first use, and `RuntimeError` with `strict_schema=True`: **a program that has it may not start** | Declare it, in each class of the table, or drop it in a migration as the warning says; or leave `strict_schema` out |
+| A CHECK given as text with a `:word` in it, as `CHECK (tag <> ':x')`, on a table made by 0.26 to 0.30, which wrote `CHECK (tag <> 'NULL')`: the right one was added beside it, and only an info line said so | The wrong one has that warning, and `RuntimeError` with `strict_schema=True`, though the class has not changed | Rebuild the table without it; or leave `strict_schema` out |
+| `transaction(read_only=True)` accepted `conn.commit()`, `conn.rollback()` and a `COMMIT`, an `END` or a `ROLLBACK` in SQL, and read a newer file after them, and after a `with conn.begin():` | `sqlalchemy.exc.InvalidRequestError`: from them, and from the first `conn.execute()` after a `with conn.begin():`. [See above](#sql-of-your-own) | Take them out; to read what was written since, end the block and open another |
 
 ### From 0.34.2
 

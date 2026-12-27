@@ -2202,6 +2202,24 @@ async def test_what_is_removed_from_the_class_stays_with_a_warning(path, log, st
         assert await db.save(Row("5", 5, 1, 2))
 
 
+async def test_two_classes_on_a_table_are_compared_each_by_itself(path, log):
+    declared = {"__table_constraints__": ["CHECK (n < 10)"]}
+    index = ("n", int, field(default=0, metadata={"index": True}))
+    Full = make_dataclass("Full", [index, ("more", str, "")], bases=(IdModel,), namespace=dict(declared))
+    Less = make_dataclass("Less", [("n", int, 0)], bases=(IdModel,))
+    Both = make_dataclass("Both", [index, ("more", str, "")], bases=(IdModel,), namespace=dict(declared))
+    async with AsyncDB(path, "t", Full, strict_schema=True) as full, AsyncDB(path, "t", Less) as less:
+        await full.save(Full("1", 1))
+        async with AsyncDB(path, "t", Less, strict_schema=True) as strict:
+            with pytest.raises(RuntimeError, match="3 schema drift"):
+                await strict.count()
+        log.clear()
+        assert await less.count() == 1 and len(_logged(log, "WARNING")) == 3
+        assert await full.count(n__lt=5) == 1 and len(_logged(log, "WARNING")) == 3
+        async with AsyncDB(path, "t", Both, strict_schema=True) as both:
+            assert await both.count() == 1
+
+
 async def test_strict_schema_and_a_new_field_without_a_default(path):
     """A known limit: silent the first time, an error from the next start."""
     new = ([("n", int, field(kw_only=True))], {})
@@ -2433,6 +2451,32 @@ async def test_a_number_that_something_else_wrote_in_a_text_column(path):
         assert await _ids(db, x=10) == await _ids(db, x__in=[10]) == ["2"]
         assert await _ids(db, x__neq=10) == await _ids(db, x__not_in=[10]) == ["1"]
         assert await _ids(db, x__gt=9) == ["1", "2"]
+
+
+async def test_a_text_column_rebuilt_while_the_program_runs(path):
+    """The rows are right, but the index serves the comparisons after a restart only."""
+    with contextlib.closing(sqlite3.connect(path)) as other:
+        other.execute("CREATE TABLE t (id TEXT NOT NULL PRIMARY KEY, x TEXT)")
+    fields = [("x", float, field(default=0.0, metadata={"index": True}))]
+    Row = make_dataclass("Row", fields, bases=(IdModel,))
+    async with AsyncDB(path, "t", Row) as db:
+        await db.save_batch([Row(str(n), n) for n in range(9, 13)])
+    with contextlib.closing(sqlite3.connect(path)) as other:
+        other.executescript("""
+            CREATE TABLE new (id TEXT NOT NULL PRIMARY KEY, x FLOAT); INSERT INTO new SELECT * FROM t;
+            DROP TABLE t; ALTER TABLE new RENAME TO t; CREATE INDEX idx_t_x ON t (x)""")
+    in_the_next_process = make_dataclass("Row", fields, bases=(IdModel,))
+    for cls, served in (Row, False), (in_the_next_process, True):
+        ran = []
+        async with AsyncDB(path, "t", cls) as db:
+            await db.count()
+            with db._reader.connect() as conn:                  # what `find` runs its SQL on
+                conn.connection.dbapi_connection.set_trace_callback(ran.append)
+            assert [row.x for row in await db.find(x__gt=9, order_by="-x")] == [12, 11, 10]
+            assert await _ids(db, x=10) == ["10"]
+        sql, = [statement for statement in ran if "> 9" in statement]
+        plan = " ".join(row[3] for row in _sql(path, "EXPLAIN QUERY PLAN " + sql))
+        assert ("USING INDEX idx_t_x" in plan) is served, plan
 
 
 async def test_a_timeout_that_takes_a_cancellation_for_its_own(db, monkeypatch):

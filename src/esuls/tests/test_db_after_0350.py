@@ -674,6 +674,21 @@ async def test_a_unique_index_keeps_its_name_when_the_column_does_not(path, said
     assert len(said) == 1 and "UNIQUE index idx_t_email_unique on t (mail)" in said[0]
 
 
+async def test_a_check_that_older_versions_wrote_wrong(path, said):
+    """0.26.0 to 0.30.0 took the `:x` for a parameter, without a value."""
+    _run(path, "CREATE TABLE t (id TEXT PRIMARY KEY NOT NULL, email TEXT, day INTEGER, n INTEGER, CHECK (email <> 'NULL'))")
+    Row = _table(__table_constraints__=["CHECK (email <> ':x')"])
+    with pytest.raises(RuntimeError, match="strict_schema"):
+        await _use(path, Row, strict_schema=True)
+    said.clear()
+    await _use(path, Row)
+    assert any("CHECK (email <> 'NULL'): in the table" in line for line in said)
+    _migration(path, REBUILD)
+    said.clear()
+    async with AsyncDB(path, "t", Row, strict_schema=sqlite3.sqlite_version_info >= (3, 53)) as db:
+        assert await db.save(Row(email="NULL"))
+
+
 async def test_a_table_made_by_hand(path, said):
     """Its UNIQUEs and its CHECKs are told, as its foreign keys and its NOT NULLs were: they are
     enforced, nothing says who made them, and the class can declare them."""
@@ -792,10 +807,11 @@ async def test_nor_with_autocommit(names):
 
 @pytest.mark.parametrize("end", [
     lambda conn: conn.get_transaction().commit(), lambda conn: conn.get_transaction().rollback(),
-    lambda conn: conn._conn.commit(), lambda conn: conn._conn.rollback()],
-    ids=["commit", "rollback", "run_sync commit", "run_sync rollback"])
+    lambda conn: conn._conn.commit(), lambda conn: conn._conn.rollback(),
+    lambda conn: conn.connection.commit(), lambda conn: conn.connection.dbapi_connection.executescript("SELECT 1")],
+    ids=["commit", "rollback", "run_sync commit", "run_sync rollback", "sqlite3 commit", "executescript"])
 async def test_nor_under_the_block(names, end):
-    """With what is SQLAlchemy's own it can be ended, and then it reads no more."""
+    """With what is SQLAlchemy's own, or sqlite3's, it can be ended, and then it reads no more."""
     async with names.transaction(read_only=True) as conn:
         await conn.execute(COUNT)
         await names.save(_Name("since"))
