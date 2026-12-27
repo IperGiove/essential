@@ -21,6 +21,14 @@
 - `import esuls` and `from esuls import make_request` load SQLAlchemy only when a
   name of the database is used.
 
+### Changed
+
+- `add_user_agent=True` sends the `User-Agent` of a recent Chrome on Windows, the
+  same with every extra. It was one at random from a list of April 2025, that is
+  no longer updated: phones two times in three, and Chrome 39 on an iPhone.
+  Without `esuls[scraping]` each call logged a warning.
+- `esuls[scraping]` no longer installs fake-useragent.
+
 [Upgrading from 0.34.1](https://github.com/IperGiove/essential/blob/main/docs/requests.md#upgrading-from-0341)
 says what a caller can notice.
 

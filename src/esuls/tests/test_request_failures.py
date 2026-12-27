@@ -12,7 +12,7 @@ import sys
 from collections.abc import Mapping
 from functools import partial
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 from urllib.parse import urlsplit
 
 import pytest
@@ -24,6 +24,7 @@ from esuls.request_cli import (
     close_domain_client, close_shared_client, make_request, make_request_cffi, make_request_playwright,
 )
 from esuls.request_cli._playwright import _hide_headless
+from esuls.request_cli._httpx import _USER_AGENT
 from esuls.request_cli._state import _req_loop_state
 from esuls.tests._server import DRIP, DROP, Tunnel
 
@@ -158,10 +159,9 @@ class _Headers(Mapping):
     ({"X-A": "1"}, "1"),
 ], ids=["Mapping", "pairs", "dict"])
 async def test_headers_that_are_not_a_dict(client, server, headers, sent, add_user_agent):
-    with patch("esuls.request_cli._httpx._get_user_agent", AsyncMock(return_value="Some browser")):
-        await client(server.url, headers=headers, add_user_agent=add_user_agent)
+    await client(server.url, headers=headers, add_user_agent=add_user_agent)
     assert server.requests[0].headers["x-a"] == sent
-    assert (server.requests[0].headers["user-agent"] == "Some browser") is add_user_agent
+    assert (server.requests[0].headers["user-agent"] == _USER_AGENT) is add_user_agent
 
 
 @every

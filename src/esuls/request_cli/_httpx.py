@@ -6,14 +6,13 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache, partial
 from http.cookiejar import Cookie, CookieJar
-from typing import TYPE_CHECKING, Union, Optional, Dict, Any, AsyncContextManager
+from typing import Union, Optional, Dict, Any, AsyncContextManager
 from urllib.parse import unquote
 import asyncio
 import copy
 import io
 import json
 import ssl
-import threading
 import time
 from loguru import logger
 import httpx
@@ -32,9 +31,6 @@ from ._response import (
 from ._retry import _DEFAULT_TOTAL_TIMEOUT, Retry, _or_none, _with_retry
 from ._state import _Owner, _req_loop_state
 from ._url import _check_url, _extract_domain, _split_proxy, _with_params
-
-if TYPE_CHECKING:
-    from fake_useragent import UserAgent
 
 # Errors that no new attempt can solve: a redirect to "ftp://" or in a loop, a
 # URL that `_check_url` lets through and httpx does not, a redirect to
@@ -57,37 +53,13 @@ _MAX_LOST_CONNECTIONS = 10
 # Clients kept for the domains used last; those of the attempts in progress can be more.
 _MAX_DOMAIN_CLIENTS = 100
 
-_FALLBACK_USER_AGENT = (
+# That of the most used browser, for `add_user_agent`. The connection still is the
+# one of Python: where it matters, `make_request_cffi` has Chrome's. A test asks
+# for a new version here when curl_cffi has one.
+_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-    " (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    " (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
 )
-
-
-# fake_useragent.UserAgent is a sync object with no event-loop binding,
-# so its cache stays global and is guarded by a plain threading.Lock.
-_user_agent_cache: Dict[str, Optional[UserAgent]] = {"instance": None}
-_user_agent_lock = threading.Lock()
-
-
-async def _get_user_agent() -> str:
-    """Get or create cached UserAgent instance to avoid file descriptor leaks."""
-    with _user_agent_lock:
-        if _user_agent_cache["instance"] is None:
-            try:
-                from fake_useragent import UserAgent
-                _user_agent_cache["instance"] = UserAgent()
-            except (OSError, IOError, ImportError) as e:
-                # fake_useragent is optional (part of the `scraping` extra); with
-                # it absent we simply fall back to a static UA — httpx-only
-                # callers on `esuls[http]` keep working.
-                logger.warning(f"Failed to initialize UserAgent, using fallback: {e}")
-                return _FALLBACK_USER_AGENT
-
-        try:
-            return _user_agent_cache["instance"].random
-        except (AttributeError, IndexError) as e:
-            logger.warning(f"Failed to get random user agent, using fallback: {e}")
-            return _FALLBACK_USER_AGENT
 
 
 @lru_cache(maxsize=1)
@@ -432,7 +404,7 @@ async def _request_httpx(
         jar = owner.cookies.setdefault(("httpx", verify_ssl), jar)
     sent = httpx.Headers(headers or None)  # any mapping, or pairs: a dict would keep one of two with the same name
     if add_user_agent:
-        sent["User-Agent"] = await _get_user_agent()
+        sent["User-Agent"] = _USER_AGENT
     request_kwargs = {
         "json": json_data,
         "files": {name: (filename, content, content_type)

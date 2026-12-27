@@ -3,6 +3,7 @@ Tests for request_cli HTTP utilities.
 """
 import asyncio
 import json
+import re
 from contextlib import nullcontext
 from typing import Any, Dict, Optional
 from unittest.mock import AsyncMock, patch, MagicMock
@@ -15,7 +16,7 @@ from esuls.request_cli import (
     make_request_playwright,
     close_shared_client,
 )
-from esuls.request_cli._httpx import _get_user_agent, _PooledClient
+from esuls.request_cli._httpx import _USER_AGENT, _PooledClient
 from esuls.request_cli._playwright import _get_playwright_browser
 from esuls.request_cli._retry import _apply_jitter
 from esuls.request_cli._state import _req_loop_state
@@ -73,18 +74,21 @@ async def test_apply_jitter():
     print("  [PASS] Jitter calculation")
 
 
-async def test_get_user_agent_fallback():
-    """Test that _get_user_agent returns fallback on failure."""
-    with patch("esuls.request_cli._httpx._user_agent_cache", {"instance": None}):
-        # UserAgent is imported function-local (fake_useragent is an optional
-        # `scraping` dep), so patch it at its source module, not on request_cli.
-        with patch(
-            "fake_useragent.UserAgent",
-            side_effect=OSError("test"),
-        ):
-            agent = await _get_user_agent()
-            assert "Mozilla" in agent
-    print("  [PASS] UserAgent fallback on error")
+async def test_the_user_agent_is_of_a_browser_of_today():
+    """Not older than the Chrome curl_cffi has. When this fails, after an upgrade
+    of curl_cffi, write the version of Chrome of the day in `_USER_AGENT`."""
+    from curl_cffi.requests.impersonate import DEFAULT_CHROME
+
+    version = int(_USER_AGENT.partition("Chrome/")[2].partition(".")[0])
+    assert version >= int(re.search(r"\d+", DEFAULT_CHROME)[0])
+
+
+async def test_add_user_agent_is_always_the_same_desktop(server):
+    """At random, two times in three it was a phone: the site changed its page."""
+    for _ in range(10):
+        await make_request(server.url, add_user_agent=True)
+    [sent] = {request.headers["user-agent"] for request in server.requests}
+    assert "Windows NT 10.0" in sent and "Mobile" not in sent
 
 
 # ─── streaming-mock helpers ───────────────────────────────────────────────
@@ -691,7 +695,7 @@ if __name__ == "__main__":
             ("Response JSON error", test_response_json_error),
             ("Extract domain", test_extract_domain),
             ("Apply jitter", test_apply_jitter),
-            ("UserAgent fallback", test_get_user_agent_fallback),
+            ("User-Agent of today", test_the_user_agent_is_of_a_browser_of_today),
             ("make_request success", test_make_request_success),
             ("make_request retry", test_make_request_retry_on_error),
             ("make_request force_response", test_make_request_force_response),

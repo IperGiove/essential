@@ -46,6 +46,12 @@ A `Response` has `status_code`, `text`, `content` (bytes), `json()`, `headers`
 (names in lowercase) and `url` (after redirects). `text` is made from `content`
 when you first read it: for an image or a PDF, read only `content`.
 
+`make_request` and `AsyncRequest` tell the site they are `python-httpx`. With
+`add_user_agent=True` they say Chrome, which is enough for a site that reads only
+the `User-Agent`. The connection and the other headers stay those of Python: a
+site that compares them sees that it is not Chrome. Then use `make_request_cffi`,
+where all of them are Chrome's.
+
 `AsyncRequest` is used with `async with`; `.request()` takes the URL and the
 parameters of each call:
 
@@ -482,7 +488,7 @@ Pass `url` first and everything else by name. **R** `make_request`,
 | `data` | | x | x | x | | Raw body, `str` or `bytes` |
 | `form_data` | | x | x | | | Form fields. Wins over `data` |
 | `files` | | x | x | | | `{field: (filename, content, content_type)}` |
-| `add_user_agent` | `False` | x | x | | | A random browser `User-Agent`; a fixed one without `esuls[scraping]` |
+| `add_user_agent` | `False` | x | x | | | The `User-Agent` of a recent Chrome on Windows, always the same. It replaces yours |
 | `follow_redirects` | `True` | x | x | | | The other two always follow |
 | `proxy` | | x | x | | | Proxy URL. The user and the password can be written as they are: only a `%` followed by two hexadecimal digits has to be `%25` |
 | `verify_ssl` | `True` | x | | x | | `False`: no certificate check, never with secrets. `AsyncRequest(verify_ssl=)` |
@@ -540,9 +546,13 @@ asyncio.run(main())
 
 ## Upgrading from 0.34.1
 
+`esuls[scraping]` no longer installs fake-useragent. Uninstall it if nothing else
+of yours uses it.
+
 | Before | Now | For the old behaviour |
 |---|---|---|
 | With httpx, of the connections to a domain those beyond 10 were closed as soon as they were free | All 20 stay open for 30 s, for the next calls | No option. `close_domain_client(url)` closes them |
+| `add_user_agent=True` sent a `User-Agent` at random at each call, two times in three of a phone or a tablet: a site could answer with its mobile page. `download_icon` did too | One, of Chrome on Windows | Without `add_user_agent`, `headers={"User-Agent": UserAgent().random}`, with fake-useragent installed |
 | `text` was ready with the `Response` | It is made when it is first read, and kept. It takes 3 ms a MB, 30 if the body is not text | Read `response.text` as soon as you have it |
 
 ## Upgrading from 0.34
