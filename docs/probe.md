@@ -36,8 +36,8 @@ Some checks do more than read pages:
 - `--check-open-relay` asks the MX hosts to take a message for an outside
   address. It never sends `DATA`, so no mail is sent. It is off unless you ask,
   and never part of `full`.
-- `--check-plaintext-auth` sends one login step to the FTP and mail servers that
-  offer TLS, to see whether they insist on it. It never sends a password. It is
+- `--check-plaintext-auth` sends at most one login step to the FTP and mail
+  servers that offer TLS, to see whether they insist on it. It never sends a password. It is
   off unless you ask, and `full` does not use it.
 
 `full` runs `auth`, `ratelimit`, `ports` and `dns` too: leave one out with
@@ -57,7 +57,7 @@ assumed. Redirects are not followed. Counts are of one run with the defaults.
 | `methods` | PUT, DELETE, CONNECT, PATCH, TRACE advertised; TRACE answered | 1 OPTIONS and 1 TRACE. Nothing is written |
 | `ratelimit` | Whether a burst is ever refused (429, 403, 503) | `-n` requests, 60 |
 | `auth` | Whether wrong logins are ever refused | Up to `--max-attempts` (25) POSTs, one at a time |
-| `ports` | Open ports; databases and admin APIs reachable; Redis without a password; FTP and mail without TLS | A TCP connection to 39 ports, and to the one the URL names; a second to the open FTP, SSH and mail ports; one `PING` to an open Redis |
+| `ports` | Open ports; databases and admin APIs reachable; Redis without a password; FTP and mail without TLS | A TCP connection to 39 ports and to the one the URL names, or to those of `--ports`; a second to the open FTP, SSH and mail ports; one `PING` to an open Redis |
 | `tls` | Certificate expiry, names and trust; TLS 1.0 and 1.1 | Up to 4 handshakes |
 | `email` | MX, SPF, DMARC, DKIM | 3 DNS queries, and 1 for each `--selector` |
 | `dns` | Open resolver, zone transfer, DNSSEC | DNS queries; to each nameserver address 1 recursive query and 1 zone transfer attempt; 1 recursive query to the host itself when it is not the domain |
