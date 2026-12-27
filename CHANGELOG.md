@@ -47,7 +47,10 @@ same, but a filter may not find it, and a warning says so. In 0.36.0 the rows ol
 found all the same, if no index was in the way. When a CHECK refuses one for a `bool`, and no UNIQUE
 refused one before, the default stays too, and an INSERT without the field goes on. For the other types,
 and in a table without rows, a CHECK is not looked at, as in 0.36.0: the default changes, and such an
-INSERT fails. With the CHECK out of the table, the next use puts the rows right.
+INSERT fails. With the CHECK out of the table, the next use puts the rows right, but those of a `str`,
+which keep the quotes. So do, with no CHECK and no warning, the rows older than a text field that esuls up
+to 0.28 had added as an alias, if a later version has used the table with the field declared `str`: 0.36.0
+read them without. "From 0.36.0", below, says what to run.
 
 **A file already hit**: the values in the rows are right, only the index is not. This version makes the
 indexes of a table again if one that it happens to read is wrong, but it does not read them all: after a

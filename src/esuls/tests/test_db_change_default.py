@@ -159,6 +159,19 @@ async def test_a_row_older_than_the_column(path, name, use, listed):
     _is_sound(path)
 
 
+async def test_the_quotes_of_a_text_go_as_the_guide_says(path, said):
+    """Not by themselves: they may be of the text. The column is not on the list, as when 0.29 or
+    later found it declared `str`."""
+    type_, value, old, _ = TYPES["str"]
+    _added(path, old, "CREATE INDEX i ON t (v)")
+    async with AsyncDB(path, "t", _class(type_, value)) as db:
+        assert (await db.count(v=old), await db.count(v=value)) == (5, 0) and said == []
+        _run(path, """UPDATE t SET v = 'EUR' WHERE v = '"EUR"'""")
+        assert (await db.count(v=old), await db.count(v=value)) == (0, 5)
+        assert [r.v for r in await db.find()] == [value] * 5
+    _is_sound(path)
+
+
 @each_kind
 async def test_a_value_that_a_unique_holds_already(path, said, type_, value, old, now):
     """The row stays as it is, and so does what it reads: it had changed under the index, to

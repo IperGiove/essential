@@ -47,8 +47,6 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
   - as a block ends, a `save` of another task that waits behind the running statement may still go in, with the block.
 - db, found in the reviews of the database work for 0.37, already so in 0.36.0: `text(…).columns(v=db.col("v").type)` for
   the JSON columns of two classes shares one compiled statement, and the second reads with the types of the first.
-- Tests: run the suite with SQLAlchemy 2.1 too, as `latest.yml` does: only there does it see a LIKE on a column that is
-  not text (the lock: 2.0.49).
 - The guide for pdf, the next time that part is modified.
 - Projects that move to 0.34 or later: `profilazione` first (6 POST calls to check), `avascan` last (40). Both need anyio 4.16.0.
 

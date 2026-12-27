@@ -12,6 +12,7 @@ Rows proved elsewhere:
 - a loop of calls that all fail: test_db_steps.py;
 - the order of the writes, what a `save` waits for, and what is in the file of one that is
   cancelled: test_db_write_order.py;
+- a default that esuls had added, of a `bool` or of a text: test_db_change_default.py;
 - the others of "From 0.36.0": test_db_after_0350.py;
 - `save` that raises, and `skip_errors=True`: test_db_save_errors.py;
 - a `bool`, an `int` and a `float` in a TEXT column: test_db_after_split.py,
