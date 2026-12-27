@@ -48,6 +48,10 @@ class Resp:
         return self.body.decode("utf-8", errors="replace")
 
 
+# The names that stand for a layer of compression; any other is no coding.
+_CODINGS = {"gzip", "x-gzip", "deflate", "compress", "x-compress", "br", "zstd"}
+
+
 async def _read_body(r: httpx.Response, max_bytes: int) -> bytes:
     """The first `max_bytes` of the body, inflated if it is one layer of gzip or deflate.
 
@@ -55,7 +59,7 @@ async def _read_body(r: httpx.Response, max_bytes: int) -> bytes:
     chunk at once (64 KB of gzip can be 64 MB): anything else is kept as it arrived."""
     codings = r.headers.get_list("content-encoding", split_commas=True)
     codings = [c.strip().lower() for c in codings]
-    codings = [c for c in codings if c not in ("", "identity")]
+    codings = [c for c in codings if c in _CODINGS]
     inflate = None
     if codings in (["gzip"], ["deflate"]):
         wbits = zlib.MAX_WBITS | 16 if codings == ["gzip"] else zlib.MAX_WBITS

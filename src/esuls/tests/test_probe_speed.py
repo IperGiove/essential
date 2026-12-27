@@ -286,8 +286,10 @@ PLAIN = b"".join(b"line %d\n" % i for i in range(2000))
     ("br", PLAIN), ("zstd", zstd.compress(PLAIN)), ("x-unknown", PLAIN),
     ("gzip, gzip", gzip.compress(gzip.compress(bytes(100 * 1024 * 1024)))),
     ("gzip, br", gzip.compress(PLAIN)), ("br, gzip", gzip.compress(PLAIN)),
-    ("gzip, x-unknown", gzip.compress(PLAIN)),
-], ids=["br", "zstd", "unknown", "gzip-gzip", "gzip-br", "br-gzip", "gzip-unknown"])
+    ("gzip, x-gzip", gzip.compress(gzip.compress(PLAIN))),
+    ("compress, gzip", gzip.compress(PLAIN)),
+], ids=["br", "zstd", "unknown", "gzip-gzip", "gzip-br", "br-gzip", "gzip-xgzip",
+        "compress-gzip"])
 async def test_fetch_keeps_any_other_coding_as_it_arrived(coding, wire):
     r, errors = await fetched(coding, wire, max_bytes=300)
     assert errors == []
@@ -395,3 +397,13 @@ async def test_fetch_reads_the_first_member_of_a_gzip_body_as_httpx_does():
     r, _ = await fetched("gzip", wire)
     assert r.body == httpx.Response(200, headers={"Content-Encoding": "gzip"},
                                     content=iter([wire])).read() == b"first "
+
+
+@pytest.mark.parametrize("coding, pack", [
+    ("gzip, none", gzip.compress), ("utf-8, gzip", gzip.compress),
+    ("none, deflate", zlib.compress),
+])
+async def test_fetch_ignores_a_name_that_is_no_coding(coding, pack):
+    r, errors = await fetched(coding, pack(PLAIN), max_bytes=300)
+    assert errors == []
+    assert r.body == PLAIN[:300]

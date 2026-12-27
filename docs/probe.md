@@ -132,9 +132,12 @@ Of a response the probe keeps the start: 256 KB at most, less for most checks.
 It asks for `gzip` and `deflate`, and a body compressed once with one of them is
 inflated only as far as it is kept; what follows the end of the compressed
 stream is dropped. Any other `Content-Encoding` (`br`, `zstd`,
-two codings one over the other, a name it does not know) is kept as it arrived:
+two codings one over the other) is kept as it arrived:
 if it really is compressed, what a check looks for in that body is not found,
-while statuses and headers are read as usual.
+while statuses and headers are read as usual. A name that is no compression
+(`none`, `utf-8`, `identity`) is ignored. A `client` of your own that has already
+read the body (an event hook, a mock transport) has decoded it with httpx,
+without this bound.
 
 ## Reading a report
 
@@ -266,5 +269,5 @@ and `tls_port` (the `port` of `check_tls`). It does not take the `path` of
 | A response that kept arriving had no time limit | It ends after 3 times `--timeout` and is a failure | No switch: raise `--timeout` |
 | `auth` sent all its attempts to a target that answered none | If they time out and the base URL sends no status line either: 3, and one request for the base URL. Attempts refused or closed at once are all still sent | No switch. The report said "target unreachable" then too |
 | Each check of `full` opened its own connections | `headers`, `exposed`, `cors`, `methods`, `paths` share them | Run each check with its own command |
-| A body was decoded from every coding httpx knows: `gzip`, `deflate`, several one over the other, and `br` and `zstd` with their packages installed, which were then asked for | One layer of `gzip` or `deflate`; anything else is kept as it arrived, and only these two are asked for | No switch |
+| A body was decoded from every coding httpx knows: `gzip`, `deflate`, several one over the other, and `br` and `zstd` with their packages installed, which were then asked for | One layer of `gzip` or `deflate`; another coding, or two, is kept as it arrived, and only these two are asked for | No switch |
 | A `client` of your own chose `Accept-Encoding` | The probe sends `gzip, deflate` | `ProbeOptions(headers={"Accept-Encoding": ...})`, or `-H` |
