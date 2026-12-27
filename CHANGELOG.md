@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.37.0 — 2026-12-27
 
 What to look for in a program:
 [From 0.36.0](https://github.com/IperGiove/essential/blob/main/docs/db.md#from-0360).
