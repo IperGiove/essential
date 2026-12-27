@@ -2,11 +2,14 @@
 fails on the code before its fix."""
 import asyncio
 import contextlib
+import enum
 import errno
 import gc
 import inspect
+import pickle
 import re
 import sqlite3
+import threading
 import time
 import weakref
 from dataclasses import dataclass, field, make_dataclass
@@ -15,7 +18,7 @@ import anyio
 import pytest
 import sqlalchemy.exc as sa_exc
 from loguru import logger
-from sqlalchemy import CheckConstraint, text
+from sqlalchemy import CheckConstraint, select, text
 
 import esuls.db_cli as db_cli
 from esuls.db_cli import AsyncDB, IdModel
@@ -97,36 +100,151 @@ async def test_nor_is_the_table_checked_again_for_it(path, monkeypatch):
     assert checked == [_Flag, _Name]
 
 
-def _one_that_refers_to_itself():
-    """The reader of its JSON, which its `Table` has, holds the class."""
+def _a_number():
     @dataclass
     class Once(IdModel):
-        kids: list[Kid] = field(default_factory=list)
+        n: int = 0
+    return Once, {}
+
+
+# What the type of a column has of the caller's, and refers to the class of the rows.
+
+def _itself():
+    @dataclass
+    class Once(IdModel):
+        n: int = 0
+        its: list[Kid] = field(default_factory=list)
 
     @dataclass
     class Kid:
         parent: Once | None = None
-    return Once
+    return Once, {"its": [Kid()]}
 
 
-@pytest.mark.parametrize("make", [
-    lambda: make_dataclass("Once", [("n", int, 0)], bases=(IdModel,)), _one_that_refers_to_itself],
-    ids=["a number", "itself"])
-async def test_a_class_made_for_one_use_is_let_go(path, make):
-    """There is a `Table` for each class, and it does not keep the class."""
-    async with AsyncDB(path, "t", _Name) as db:
-        await db.save(_Name("1"))
+def _an_enum_that_makes_it():
+    class Kind(enum.Enum):
+        A = "a"
+
+        def row(self):
+            return Once(its=self)
+
+    @dataclass
+    class Once(IdModel):
+        n: int = 0
+        its: Kind | None = None
+    return Once, {"its": Kind.A}
+
+
+def _keys_that_make_it():
+    class Kind(enum.Enum):
+        A = "a"
+
+        def row(self):
+            return Once(its={self: 1})
+
+    @dataclass
+    class Once(IdModel):
+        n: int = 0
+        its: dict[Kind, int] = field(default_factory=dict)
+    return Once, {"its": {Kind.A: 1}}
+
+
+CLASSES = [_a_number, _itself, _an_enum_that_makes_it, _keys_that_make_it]
+
+
+async def _streamed(db):
+    return [row async for row in db.stream()]
+
+
+USES = {
+    "count": lambda db, row: db.count(),
+    "save": lambda db, row: db.save(row),
+    "save_batch": lambda db, row: db.save_batch([row]),
+    "get_by_id": lambda db, row: db.get_by_id("1"),
+    "find": lambda db, row: db.find(n__gte=0, order_by="n"),
+    "fetch_all": lambda db, row: db.fetch_all(),
+    "find_columns": lambda db, row: db.find_columns([name for name in ("its", "n") if hasattr(row, name)]),
+    "aggregate": lambda db, row: db.aggregate(sum="n"),
+    "stream": lambda db, row: _streamed(db),
+    "update_fields": lambda db, row: db.update_fields("1", n=2, **{name: row.its for name in ("its",) if hasattr(row, name)}),
+    "update_many": lambda db, row: db.update_many({"n": 3}, n__gt=0),
+    "delete": lambda db, row: db.delete("1"),
+    "delete_many": lambda db, row: db.delete_many(n__gt=5),
+}
+
+
+@pytest.mark.parametrize("make", CLASSES)
+@pytest.mark.parametrize("use", USES)
+async def test_a_class_made_for_one_use_is_let_go(path, make, use):
+    """There is a `Table` for each class, and nothing of the file or of its connections keeps the
+    class by it."""
+    async with AsyncDB(path, "t", make()[0]) as db:
+        await db.save(db.schema_class("1", n=1))
         made = []
-        for _ in range(5):
-            cls = make()
+        for _ in range(3):
+            cls, values = make()
             made.append(weakref.ref(cls))
-            assert await AsyncDB(path, "t", cls).count() == 1
-        del cls
+            await USES[use](AsyncDB(path, "t", cls), cls("1", n=1, **values))
+        del cls, values
         await AsyncDB(path, "t", _Name).count()
-        gc.collect()
-        # One may stay: SQLAlchemy keeps the statements it has compiled, the last 500 different
-        # ones, with the `Table` that each was first made for. The others' are the same.
-        assert sum(ref() is not None for ref in made) <= 1
+        # SQLAlchemy keeps the last 500 statements that it has compiled, with their Tables.
+        db._reader.clear_compiled_cache()
+        for writer in db._file.opened.writers:
+            writer.engine.clear_compiled_cache()
+        for _ in range(3):                          # what one lets go of may hold another
+            gc.collect()
+        assert [ref() for ref in made] == [None] * 3
+
+
+def _kind(its):
+    return type(its if isinstance(its, enum.Enum) else next(iter(its)))
+
+
+@pytest.mark.parametrize("make", CLASSES[1:])
+@pytest.mark.parametrize("read", ["stream", "statement", "thread"])
+async def test_rows_still_to_be_read_when_nothing_else_has_their_class(path, make, read, monkeypatch):
+    """What makes their values is there as long as they are."""
+    cls, values = make()
+    async with AsyncDB(path, "t", _Name) as other:
+        await other.count()
+        async with AsyncDB(path, "t", cls) as db:
+            await db.save_batch([cls(str(n), n=n, **values) for n in range(9)])
+        db = AsyncDB(path, "t", cls)
+        await db.count()
+        kind, alive, go_on = _kind(values["its"]), weakref.ref(cls), threading.Event()
+        if read == "stream":
+            rows = db.stream(batch_size=2)
+            seen = [(await anext(rows)).its]
+        elif read == "statement":
+            block = other.transaction(read_only=True)
+            result = await (await block.__aenter__()).execute(select(db._table), execution_options={"yield_per": 2})
+            seen = [result.fetchone().its]
+        else:
+            started = threading.Event()
+            real = db_cli._FastRead.rows
+
+            def _slow(query, *args):
+                started.set()
+                go_on.wait(10)
+                return real(query, *args)
+            monkeypatch.setattr(db_cli._FastRead, "rows", _slow)
+            work = asyncio.create_task(db.find(n__gte=0, order_by="n"))
+            await asyncio.to_thread(started.wait, 10)
+            seen = []
+        del db, cls, values
+        other._reader.clear_compiled_cache()
+        for _ in range(3):
+            gc.collect()
+        assert alive() is not None
+        if read == "stream":
+            seen += [row.its async for row in rows]
+        elif read == "statement":
+            seen += [row.its for row in result]
+            await block.__aexit__(None, None, None)
+        else:
+            go_on.set()
+            seen += [row.its for row in await work]
+        assert len(seen) == 9 and {_kind(its) for its in seen} == {kind}
 
 
 async def test_a_class_does_not_keep_the_files_it_was_used_with(tmp_path):
@@ -144,10 +262,10 @@ async def test_a_class_does_not_keep_the_files_it_was_used_with(tmp_path):
     assert [ref() for ref in files] == [None, None]
 
 
-@pytest.mark.parametrize("how", ["subclass", "copy"])
+@pytest.mark.parametrize("how", ["subclass", "copy", "pickle"])
 async def test_a_class_does_not_take_the_table_of_another(path, how):
     """What esuls keeps on a class is seen from its subclasses, and goes into a copy of its
-    names, as `dataclass(slots=True)` makes one."""
+    names, as `dataclass(slots=True)` makes one, and `cloudpickle` for another process."""
     async with AsyncDB(path, "t", _Name) as db:
         await db.save(_Name("1"))
     if how == "subclass":
@@ -155,6 +273,8 @@ async def test_a_class_does_not_take_the_table_of_another(path, how):
     else:
         kept = {name: value for name, value in vars(_Name).items() if name.startswith("_esuls")}
         assert kept
+        if how == "pickle":
+            kept = pickle.loads(pickle.dumps(kept))
         Other = make_dataclass("Other", [("n", int, 0), ("more", str, "x")], bases=(IdModel,), namespace=kept)
     async with AsyncDB(path, "t", Other) as db:
         await db.save(Other("2", more="y"))

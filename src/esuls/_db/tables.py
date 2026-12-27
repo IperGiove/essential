@@ -95,14 +95,24 @@ def _shared_table(file: _File, table_name: str, schema_class: type) -> tuple[Met
         return metadata, table
 
 
-def _tables_of(cls: Any) -> weakref.WeakKeyDictionary[_File, dict[str, Table]]:
+class _Tables(weakref.WeakKeyDictionary):
     """The Tables of a class, by file and by name. On the class: a Table refers to it when a
-    field does, through the reader of its JSON, and a file that had them would keep it for good.
-    With whose they are: a class made with the names of another has got these too."""
-    kept = cls.__dict__.get("_esuls_tables")
-    if kept is None or kept[0]() is not cls:
-        kept = cls._esuls_tables = weakref.ref(cls), weakref.WeakKeyDictionary()
-    return kept[1]
+    field does (`_WithTheCallers`), and a file that had them would keep it for good."""
+
+    def __init__(self, cls: type) -> None:
+        super().__init__()
+        # A class made with the names of another has got these too.
+        self.of = weakref.ref(cls)
+
+    def __reduce__(self) -> tuple[type[_Tables], tuple[type]]:
+        return _Tables, (object,)       # of no class: `cloudpickle` of one for another process
+
+
+def _tables_of(cls: Any) -> _Tables:
+    tables = cls.__dict__.get("_esuls_tables")
+    if tables is None or tables.of() is not cls:
+        tables = cls._esuls_tables = _Tables(cls)
+    return tables
 
 
 def _hold(metadata: MetaData, table: Table) -> None:

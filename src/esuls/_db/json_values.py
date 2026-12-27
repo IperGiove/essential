@@ -19,7 +19,7 @@ from sqlalchemy.types import TypeDecorator
 
 from .common import _B64_PREFIX, _resolve_alias, _unwrap_optional
 from .decimals import _to_decimal
-from .values import _enum_member, _is_clause
+from .values import _enum_member, _is_clause, _WithTheCallers
 
 
 def _json_encode_default(v: Any) -> Any:
@@ -99,7 +99,7 @@ def _stringify_dict_key(k: Any) -> Any:
     return k
 
 
-class _JSONDecorator(TypeDecorator):
+class _JSONDecorator(_WithTheCallers):
     """A list, dict, set or nested dataclass, as JSON text. Never for a `str`
     column: '123' would come back as an int.
 
@@ -107,8 +107,8 @@ class _JSONDecorator(TypeDecorator):
     JSON does not have stays lost: a tuple or a set is read back as a list, and the
     keys of a nested dict (`List[Dict[int, X]]`) as text.
     """
-    impl = Text
     cache_ok = True
+    callers = "_key_coercion", "_reader"
 
     class comparator_factory(TypeDecorator.Comparator):
         def operate(self, op: Callable[..., Any], *other: Any, **kwargs: Any) -> Any:
@@ -170,6 +170,8 @@ class _JSONDecorator(TypeDecorator):
         if self._reader is not None:
             try:
                 return self._reader(decoded)
+            except ReferenceError:
+                raise                   # never: see `_WithTheCallers`
             except Exception:
                 pass                # data of another shape: give it back as it is
         if self._key_coercion is not None and isinstance(decoded, dict):

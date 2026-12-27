@@ -8,6 +8,7 @@ import functools
 import json
 import math
 import uuid
+import weakref
 from collections.abc import Callable
 from datetime import UTC, date, datetime, time
 from decimal import Decimal
@@ -199,11 +200,32 @@ class _UUIDDecorator(TypeDecorator):
             return _read_old_json(value, uuid.UUID)
 
 
-class _EnumDecorator(TypeDecorator):
+class _WithTheCallers(TypeDecorator):
+    """A type that has something of the caller's, in the attributes `callers`: an Enum, what
+    makes the objects of a JSON field.
+
+    An engine's dialect keeps the copy it has made of a type for as long as the type lives. What
+    is the caller's may refer to the class of the rows, and that has its Tables (`_tables_of`),
+    with the type: the copy has it weakly, or none of them would ever be let go. The type itself
+    has it, and is in the Table and in every statement whose rows are still to be read.
+    """
+    impl = Text
+    callers: tuple[str, ...] = ()
+
+    def _gen_dialect_impl(self, dialect: Dialect) -> TypeEngine[Any]:
+        kept = super()._gen_dialect_impl(dialect)
+        kept.__dict__.pop("_static_cache_key", None)            # they are in it too
+        for name in self.callers:
+            if (its := getattr(kept, name)) is not None:
+                setattr(kept, name, weakref.proxy(its))
+        return kept
+
+
+class _EnumDecorator(_WithTheCallers):
     """An Enum by its `value`: `impl_cls=Integer` for IntEnum and IntFlag, `Text` for
     the others."""
-    impl = Text
     cache_ok = True
+    callers = "enum_cls",
 
     class comparator_factory(TypeDecorator.Comparator):
         def operate(self, op: Callable[..., Any], *other: Any, **kwargs: Any) -> Any:
