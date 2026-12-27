@@ -245,9 +245,10 @@ class _Writing(_Reading[SchemaType]):
         "database is locked".
 
         An error is raised, with and without `conn=`. `skip_errors=True` logs those of the
-        database and returns False, and so for an object of another class. Other mistakes
-        of the caller (`ValueError`) are always raised; without `conn=`, those of preparing
-        the table too.
+        database and returns False, and so for an object of another class. The others are
+        raised all the same: a mistake in the call (`ValueError`), `strict_schema`
+        (`RuntimeError`). Without `conn=` so is any error of preparing the table, at its
+        first use, also of the database.
 
         `conn=`: write inside the caller's `transaction()`, also that of another
         AsyncDB on the same file.

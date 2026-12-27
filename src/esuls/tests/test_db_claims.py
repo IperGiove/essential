@@ -1211,14 +1211,20 @@ async def test_a_table_that_cannot_be_prepared_in_a_block(db, path):
         "foreign_key": "nowhere.id"}))], bases=(IdModel,))
     with contextlib.closing(sqlite3.connect(path)) as other:
         other.execute("CREATE TABLE strict (id TEXT PRIMARY KEY, n TEXT, name TEXT, email TEXT)")
-    async with (AsyncDB(path, "children", Child) as children,
-                AsyncDB(path, "strict", _Row, strict_schema=True) as strict, db.transaction() as conn):
-        with pytest.raises(sa_exc.NoReferencedTableError):
-            await children.save(Child(), conn=conn)
-        assert await children.save(Child(), conn=conn, skip_errors=True) is False
-        with pytest.raises(RuntimeError, match="strict_schema"):
-            await strict.save(_Row(), conn=conn, skip_errors=True)
-        await db.save(_Row("1"), conn=conn)
+        other.execute("CREATE TABLE idx_indexed_rank (id)")             # the name of an index
+    async with (AsyncDB(path, "children", Child) as children, AsyncDB(path, "indexed", _Indexed) as indexed,
+                AsyncDB(path, "strict", _Row, strict_schema=True) as strict):
+        async with db.transaction() as conn:
+            for table, item, error in ((children, Child(), sa_exc.NoReferencedTableError),
+                                       (indexed, _Indexed(), sa_exc.OperationalError)):
+                with pytest.raises(error):
+                    await table.save(item, conn=conn)
+                assert await table.save(item, conn=conn, skip_errors=True) is False
+            with pytest.raises(RuntimeError, match="strict_schema"):
+                await strict.save(_Row(), conn=conn, skip_errors=True)
+            await db.save(_Row("1"), conn=conn)
+        with pytest.raises(sa_exc.OperationalError, match="already a table named"):
+            await indexed.save(_Indexed(), skip_errors=True)            # without conn=
     assert await _ids(db) == ["1"]
 
 
@@ -1320,13 +1326,36 @@ async def test_tasks_in_a_block_save_no_time(db, path):
 
 
 async def test_in_which_order_the_tasks_of_a_block_write(db):
-    """That in which each comes to its write: here the first of the `gather` is the last."""
+    """That in which each comes to its write: that of the `gather` if they do not wait before it;
+    here, if they do, its first is the last."""
     async def _write(n, after):
         await asyncio.sleep(after)
         await db.save(_Row("1", n), conn=conn)
     async with db.transaction() as conn:
         await asyncio.gather(_write(1, 0.05), _write(2, 0))
     assert (await db.get_by_id("1")).n == 1
+    async with db.transaction() as conn:
+        await asyncio.gather(*[db.save(_Row("1", n), conn=conn) for n in range(20)])
+    assert (await db.get_by_id("1")).n == 19
+
+
+async def test_what_was_read_before_the_block_may_have_changed(db):
+    async def _add_one(how):
+        row = await db.get_by_id("1")
+        both.append(row)
+        while len(both) < 2:                    # both have read, and none has written
+            await asyncio.sleep(0)
+        async with db.transaction() as conn:
+            if how == "col":
+                return await db.update_fields("1", n=db.col("n") + 1, conn=conn)
+            if how == "read again":
+                row.n = (await conn.execute(text("SELECT n FROM rows WHERE id = '1'"))).scalar_one()
+            await db.update_fields("1", n=row.n + 1, conn=conn)
+    for how, n in ("read before", 1), ("col", 2), ("read again", 2):
+        await db.save(_Row("1", 0))
+        both = []
+        await asyncio.gather(_add_one(how), _add_one(how))
+        assert (await db.get_by_id("1")).n == n, how
 
 
 async def test_a_block_that_waits_keeps_the_other_writes_waiting(db, path):

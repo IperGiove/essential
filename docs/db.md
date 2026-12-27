@@ -485,7 +485,7 @@ raises for:
 - a `save` without `conn=` inside a [block](#transactions) on the same file (`RuntimeError`);
 - a table that cannot be prepared at its first use: a migration that fails,
   `strict_schema`, a file locked for too long, a [foreign key](#declaring-a-table) to a table without
-  its `AsyncDB`. With `conn=` that foreign key too gives `False`.
+  its `AsyncDB`. With `conn=` that foreign key gives `False`, as any other error of the database there.
 
 ## Transactions
 
@@ -539,9 +539,13 @@ network, files or computing, goes before the block, with `gather` or `create_tas
 the block, a `save_batch` or a loop saves what it gave.
 
 - The block has one connection, that does one write at a time: more tasks save no time.
-- They write in the order in which each comes to it, not that of the `gather`; and one that nobody
-  awaits may be still running when the block ends.
+- They write in the order in which each comes to it, which need not be that of the `gather`; and one
+  that nobody awaits may be still running when the block ends.
 - While the block waits for the network, the other writes of the file wait for the block.
+
+What you read before the block may have changed by the time you write: for a new value made from the
+old one use `update_fields(id, n=db.col("n") + 1, conn=conn)`, or read it again in the block with
+`conn.execute()`.
 
 ```python
 import asyncio
@@ -912,21 +916,32 @@ either: a set or a tuple comes back as a list, a `Decimal | float` as text.
 
 | Before | Now | For the old behaviour |
 |---|---|---|
-| `save(item)`, on an error of the database or for an object of another class: a warning in the log, and `False` | It raises the [error](#errors), as `save(item, conn=conn)` did already | `save(item, skip_errors=True)` |
+| `save(item)`, or with `skip_errors=None`, on an error of the database or for an object of another class: a warning in the log, and `False` | It raises the [error](#errors), as `save(item, conn=conn)` did already | `save(item, skip_errors=True)` |
 
-Look at each `save` of your program that has neither `conn=` nor `skip_errors=`:
+Look at each `save` of your program that has no `conn=` and does not give `True` or `False` for
+`skip_errors`:
 
+- **`skip_errors=None`**, also by position, `db.save(x, None)`, or handed on by a function of yours: it
+  was the default, and now it is as `False`.
 - **Nothing looks at what it gives.** Where it failed, what you saved was lost and only the log said so.
   Now it raises. The log of the old version says what was lost: search it for
   `save(): DB error (skipped)` and `save(): expected`.
 - **`if not await db.save(x)`**, or a count of the `True`: an error does not get there any more. Catch
   it, or write `skip_errors=True`.
-- **A loop that went on after a bad row** ends there, and a `gather` raises the first error. Use
-  `save_each`, or `skip_errors=True`.
+- **A loop that went on after a bad row** ends there. Use `save_each`, or `skip_errors=True`.
+- **Tasks that work together**, each with its `save`: at the first error a `TaskGroup` cancels the
+  others. A `gather` raises it and leaves them at work, but `asyncio.run()` cancels them if it ends before
+  they do, as when that error ends the program. What a cancelled task had still to save is not saved.
+  With `skip_errors=True` they all go on, as before.
 - **A duplicate you expect**: with `skip_errors=True` the row in the file stays as it is, as before.
   With `on_conflict="email"` the new one replaces it.
 - **A task that nobody awaits**, `asyncio.create_task(db.save(x))`: the error comes as `Task exception was
   never retrieved`, in the log of `asyncio`.
+- **An error that is caught or kept, and that nobody looks at**: nothing says it any more, where the old
+  version wrote a warning for each. So with `except Exception: pass`; with
+  `gather(…, return_exceptions=True)` and `asyncio.run_coroutine_threadsafe(db.save(x), loop)`, if you do not
+  look at what they give; and with the errors of a `gather` after the first. Look at them, or write
+  `skip_errors=True`.
 
 ### From 0.34.0 or 0.34.1
 

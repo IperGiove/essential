@@ -111,6 +111,104 @@ async def test_where_save_gave_false(path, caplog):
     assert isinstance(said.exc_info[1], sa_exc.IntegrityError)
 
 
+async def test_skip_errors_none_is_as_false(path):
+    Row = _class(("n", int, 0), __table_constraints__=["CHECK (n < 10)"])
+
+    async def _mine(item, skip_errors=None):
+        return await db.save(item, skip_errors)
+    async with AsyncDB(path, "t", Row) as db:
+        for call in (db.save(Row("1", 10), skip_errors=None), db.save(Row("1", 10), None), _mine(Row("1", 10))):
+            with pytest.raises(sa_exc.IntegrityError):
+                await call
+        assert await _mine(Row("1", 10), True) is False
+
+
+@pytest.mark.parametrize("how, skip_errors, saved", [
+    ("TaskGroup", False, []), ("TaskGroup", True, ["1", "2"]),
+    ("gather", False, []), ("gather", True, ["1", "2"]),
+    ("gather, and goes on", False, ["1", "2"]),
+])
+def test_tasks_that_work_together(path, how, skip_errors, saved):
+    """Three that fetch and save, the first a bad row: 0.34.2 saved the other two."""
+    Row = _class(("n", int, 0), __table_constraints__=["CHECK (n < 10)"])
+
+    async def _main():
+        fetched = asyncio.Event()
+
+        async def _fetch_and_save(row):
+            if row.n != 10:
+                await fetched.wait()
+            return await db.save(row, skip_errors=skip_errors)
+        db = AsyncDB(path, "t", Row)
+        await db.count()
+        rows = Row("bad", 10), Row("1", 1), Row("2", 1)
+        asyncio.get_running_loop().call_later(0.2, fetched.set)
+        if how == "TaskGroup":
+            async with asyncio.TaskGroup() as group:
+                for row in rows:
+                    group.create_task(_fetch_and_save(row))
+            return
+        tasks = [asyncio.create_task(_fetch_and_save(row)) for row in rows]
+        try:
+            await asyncio.gather(*tasks)
+        except sa_exc.IntegrityError:
+            if how == "gather":
+                raise
+            assert await asyncio.gather(*tasks[1:]) == [True, True]
+
+    if skip_errors or how == "gather, and goes on":
+        asyncio.run(_main())
+    else:
+        with pytest.raises((sa_exc.IntegrityError, ExceptionGroup)) as info:
+            asyncio.run(_main())
+        errors = getattr(info.value, "exceptions", [info.value])
+        assert [type(error) for error in errors] == [sa_exc.IntegrityError]
+    with contextlib.closing(sqlite3.connect(path)) as other:
+        assert [id for id, in other.execute("SELECT id FROM t ORDER BY id")] == saved
+
+
+@pytest.mark.parametrize("skip_errors", [False, True])
+async def test_an_error_that_nobody_looks_at(path, caplog, skip_errors):
+    Row = _class(("n", int, 0), __table_constraints__=["CHECK (n < 10)"])
+
+    async def _caught():
+        with contextlib.suppress(Exception):
+            await save()
+
+    async def _return_exceptions():
+        await asyncio.gather(save(), return_exceptions=True)
+
+    async def _from_a_thread():
+        loop = asyncio.get_running_loop()
+        future = await asyncio.to_thread(asyncio.run_coroutine_threadsafe, save(), loop)
+        while not future.done():
+            await asyncio.sleep(0.001)
+
+    async def _after_the_first():
+        tasks = [asyncio.create_task(save()) for _ in range(3)]
+        with contextlib.suppress(sa_exc.IntegrityError):
+            await asyncio.gather(*tasks)
+        await asyncio.wait(tasks)
+    lines = []
+    sink = logger.add(lambda m: lines.append(m.record["message"]), level="WARNING")
+    try:
+        async with AsyncDB(path, "t", Row) as db:
+            await db.count()
+
+            def save():
+                return db.save(Row("1", 10), skip_errors=skip_errors)
+            for call, errors in (_caught, 1), (_return_exceptions, 1), (_from_a_thread, 1), (_after_the_first, 3):
+                lines.clear()
+                await call()
+                gc.collect()
+                await asyncio.sleep(0)
+                assert len(lines) == (errors if skip_errors else 0), call
+                assert all("CHECK constraint failed" in line for line in lines)
+    finally:
+        logger.remove(sink)
+    assert [record.message for record in caplog.records if record.name == "asyncio"] == []
+
+
 # ─── From 0.34.0 ─────────────────────────────────────────────────────────
 
 async def test_a_number_in_a_text_column(path):

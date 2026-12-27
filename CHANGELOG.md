@@ -8,14 +8,18 @@
 UNIQUE, a CHECK, a foreign key, a value that the column cannot hold, `database is locked`) and for
 an object of another class. An `await db.save(x)` whose result nobody looked at lost the data in
 silence, where `save_batch`, `update_*`, `delete*` and `save(conn=)` raised. Now it raises too:
-`skip_errors` is False by default, with and without `conn=`. `skip_errors=True` does all that the
-old default did. What to look for in a program:
+`skip_errors` is False by default, with and without `conn=`, and `None`, the old default, is as
+False. `skip_errors=True` does all that the old default did. An error that the program catches or
+keeps, and does not look at, as with `gather(…, return_exceptions=True)`, has no warning in the log
+any more. What to look for in a program:
 [From 0.34.2](https://github.com/IperGiove/essential/blob/main/docs/db.md#from-0342).
 
 ### Docs
 
 - docs/db.md says how to write in a `transaction()`: one task, the one that opened the block; what is
-  slow, and `gather`, go before it. The code is as it was.
+  slow, and `gather`, go before it, and what was read there may have changed. The code is as it was.
+- And that while the disk is slow the writes of one row, and the end of a `transaction()`, run in a
+  thread: so they do since 0.28.
 
 ## 0.34.2 — 2026-12-27
 
