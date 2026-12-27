@@ -293,6 +293,8 @@ async def _domain_client(
             _count_connections(owner, pooled)
             if not pooled.attempts:
                 owner.idle[key] = None
+                if owner.connections > _MAX_ALL_CONNECTIONS:
+                    _close_idle_clients(owner)
 
 
 def _close_idle_clients(owner: _Owner) -> None:

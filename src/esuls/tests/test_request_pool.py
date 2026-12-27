@@ -81,10 +81,13 @@ async def test_over_the_connections_the_least_recently_used_are_closed(server, l
     await make_request(d)
     assert sorted(pooled()) == sorted([a, c, d])
     assert await open_connections(server, 3) == 3
-    # With more than that in progress, nothing else is kept.
-    await asyncio.gather(*[make_request(d) for _ in range(6)])
-    assert pooled() == [d]
+    # Calls in progress can have more, and nothing else is kept; at their end 4 again.
+    calls = [asyncio.create_task(make_request(url)) for url in (c, d) for _ in range(3)]
     assert await open_connections(server, 6) == 6
+    assert sorted(pooled()) == sorted([c, d])
+    await asyncio.gather(*calls)
+    assert len(pooled()) == 1
+    assert await open_connections(server, 3) == 3
 
 
 async def test_the_connections_are_counted_again_when_the_site_closes_them(server, limits):

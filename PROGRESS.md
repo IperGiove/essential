@@ -3,8 +3,8 @@
 Open items only, at most 60 lines. Rewrite, never prepend; a closed item is deleted (git log keeps it).
 
 ## In progress
-- 0.36.0 of `request_cli/`, branch `speed-request`: the pool is being made again after its review; `probe/` and
-  `download_icon.py`, branch `audit/speed-probe-icon`: approved, to merge. Then the release.
+- 0.36.0 of `request_cli/`, branch `speed-request`: the pool was made again after its review, a second review is to do;
+  `probe/` and `download_icon.py`, branch `audit/speed-probe-icon`: approved, to merge. Then the release.
 - db: files of esuls up to 0.28 refused instead of converted (~300 lines less in `_db/`), for a version after 0.35.0:
   written and tested in `.tmp/nofmt` of the owner's Fedora checkout, on 0.33.0; to move onto main, stress, review.
 - Audit of `request_cli/`, `download_icon.py` and the HTTP part of `probe/`: bugs, speed (measured), Python quality
@@ -19,7 +19,8 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
 - httpcore 1.0.9, https without a proxy and `http2=True`: of the calls that share a connection being made, one that is
   cancelled or out of time makes the pool forget it, and no closing closes it. httpx alone does it too; as in 0.34.0.
 - httpcore 1.0.9, a call cancelled at one exact step: as its connection has been made or its answer has ended, one of the
-  20 places is lost until the client is closed; as an HTTP/2 one begins, the others on it get a raw `ValueError`.
+  20 places is lost until the client is closed; as an HTTP/2 one begins, the others on it get a raw `ValueError`, or
+  h2's `ProtocolError` if that connection is closing. 0.34.1 has both too.
 - Audit, `download_icon.py` (no tests today): downloads up to 100 MB before its 10 MB limit; a name with `../` from the
   URL; image checks on the event loop.
 - Audit, `probe/`: no time limit for a whole response; checks one after another, each with new connections.
