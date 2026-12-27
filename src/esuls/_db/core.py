@@ -67,11 +67,12 @@ def _columns_with_index(table: Table) -> tuple[set[str], set[str]]:
     # Not a Decimal one: it is compared by number, and its index by text cannot
     # serve that (see `_DEC_COLLATION`).
     served = {c.name for c in table.columns if not isinstance(c.type, _DecimalDecorator)}
-    pk = {c.name for c in table.primary_key}
+    # Of a primary key of two columns only the first: its index serves no search by the other.
+    pk = {c.name for c in list(table.primary_key)[:1]}
     unique = {c.name for c in table.columns if c.unique} | {
         ix.columns[0].name for ix in table.indexes if ix.unique and len(ix.columns) == 1}
     indexed = pk | unique | {c.name for ix in table.indexes for c in ix.columns}
-    if len(pk) == 1:
+    if len(table.primary_key) == 1:
         unique |= pk
     return indexed & served, unique & served
 
@@ -116,9 +117,12 @@ class _Core(Generic[SchemaType]):
         synchronous: str | None = None,
     ) -> None:
         """
-        `strict_schema=True` raises `RuntimeError` where the table differs from the
-        dataclass (a type, a NOT NULL that could not be added, a column no longer
-        declared) instead of logging a warning.
+        `strict_schema=True` raises `RuntimeError` where a difference between the table
+        and the dataclass would be a warning or an error in the log: a type, a NOT NULL that
+        could not be added, a column no longer declared, duplicates where it is now unique.
+        Not every difference is: an index, a UNIQUE or a CHECK no longer declared stays in
+        silence, and so does the text of a `str` that is now a `datetime`. See "When the
+        dataclass changes" in docs/db.md.
 
         `synchronous` sets SQLite's `PRAGMA synchronous` for the FILE. Both modes
         keep the database consistent. In a power cut or a crash of the system
@@ -127,7 +131,8 @@ class _Core(Generic[SchemaType]):
         share one fsync, so the disk is waited for once per group.
 
         Every AsyncDB on a file shares its connections: their declarations must
-        agree, and come before its first use. `None` takes what the file has.
+        agree, and come before its first use. `None` takes what another one has given in
+        this program, or `"NORMAL"`: the file does not keep it.
         """
         if not is_dataclass(schema_class):
             raise TypeError(f"Schema must be a dataclass, got {schema_class}")
@@ -156,18 +161,13 @@ class _Core(Generic[SchemaType]):
         self._valid_columns: frozenset[str] = frozenset(
             f.name for f in fields(schema_class)
         )
-        # Columns individually eligible as upsert conflict targets.
-        self._conflict_targets: set[str] = {
-            f.name for f in fields(schema_class)
-            if f.metadata.get("primary_key") or f.metadata.get("unique")
-        }
-        # Composite conflict targets declared via `__unique_together__`.
-        # Stored as frozensets so the caller can pass the columns in any
-        # order: `on_conflict=("a", "b")` matches `[("b", "a")]`.
-        unique_together = getattr(schema_class, "__unique_together__", ()) or ()
-        self._composite_conflict_targets: set[frozenset[str]] = {
-            frozenset(cols) for cols in unique_together
-        }
+        # What `on_conflict` may name: a unique column, the primary key, one of
+        # `__unique_together__`. Sets, so that the caller gives the columns in any order.
+        self._conflict_targets: set[frozenset[str]] = {
+            frozenset([f.name]) for f in fields(schema_class) if f.metadata.get("unique")
+        } | {frozenset(cols) for cols in getattr(schema_class, "__unique_together__", ()) or ()}
+        if pk := frozenset(f.name for f in fields(schema_class) if f.metadata.get("primary_key")):
+            self._conflict_targets.add(pk)
         # Of the class, not of its name: another `Order`, from another module, is to
         # be checked against the table too, and so is the same one with strict_schema.
         self._db_key = (self.table_name, _class_number(schema_class), strict_schema)

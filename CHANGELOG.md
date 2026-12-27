@@ -51,6 +51,83 @@
 [Upgrading from 0.34.1](https://github.com/IperGiove/essential/blob/main/docs/requests.md#upgrading-from-0341)
 says what a caller can notice.
 
+## 0.35.0 — 2026-12-27
+
+### Breaks programs: `AsyncDB.save()` raises on an error
+
+`save(item)`, without `conn=`, logged a warning and gave False on an error of the database (a
+UNIQUE, a CHECK, a foreign key, a value that the column cannot hold, `database is locked`) and for
+an object of another class. An `await db.save(x)` whose result nobody looked at lost the data in
+silence, where `save_batch`, `update_*`, `delete*` and `save(conn=)` raised. Now it raises too:
+`skip_errors` is False by default, with and without `conn=`, and `None`, the old default, is as
+False. `skip_errors=True` does all that the old default did. An error that the program catches or
+keeps, and does not look at, as with `gather(…, return_exceptions=True)`, has no warning in the log
+any more. What to look for in a program:
+[From 0.34.2](https://github.com/IperGiove/essential/blob/main/docs/db.md#from-0342).
+
+### Docs
+
+- docs/db.md says how to write in a `transaction()`: one task, the one that opened the block; what is
+  slow, and `gather`, go before it, and what was read there may have changed. The code is as it was.
+- And that while the disk is slow the writes of one row, and the end of a `transaction()`, run in a
+  thread: `save`, `delete`, `update_fields` and the end of a block since 0.28.2, `update_many` and
+  `delete_many` since 0.31.0.
+
+## 0.34.2 — 2026-12-27
+
+### A plain `bool`, `int` or `float` in a TEXT column
+
+The column is TEXT where the field was a `NewType` or a `type X = ...` alias up to 0.28,
+or a `str`, and the table was not rebuilt. SQLite keeps a False there as '0', a string
+that is not empty: every value read back True, one saved a moment before too, and
+`flag=False` did not find the rows that held 'false'. An `int` and a `float` read back as
+strings. They are written, read, compared and ordered now as what the class declares,
+'true' and 'false' are rewritten once, and the log says that the column is TEXT. `=`,
+`neq`, `in` and `not_in` still compare text there: '10' that something else wrote in a `float`
+is not found by `x=10`, which looks for '10.0'. Rebuild the column to be rid of it.
+
+### Wrong rows deleted or updated: `conn=None` on a table with a column named `conn`
+
+It was taken for "no connection", also as a filter: `delete_many(conn=None, n=1)` deleted
+every row with `n=1`, not only those without a `conn`, and `update_many` the same;
+`update_fields(id, conn=None)` gave False and changed nothing. Now None is a filter or a value
+there, as any other. Tables without such a column were never touched by it.
+
+### Fixed
+
+- **A table that could no longer be read**: a `datetime` or a `date` in a `time` field, or a
+  `time` without a zone in a `datetime` field, was saved, and every read raised ValueError.
+  Now writing it is a StatementError (`save` logs it and gives False). So is a filter with it:
+  it compared the text, and `delete_many(clock__lt=datetime(2026, 1, 1))` deleted what was before
+  20:00.
+- `on_conflict` with columns that are not unique together, `("email", "phone")` with each
+  unique by itself, or one of a primary key of two, is a ValueError, as any other column that is
+  not unique: SQLite refused it, and `save` gave False as if the row were wrong.
+- `find(email=None)`, with `email` unique, ran on the event loop, as if one row at most had no
+  email: 100,000 of them held it for a quarter of a second. It runs in a thread, as a filter on
+  any index; the same of a filter by the second column of a primary key of two.
+- `update_fields` sets `updated_at` to now also with an expression among the values,
+  `n=db.col("n") + 1`: there it kept one given by hand. `update_many` goes on keeping it.
+- **`conn.execute()` in a `transaction()`, and in a migration, stood still on indented SQL**:
+  each space in front of the statement doubled the time to look at it, 0.9 s with 24 of them and
+  3.6 s with 26, the event loop with it.
+- `COMMIT`, `END` and `ROLLBACK` after a `;` or a U+FEFF, and `ROLLBACK TRANSACTION TO$`, whose
+  `TO$` is a name, are refused in a `transaction()` as without: the block was saved, or undone, and
+  then raised that it had been rolled back. In a migration, where a `BEGIN` counts too, SQLite
+  stopped them, as "not authorized"; now it is the RuntimeError that says why. `ROLLBACK /* c */ TO s`,
+  of a savepoint, is no longer refused for its comment, in both.
+
+### Docs
+
+- [docs/db.md](https://github.com/IperGiove/essential/blob/main/docs/db.md) says how the
+  database works now. Its examples are run by the tests, and others check what it says of types,
+  filters, errors, waits and files. The README keeps an example. What changed for who comes from
+  0.34, 0.32 or 0.28, and how to get the old behaviour back:
+  [Upgrading](https://github.com/IperGiove/essential/blob/main/docs/db.md#upgrading).
+- `execution_options={"yield_per": n}` reads the rows of `conn.execute()` little by little with a
+  `select()` of SQLAlchemy only: the README said it of `text()` too, which reads them all.
+- The links of the README lead to the guides of its own version, no longer to `main`.
+
 ## 0.34.1 — 2026-12-27
 
 ### Fixed

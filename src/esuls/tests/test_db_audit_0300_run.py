@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 import pytest
+import sqlalchemy.exc as sa_exc
 from sqlalchemy import text
 
 import esuls.db_cli as db_cli
@@ -161,7 +162,11 @@ async def test_a_thread_that_does_not_start_leaves_no_place_behind(db, monkeypat
 
 
 @linux
-def test_a_turn_that_came_too_late_leaves_no_descriptor(tmp_path):
+def test_a_turn_that_came_too_late_leaves_no_descriptor(tmp_path, monkeypatch):
+    # However long the loop stands still, no write goes on without the turn: after one the file's
+    # queue is another, whose turn is free.
+    monkeypatch.setattr(db_cli, "_TURN_STUCK", 600.0)
+    monkeypatch.setattr(db_cli, "_TURN_PATIENCE", 600.0)
     db = AsyncDB(tmp_path / "a.db", "rows", _Row)
 
     async def _use():
@@ -171,15 +176,23 @@ def test_a_turn_that_came_too_late_leaves_no_descriptor(tmp_path):
     asyncio.run(_use())
     before = len(_open_files(db.db_path))
     for _ in range(5):
-        loop = asyncio.new_event_loop()
+        loop, earlier = asyncio.new_event_loop(), threading.enumerate()
 
         async def _give_up():
-            with pytest.raises(TimeoutError):
-                await asyncio.wait_for(db.save(_Row(id="b"), skip_errors=False), 0.01)
+            save = asyncio.create_task(db.save(_Row(id="b"), skip_errors=False))
+            async with asyncio.timeout(10):
+                while (place := db._file.here().lock.turn.place) is None or not place.has_next:
+                    await asyncio.sleep(0.001)
+            save.cancel()               # and not its place, which is the queue's
+            with pytest.raises(asyncio.CancelledError):
+                await save
 
         with _held(db, db_cli._TAKE_TURN):
             loop.run_until_complete(_give_up())
-        time.sleep(0.15)                # it comes, and goes on, with the loop still
+            waiting, = [thread for thread in threading.enumerate()
+                        if thread.name == "esuls-turn" and thread not in earlier]
+        waiting.join(10)                # it comes, and goes on, with the loop still
+        assert not waiting.is_alive()
         loop.close()                    # without shutdown_asyncgens()
     asyncio.run(_use())                 # an ended loop's state goes at the next use
     assert len(_open_files(db.db_path)) <= before + 1
@@ -457,7 +470,8 @@ async def test_a_failed_fsync_is_remembered_until_the_wal_is_emptied(tmp_path):
     try:
         await db.close()
         assert file.fsync_failed is not None
-        assert not await db.save(_Row(id="c"))
+        with pytest.raises(sa_exc.StatementError, match="Input/output error"):
+            await db.save(_Row(id="c"))
         reader.close()
         await db.close()
         assert file.fsync_failed is None

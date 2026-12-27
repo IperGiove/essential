@@ -59,47 +59,24 @@ class _Writing(_Reading[SchemaType]):
         self,
         on_conflict: str | tuple[str, ...] | list[str] | None,
     ) -> tuple[str, ...]:
-        """`on_conflict` as a tuple of columns: the primary key if None; a column
-        that is unique or the primary key; several columns, each of them unique, or
-        together one of `__unique_together__`, in any order."""
+        """`on_conflict` as a tuple of columns: the primary key if None; else a column that
+        is unique, or the columns of one of `__unique_together__` or of the primary key, in
+        any order. SQLite refuses any other, two columns each unique by itself too."""
         if on_conflict is None:
             if self._pk_target is None:
                 self._pk_target = (self._pk_column().name,)
             return self._pk_target
         targets: tuple[str, ...] = (
             (on_conflict,) if isinstance(on_conflict, str) else tuple(on_conflict))
-
-        # Composite target: prefer matching a declared __unique_together__
-        # (order-insensitive via frozenset). Otherwise fall back to "every
-        # column is individually unique" — rare but harmless.
-        if len(targets) > 1:
-            if frozenset(targets) in self._composite_conflict_targets:
-                return targets
-            unknown = [c for c in targets if c not in self._conflict_targets]
-            if unknown:
-                composites = sorted(
-                    tuple(sorted(s)) for s in self._composite_conflict_targets
-                )
-                raise ValueError(
-                    f"on_conflict={on_conflict!r}: composite target not "
-                    f"declared on {self.schema_class.__name__}. Add "
-                    f"`__unique_together__ = [{tuple(targets)!r}]` to the schema, "
-                    f"or use columns that are individually primary_key=True / "
-                    f"unique=True. Available composite targets: {composites}. "
-                    f"Individually-eligible columns: {sorted(self._conflict_targets)}."
-                )
+        if len(set(targets)) == len(targets) and frozenset(targets) in self._conflict_targets:
             return targets
-
-        # Single target: must be individually unique/PK.
-        unknown = [c for c in targets if c not in self._conflict_targets]
-        if unknown:
-            raise ValueError(
-                f"on_conflict={on_conflict!r}: column(s) {unknown} are not "
-                f"declared primary_key=True or unique=True on "
-                f"{self.schema_class.__name__}. "
-                f"Available conflict targets: {sorted(self._conflict_targets)}"
-            )
-        return targets
+        raise ValueError(
+            f"on_conflict={on_conflict!r}: "
+            f"{'composite target' if len(targets) > 1 else 'column'} not declared on "
+            f"{self.schema_class.__name__} as unique, as the primary key or in "
+            f"`__unique_together__`. "
+            f"Available: {sorted(tuple(sorted(t)) for t in self._conflict_targets)}"
+        )
 
     def _item_to_row(self, item: SchemaType, *, null_id: bool = False) -> dict:
         """The values of an upsert.
@@ -250,7 +227,7 @@ class _Writing(_Reading[SchemaType]):
     async def save(
         self,
         item: SchemaType,
-        skip_errors: bool | None = None,
+        skip_errors: bool = False,
         *,
         on_conflict: str | tuple[str, ...] | list[str] | None = None,
         max_retries: int = 3,
@@ -267,20 +244,17 @@ class _Writing(_Reading[SchemaType]):
         waiting; one that breaks a constraint fails alone. After 30 s:
         "database is locked".
 
-        `skip_errors=True`, the default without `conn=`, logs the errors of the
-        database and returns False. Mistakes of the caller (`TypeError`,
-        `ValueError`) are always raised.
+        An error is raised, with and without `conn=`. `skip_errors=True` logs those of the
+        database and returns False, and so for an object of another class. The others are
+        raised all the same: a mistake in the call (`ValueError`), `strict_schema`
+        (`RuntimeError`). Without `conn=` so is any error of preparing the table, at its
+        first use, also of the database.
 
         `conn=`: write inside the caller's `transaction()`, also that of another
-        AsyncDB on the same file. Errors are then raised by default, so that the
-        block rolls back instead of committing without this write.
+        AsyncDB on the same file.
 
         `max_retries` is accepted for compatibility: the wait is bounded by time.
         """
-        if skip_errors is None:
-            skip_errors = conn is None
-        # Type check first — wrong type is a programming error path. When
-        # skip_errors=True we degrade to a warning + False; otherwise raise.
         if not isinstance(item, self.schema_class):
             if skip_errors:
                 logger.warning(
@@ -472,7 +446,7 @@ class _Writing(_Reading[SchemaType]):
         self,
         *,
         max_retries: int = _UNSET,
-        conn: ConnLike | None = None,
+        conn: ConnLike | None = _UNSET,
         **filters: Any,
     ) -> int:
         """Delete every row matching `**filters`. `conn=` runs inline.
@@ -499,7 +473,7 @@ class _Writing(_Reading[SchemaType]):
         /,
         *,
         max_retries: int = _UNSET,
-        conn: ConnLike | None = None,
+        conn: ConnLike | None = _UNSET,
         **values: Any,
     ) -> bool:
         """Update these fields of a row, by id. Concurrency and `conn=` as in `save()`.
@@ -512,17 +486,19 @@ class _Writing(_Reading[SchemaType]):
             return False
         for k in values:
             self._validate_column(k)
+        # Only auto-set updated_at if the schema actually declares it
+        # (an IdModel-only schema has no timestamp columns).
+        if self._stamps_updated:
+            values["updated_at"] = utcnow()
         for v in values.values():
             if isinstance(v, ClauseElement):
                 # An SQL expression, `n=db.col("n") + 1`, has no value to bind for the
                 # compiled statement: `update_many` builds one, for this row.
                 key: dict[str, Any] = {self._pk_column().name: record_id}
-                return (await self.update_many(values, conn=conn, **key)) > 0
+                if conn is not None:        # None is a filter, if a column has the name
+                    key["conn"] = conn
+                return (await self.update_many(values, **key)) > 0
         self._check_enums(values)
-        # Only auto-set updated_at if the schema actually declares it
-        # (an IdModel-only schema has no timestamp columns).
-        if self._stamps_updated:
-            values["updated_at"] = utcnow()
         params = {**values, _PK_BIND: record_id}
 
         if conn is not None:
@@ -549,7 +525,7 @@ class _Writing(_Reading[SchemaType]):
         /,
         *,
         max_retries: int = _UNSET,
-        conn: ConnLike | None = None,
+        conn: ConnLike | None = _UNSET,
         **filters: Any,
     ) -> int:
         """Set `values` on every row that matches `**filters` (as in `find()`), and

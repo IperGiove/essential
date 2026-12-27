@@ -7,7 +7,16 @@ from dataclasses import fields
 
 import sqlalchemy.exc as sa_exc
 from loguru import logger
-from sqlalchemy import Boolean, CheckConstraint, Column, Index, UniqueConstraint, text
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    Column,
+    Float,
+    Index,
+    Integer,
+    UniqueConstraint,
+    text,
+)
 from sqlalchemy.engine import Connection, Dialect
 from sqlalchemy.sql.elements import quoted_name
 
@@ -251,6 +260,18 @@ class _Drift(_Core[SchemaType]):
     # Each gives the issues it finds. `live`: the table's columns as PRAGMA
     # table_info has them, by name in lower case.
 
+    def _read_numbers_from_text(self, live: dict[str, str]) -> None:
+        """A `bool`, `int` or `float` whose column is TEXT in the file: made when the field
+        was an alias, up to 0.28, or a `str`. SQLite keeps 0 there as '0', which is true to
+        Python: `save()` of a False read back True. `live`: the types, by name."""
+        for name, col in self._table.columns.items():
+            if (type(col.type) in (Boolean, Integer, Float)
+                    and _normalise_sql_type(live.get(name.lower(), "")) == "TEXT"):
+                if isinstance(col.type, Boolean):
+                    col.info["esuls_was_json"] = "bool"     # perhaps 'false'
+                col.info["esuls_declared_plain"] = True
+                col.type = _FromJSONText(type(col.type)(), declared=True)
+
     def _drift_of_types(
         self, conn: Connection, live: dict, retrofit_names: set[str],
     ) -> Iterator[str]:
@@ -274,6 +295,15 @@ class _Drift(_Core[SchemaType]):
                 # Made when esuls stored this annotation as JSON or as text. Compared by
                 # number with a CAST, which no index serves.
                 col.type.live_text = True
+                if col.info.get("esuls_declared_plain"):
+                    yield (
+                        f"column {self.table_name}.{name}: type drift (DB declared "
+                        f"{live_type!r}, schema would declare {declared_ddl!r}). Read and "
+                        f"compared as {declared_ddl}, without an index if by order. "
+                        f"{_REBUILD}."
+                    )
+                    col.type.text_column = not isinstance(col.type._impl_type, Boolean)
+                    continue
                 if isinstance(col.type, _EnumDecorator) and not col.type.numbers:
                     continue
                 if isinstance(col.type, _FromJSONText) and isinstance(col.type._impl_type, Boolean):

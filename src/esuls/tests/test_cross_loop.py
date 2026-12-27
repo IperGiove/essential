@@ -40,8 +40,8 @@ def test_db_cross_loop_under_contention():
     """Two consecutive asyncio.run() with concurrent writes both succeed.
 
     Pre-fix: the second run failed with `bound to a different event loop`
-    on the class-level write Lock the first run had bound. The default
-    `skip_errors=True` swallowed the failures silently, dropping writes.
+    on the class-level write Lock the first run had bound. `skip_errors=True`,
+    the default then, swallowed the failures silently, dropping writes.
     Post-fix: every loop gets its own write lock from the per-loop registry.
     """
     async def write_burst(path: Path) -> int:

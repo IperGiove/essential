@@ -279,6 +279,7 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
         )
         columns = info.fetchall()
         existing = {row[1].lower() for row in columns}
+        self._read_numbers_from_text({row[1].lower(): row[2] or "" for row in columns})
         # Values of a NewType or alias an older esuls wrote as JSON. Before the
         # new columns: those hold none. In a thread: the first time it reads
         # the column, the whole of it.

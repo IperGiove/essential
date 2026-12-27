@@ -3,7 +3,10 @@
 Open items only, at most 60 lines. Rewrite, never prepend; a closed item is deleted (git log keeps it).
 
 ## In progress
-- 0.35.0 of `request_cli/`, branch `speed-request`: done, to review, merge and release.
+- 0.36.0 of `request_cli/`, branch `speed-request`: the pool is being made again after its review; `probe/` and
+  `download_icon.py`, branch `audit/speed-probe-icon`: approved, to merge. Then the release.
+- db: files of esuls up to 0.28 refused instead of converted (~300 lines less in `_db/`), for a version after 0.35.0:
+  written and tested in `.tmp/nofmt` of the owner's Fedora checkout, on 0.33.0; to move onto main, stress, review.
 - Audit of `request_cli/`, `download_icon.py` and the HTTP part of `probe/`: bugs, speed (measured), Python quality
   (ruff and mypy, that CI runs on the database layer only). Candidates listed in `.audit/candidates-*.md` of the main
   checkout, none reproduced yet for icon and probe; the discovery on `request_cli/` is still to do.
@@ -25,5 +28,26 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
   `cookies=` after a redirect; popups and some workers say `HeadlessChrome`, workers send no `Accept-Language`.
 - `pdf/layout.py` reads the text with `pypdf._font`, private and gone from pypdf 6.20 on: `esuls[pdf]` stays before that
   one, without its later fixes, until the text is read in another way.
-- Guides for db, pdf and probe, each the next time that part is modified.
+- db, first to fix: a `save` joins the group that waits before a `save_batch` called earlier, and writes first: on the
+  same row the older value stays (`_drain_writes` in `_db/writes.py`). It changes the queue: stress after it.
+- db, known and not fixed: class A, then B, then A again on one table in a process: the last one does not see that a
+  column of numbers is TEXT (False reads True). The fix tried checks the table again each time two classes alternate.
+- db, found writing its guide and described there as it is, each to fix or to keep:
+  - an `int` past 64 bits raises Python's OverflowError in `save_batch`, `update_many` and filters, StatementError in `save`;
+  - `strict_schema=True`: a new field without a default passes at the first start and raises at the next one;
+  - an index, `unique` or CHECK removed from the class stays in the table, not reported, by `strict_schema` neither;
+  - `update_fields` overwrites an `updated_at` given to it, `update_many` keeps it; a `date` field is equal to no
+    `datetime`; an Enum of floats is compared as text; `checkpoint("FULL")` in its own block waits 10 s;
+  - `"FULL"`: what `conn.commit()` saved in a block that then raises has no fsync until the next write
+    (`_WriteBlock.__aexit__` in `_db/transactions.py`);
+  - `transaction(read_only=True)` accepts `conn.commit()`, `conn.rollback()` and `COMMIT`, and then reads a newer file;
+  - a new field on a table that is there: its `foreign_key` is not enforced, a `float` infinity is no default for the
+    old rows (`_default_sql` in `_db/drift.py`);
+  - `update_fields` with an expression waits for its own loop without a limit, without one 30 s;
+  - a `date` in a `str` or an `int` field is saved by an adapter of `sqlite3` that Python has deprecated;
+  - as a block ends, a `save` of another task that waits behind the running statement may still go in, with the block.
+- Guides for pdf and probe, each the next time that part is modified.
 - Projects that move to 0.34: `profilazione` first (6 POST calls to check), `avascan` last (40). Both need anyio 4.16.0.
+
+## Open decisions
+None.

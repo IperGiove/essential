@@ -10,9 +10,10 @@ import math
 import uuid
 from collections.abc import Callable
 from datetime import UTC, date, datetime, time
+from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import Boolean, Integer, LargeBinary, Text, literal
+from sqlalchemy import Boolean, Float, Integer, LargeBinary, Text, literal
 from sqlalchemy import cast as sa_cast
 from sqlalchemy.engine import Dialect
 from sqlalchemy.sql import operators as sa_operators
@@ -100,6 +101,8 @@ class _UTCDateTimeDecorator(TypeDecorator):
         if value is None:
             return None
         if value.tzinfo is None:
+            if isinstance(value, time):     # one with a zone has no `astimezone`
+                raise TypeError(f"{value!r} is not a datetime")
             return value.replace(tzinfo=UTC).isoformat()
         return value.astimezone(UTC).isoformat()
 
@@ -151,6 +154,8 @@ class _TimeDecorator(TypeDecorator):
     def process_bind_param(self, value: Any, dialect: Dialect) -> str | None:
         if value is None:
             return None
+        if not isinstance(value, time):     # a datetime has `isoformat()` too
+            raise TypeError(f"{value!r} is not a time")
         return value.isoformat()
 
     def process_result_value(self, value: Any, dialect: Dialect) -> time | None:
@@ -255,6 +260,15 @@ class _EnumDecorator(TypeDecorator):
             return _read_old_json(value, functools.partial(_enum_member, self.enum_cls))
 
 
+def _whole(value: Any) -> Any:
+    """For an `int` in a TEXT column, where SQLite keeps 9.0 as '9.0': not equal to '9'."""
+    if isinstance(value, (float, Decimal)):
+        # Not past 64 bits: SQLite has no such integer, and compares the float.
+        whole = math.isfinite(value) and -2**63 < value < 2**63 and value == int(value)
+        return int(value) if whole else float(value)
+    return value
+
+
 class _FromJSONText(TypeDecorator):
     """A plain INTEGER / REAL / NUMERIC / BOOLEAN column for an annotation that older
     versions stored as JSON text: a `NewType`, a `type X = ...` alias, `int | float`.
@@ -270,8 +284,11 @@ class _FromJSONText(TypeDecorator):
                 return op(sa_cast(self.expr, t._impl_type), *other, **kwargs)
             return super().operate(op, *other, **kwargs)
 
-    def __init__(self, impl_type: Any) -> None:
+    def __init__(self, impl_type: Any, *, declared: bool = False) -> None:
         self._impl_type = impl_type
+        # Declared as this type, and no alias: written and compared as it is, 1 as 1.0
+        # for a `float`.
+        self.declared = declared
         # A TEXT column of an older table: compared by number with CAST. A
         # bool has no order to compare, but the text all the same.
         self.text_column = self.live_text = False
@@ -281,10 +298,21 @@ class _FromJSONText(TypeDecorator):
         return dialect.type_descriptor(self._impl_type)
 
     def bind_processor(self, dialect: Dialect) -> Callable[[Any], Any] | None:
-        return None                 # the number as it is: no conversion
+        if not self.declared:
+            return None             # the number as it is: no conversion
+        if isinstance(self._impl_type, Integer):
+            return _whole
+        return self._impl_type.dialect_impl(dialect).bind_processor(dialect)
+
+    def coerce_compared_value(self, op: Any, value: Any) -> Any:
+        if self.declared and (isinstance(value, str) or (
+                isinstance(self._impl_type, Boolean) and not isinstance(value, bool))):
+            return self._impl_type.coerce_compared_value(op, value)     # LIKE, `flag=1`
+        return self
 
     def result_processor(self, dialect: Dialect, coltype: Any) -> Callable[[Any], Any] | None:
         is_bool = isinstance(self._impl_type, Boolean)
+        is_float = self.declared and isinstance(self._impl_type, Float)
 
         def _process(value: Any) -> Any:
             if isinstance(value, str):
@@ -294,7 +322,7 @@ class _FromJSONText(TypeDecorator):
                     return value
             if is_bool and value is not None:
                 return bool(value)
-            return value
+            return float(value) if is_float and type(value) is int else value
         return _process
 
 

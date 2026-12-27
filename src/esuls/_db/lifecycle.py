@@ -268,15 +268,16 @@ class _Lifecycle(_Schema[SchemaType]):
     async def checkpoint(self, mode: str = "PASSIVE") -> tuple[int, int, int]:
         """Run `PRAGMA wal_checkpoint(<mode>)`. Returns (busy, log, checkpointed).
 
-        It queues for the file's write lock like a write, for up to 30 s, and writers
-        wait while it runs: beside them, SQLite up to 3.51.2 could lose committed rows
-        (see `_CHECKPOINT_FRAMES`). Inside a `transaction()` of its own the lock is
-        already held.
+        It queues for the file's write lock like `save_batch()`: behind the writes of its
+        own event loop for as long as they last, and writers wait while it runs: beside
+        them, SQLite up to 3.51.2 could lose committed rows (see `_CHECKPOINT_FRAMES`).
+        Inside a `transaction()` of its own the lock is already held.
 
         On a connection of its own: SQLite refuses a checkpoint inside a write
-        transaction. PASSIVE runs beside an empty one on the writer; the other modes
-        take SQLite's write lock by themselves, and hold it while they wait for the
-        readers, up to `_CHECKPOINT_WAIT`.
+        transaction. PASSIVE runs beside an empty one on the writer, for which it waits
+        30 s if another loop or process writes, and then raises "database is locked". The
+        other modes take SQLite's write lock by themselves, and hold it while they wait for
+        the readers: for the one and the others up to `_CHECKPOINT_WAIT`, then `busy` is 1.
         """
         if mode not in ("PASSIVE", "FULL", "RESTART", "TRUNCATE"):
             raise ValueError(f"Invalid checkpoint mode: {mode!r}")
@@ -331,8 +332,9 @@ class _Lifecycle(_Schema[SchemaType]):
     async def list_migrations(self) -> list[dict[str, Any]]:
         """The migrations next to this db: `{version, description, source, applied}`.
 
-        The pending ones are applied at first use, so here they are normally all
-        applied. To look at the files alone: `discover_migrations(path)`.
+        The pending ones are applied at the first use of the file, this one too. One added
+        while the file is in use is not applied until another table is first used, or the
+        file is opened again. To look at the files alone: `discover_migrations(path)`.
         """
         if not self.migrations_dir.is_dir():
             return []

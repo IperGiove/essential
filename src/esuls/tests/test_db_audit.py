@@ -427,7 +427,7 @@ def test_a7_two_loops_writing_together_lose_nothing(tmp_path):
             db = AsyncDB(path, "acc", _Acc)
             i = 0
             while not stop.is_set():
-                if await db.save(_Acc(id=f"s{i}")):
+                if await db.save(_Acc(id=f"s{i}"), skip_errors=True):
                     acked.append(f"s{i}")
                 i += 1
                 await asyncio.sleep(0.002)

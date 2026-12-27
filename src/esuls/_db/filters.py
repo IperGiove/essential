@@ -105,15 +105,17 @@ class _Filters(_Core[SchemaType]):
 
     def _columns_first(self, into: dict, max_retries: Any, conn: Any) -> ConnLike | None:
         """Move into `into` the keywords that name a column of the schema
-        rather than the method's own parameter; returns the connection."""
-        if not self._keyword_columns:
-            return conn
-        if max_retries is not _UNSET and "max_retries" in self._valid_columns:
-            into["max_retries"] = max_retries
-        if conn is not None and "conn" in self._valid_columns and not _is_connection(conn):
-            into["conn"] = conn
-            return None
-        return conn
+        rather than the method's own parameter; returns the connection, or None.
+
+        `conn=None` is one too: left out, `delete_many(conn=None, n=1)` deleted the rows
+        with a `conn` as well."""
+        if self._keyword_columns:
+            if max_retries is not _UNSET and "max_retries" in self._valid_columns:
+                into["max_retries"] = max_retries
+            if conn is not _UNSET and "conn" in self._valid_columns and not _is_connection(conn):
+                into["conn"] = conn
+                return None
+        return None if conn is _UNSET else conn
 
     def _check_enums(self, values: dict) -> None:
         if not self._enum_columns:

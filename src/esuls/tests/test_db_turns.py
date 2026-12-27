@@ -51,8 +51,8 @@ async def db(tmp_path, request):
 class _Other:
     """Another process in the queue."""
 
-    def __init__(self, db):
-        self.fd = os.open(f"{db.db_path}-wal", os.O_RDWR)
+    def __init__(self, path):
+        self.fd = os.open(f"{path}-wal", os.O_RDWR)
         self.came_after = None
 
     def _lock(self, how, what):
@@ -95,7 +95,7 @@ class _Other:
 
 @pytest.fixture
 def other(db):
-    o = _Other(db)
+    o = _Other(db.db_path)
     yield o
     os.close(o.fd)
 
@@ -105,6 +105,38 @@ async def _until(condition, seconds=3.0):
     while not condition():
         assert time.perf_counter() < end, "it never happened"
         await asyncio.sleep(0.005)
+
+
+def _in_time(condition, seconds=5.0) -> bool:
+    """Whether it comes to hold, with no loop to run meanwhile."""
+    end = time.perf_counter() + seconds
+    while not condition():
+        if time.perf_counter() > end:
+            return False
+        time.sleep(0.005)
+    return True
+
+
+@contextlib.contextmanager
+def _program(code, *args):
+    """Another program. What it forks reads its stdin, and lives as long as that is open."""
+    program = subprocess.Popen([sys.executable, "-W", "ignore", "-c", code, *args],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        yield program
+    finally:
+        program.kill()
+        program.stdin.close()
+        program.stdout.close()
+        program.wait()
+
+
+def _the_child_let_go(other, parent):
+    """The parent has died in its turn. Its child, that was forked in it, closes its copies of
+    the descriptors as it starts: perhaps after the parent has gone on, and ended."""
+    parent.wait(30)
+    assert _in_time(other.take_turn), "the child has kept the turn"
+    assert parent.communicate(timeout=30)[0] == b"the child ends\n"     # and not before
 
 
 def _lock(db):
@@ -584,11 +616,13 @@ async def main():
     await db.count()
     print("ready", flush=True)
     await asyncio.to_thread(sys.stdin.readline)
-    asyncio.get_running_loop().call_later(0.3, lambda: print("queued", flush=True))
     async with db.transaction():
         if os.fork() == 0:
-            import time; time.sleep(5); os._exit(0)
-        print("up", flush=True)
+            os.read(0, 1)
+            print("the child ends", flush=True)
+            os._exit(0)
+        turn = db._file.here().lock.turn
+        print("up", turn.held and turn.holder != turn.fd, flush=True)
         os._exit(0)
 
 asyncio.run(main())
@@ -600,28 +634,23 @@ asyncio.run(main())
     asyncio.run(_create())
     keep = sqlite3.connect(path)
     keep.execute("SELECT COUNT(*) FROM rows").fetchone()
-    fd = os.open(f"{path}-wal", os.O_RDWR)
+    other = _Other(path)
     holder = sqlite3.connect(path, isolation_level=None)
     try:
-        parent = subprocess.Popen(
-            [sys.executable, "-W", "ignore", "-c", code],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        )
-        assert parent.stdout.readline() == b"ready\n"
-        fcntl.fcntl(fd, db_cli._OFD_SETLK, db_cli._TAKE_TURN)
-        holder.execute("BEGIN IMMEDIATE")       # or it writes without its turn
-        parent.stdin.write(b"go\n")
-        parent.stdin.close()
-        assert parent.stdout.readline() == b"queued\n"
-        fcntl.fcntl(fd, db_cli._OFD_SETLK, db_cli._FREE_TURN)
-        time.sleep(0.05)
-        holder.execute("COMMIT")
-        assert parent.stdout.readline() == b"up\n"
-        parent.wait()
-        fcntl.fcntl(fd, db_cli._OFD_SETLK, db_cli._TAKE_TURN)     # raises if still taken
-        parent.stdout.close()
+        with _program(code) as parent:
+            assert parent.stdout.readline() == b"ready\n"
+            assert _in_time(other.take_turn)        # it had it for its `count()`
+            holder.execute("BEGIN IMMEDIATE")       # or it writes without its turn
+            parent.stdin.write(b"go\n")
+            parent.stdin.flush()
+            assert _in_time(other.someone_is_next, 30)
+            other.free_turn()
+            time.sleep(0.05)
+            holder.execute("COMMIT")
+            assert parent.stdout.readline() == b"up True\n"         # on the place's descriptor
+            _the_child_let_go(other, parent)
     finally:
-        os.close(fd)
+        os.close(other.fd)
         holder.close()
         keep.close()
 
@@ -667,7 +696,7 @@ def test_a_ctrl_c_as_the_turn_comes_does_not_stop_the_writes(tmp_path):
     run = loop.run_until_complete
     run(db.save(_Row(name="first"), skip_errors=False))
     run(asyncio.sleep(2 * db_cli._TURN_SECONDS))
-    other = _Other(db)
+    other = _Other(db.db_path)
     assert other.take_turn()
     write = loop.create_task(db.save(_Row(name="x"), skip_errors=False))
     run(_until(other.someone_is_next))
@@ -694,7 +723,7 @@ def test_a_ctrl_c_as_the_turn_comes_does_not_stop_the_writes(tmp_path):
 def test_a_loop_closed_in_the_queue_leaves_nothing_behind(tmp_path):
     db = AsyncDB(tmp_path / "closed.db", "rows", _Row)
     asyncio.run(db.save(_Row(name="a"), skip_errors=False))
-    other = _Other(db)
+    other = _Other(db.db_path)
     try:
         assert other.take_turn()
 
@@ -777,7 +806,9 @@ async def main():
         return
     async with db.transaction():
         if os.fork() == 0:
-            import time; time.sleep(5); os._exit(0)
+            os.read(0, 1)
+            print("the child ends", flush=True)
+            os._exit(0)
         print("up", flush=True)
         os._exit(0)
 
@@ -790,23 +821,19 @@ asyncio.run(main())
     asyncio.run(_create())
     keep = sqlite3.connect(path)            # so that the -wal outlives them all
     keep.execute("SELECT COUNT(*) FROM rows").fetchone()
-    fd = os.open(f"{path}-wal", os.O_RDWR)
+    other = _Other(path)
     try:
-        fcntl.fcntl(fd, db_cli._OFD_SETLK, db_cli._TAKE_TURN)
+        assert other.take_turn()
         t0 = time.perf_counter()
         subprocess.run([sys.executable, "-c", code, "exit"], check=True, timeout=20)
         assert time.perf_counter() - t0 < 15
-        fcntl.fcntl(fd, db_cli._OFD_SETLK, db_cli._FREE_TURN)
+        other.free_turn()
 
-        parent = subprocess.Popen(
-            [sys.executable, "-W", "ignore", "-c", code, "fork"], stdout=subprocess.PIPE,
-        )
-        assert parent.stdout.readline() == b"up\n"
-        parent.wait()
-        fcntl.fcntl(fd, db_cli._OFD_SETLK, db_cli._TAKE_TURN)     # raises if still taken
-        parent.stdout.close()
+        with _program(code, "fork") as parent:
+            assert parent.stdout.readline() == b"up\n"
+            _the_child_let_go(other, parent)
     finally:
-        os.close(fd)
+        os.close(other.fd)
         keep.close()
 
 
