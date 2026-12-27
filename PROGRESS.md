@@ -25,7 +25,9 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
 - Audit, `download_icon.py`: a name with `../` from the URL; image checks on the event loop.
 - Audit, `probe/`: with an `X-Forwarded-For` of the user, `full` can give two checks the same address
   (`_xff_for_checks`); `headers` looks for the redirect to https on port 80, whatever port the URL names.
-- tests: `_Everywhere` (`conftest.py`, database tests) does not work with pytest 9.2, kept out in `pyproject.toml`.
+- tests: `_Everywhere` (`conftest.py`, database tests) does not work with pytest 9.2, kept out in `pyproject.toml`;
+  `test_many_calls_that_end_together_share_the_check` failed once, a page not closed after 5 s: cause not found.
+- docs/requests.md: `AsyncRequest` has the same endless wait with https and `http2=True` that `make_request` tells of.
 - Known and not fixed: charset of the HTML meta tag ignored; `make_request_cffi` and
   `make_request_playwright` take no `proxy` (`Client` does); `--no-sandbox` always on; httpx drops the caller's
   `cookies=` after a redirect; popups and some workers say `HeadlessChrome`, workers send no `Accept-Language`.
