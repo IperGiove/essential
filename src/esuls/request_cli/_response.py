@@ -70,6 +70,14 @@ class Response:
         text = self.__dict__["text"] = _decode(self._content, self.__dict__["_charset"])
         return text
 
+    def __getstate__(self) -> dict[str, Any]:
+        """For pickle and copy: what 0.34.1 had, that so can read it. The JSON already
+        parsed is of one object only: it can be changed."""
+        state = {**self.__dict__, "text": self.text}
+        for private in ("_charset", "_parsed"):
+            state.pop(private, None)
+        return state
+
     @property
     def content(self) -> bytes:
         """Return the raw response body as bytes."""

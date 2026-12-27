@@ -561,7 +561,8 @@ of yours uses it.
 | Without `exception_sleep` it waited 10 s between attempts, 5 in `make_request_cffi` and `make_request_playwright`; after a 429 more, up to 120 | 2 s, then 4, 8, and 10 from there on, after a 429 too. A call that fails three times waits 6 s in all | `exception_sleep=10`, or 5: as before, after a 429 too |
 | `Retry-After` was ignored | It waits what the server asks, also with an `exception_sleep` that is less. If that does not fit in `total_timeout` (300 s), the call ends at once | No option |
 | `add_user_agent=True` sent a `User-Agent` at random at each call, two times in three of a phone or a tablet: a site could answer with its mobile page. `download_icon` did too | One, of Chrome on Windows | Without `add_user_agent`, `headers={"User-Agent": UserAgent().random}`, with fake-useragent installed |
-| `text` was ready with the `Response` | It is made when it is first read, and kept. It takes 3 ms a MB, 30 if the body is not text | Read `response.text` as soon as you have it |
+| `text` was ready with the `Response` | It is made when it is first read, and kept; to compare, copy or pickle the response reads it. It takes 3 ms a MB, 30 if the body is not text | Read `response.text` as soon as you have it |
+| `vars(response)` had the fields | It has no `text` until it is read, and has private names: `Response(**vars(response))` raises `TypeError` | `dataclasses.asdict(response)`, or `dataclasses.replace(response)` for another one |
 
 ## Upgrading from 0.34
 

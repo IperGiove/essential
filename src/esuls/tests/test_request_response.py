@@ -76,6 +76,49 @@ async def test_a_response_whose_text_was_not_read(client, server, use):
     assert use(response, Response(200, response.headers, b"caff\xe8", "caff\u00e8", server.url))
 
 
+# `pickle.dumps` of a response of 0.34.1.
+OLD_PICKLE = (
+    b'\x80\x04\x95\x9d\x00\x00\x00\x00\x00\x00\x00\x8c\x1besuls.request_cli._response\x94\x8c\x08Response\x94\x93\x94)\x81'
+    b'\x94}\x94(\x8c\x0bstatus_code\x94K\xc8\x8c\x07headers\x94}\x94\x8c\x0econtent-length\x94\x8c\x0210\x94s\x8c'
+    b'\x08_content\x94C\n{"a": [1]}\x94\x8c\x04text\x94\x8c\n{"a": [1]}\x94\x8c\x03url\x94\x8c\x01U\x94ub.'
+)
+
+
+@pytest.mark.parametrize("client, options", [
+    (make_request, {}), (make_request, {"json_response": True}), (make_request_cffi, {}),
+], ids=["text not read", "json not read", "cffi"])
+async def test_what_goes_in_a_pickle(client, server, options):
+    """The same as in 0.34.1, that so can read it: a cache can be shared by the two,
+    or outlive a return to it. And nothing more: the parsed JSON is larger than the
+    text."""
+    server.body = b'{"a": [1]}'
+    response = await client(server.url, **options)
+    state = {"status_code": 200, "headers": response.headers, "_content": server.body, "text": '{"a": [1]}',
+             "url": server.url}
+    assert response.__reduce_ex__(4)[2] == state
+    for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+        read = pickle.loads(pickle.dumps(response, protocol))
+        assert vars(read) == state and read == response
+
+
+def test_a_pickle_of_0_34_1():
+    response = pickle.loads(OLD_PICKLE)
+    assert response == Response(200, {"content-length": "10"}, b'{"a": [1]}', '{"a": [1]}', "U")
+    assert response.json() == {"a": [1]}
+
+
+@pytest.mark.parametrize("copied", [copy.copy, copy.deepcopy])
+async def test_a_copy_has_its_own_json(server, copied):
+    server.body = b'{"a": [1]}'
+    response = await make_request(server.url, json_response=True)
+    another = copied(response)
+    response.json()["a"].append(2)
+    assert another.json() == {"a": [1]}
+    another = copied(response)
+    another.json()["a"].append(2)
+    assert response.json() == {"a": [1]}
+
+
 @both
 async def test_a_response_cannot_be_changed(client, server):
     response = await client(server.url)
