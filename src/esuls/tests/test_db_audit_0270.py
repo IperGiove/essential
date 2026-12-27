@@ -26,6 +26,7 @@ from sqlalchemy import text
 
 import esuls.db_cli as db_cli
 from esuls.db_cli import AsyncDB, BaseModel, IdModel
+from esuls.tests._common import files_kept
 
 
 @dataclass
@@ -743,13 +744,11 @@ def test_a_loop_closed_by_hand_gives_back_what_it_held(tmp_path):
 
 async def test_nothing_is_kept_for_files_no_asyncdb_refers_to(tmp_path):
     """40 KB stayed in the process for every file ever opened."""
-    import gc
     for i in range(30):
         async with AsyncDB(tmp_path / f"t{i}.db", "rows", _Row) as db:
             await db.save(_Row(id="x"), skip_errors=False)
     del db
-    gc.collect()
-    assert not [p for p in db_cli._files if str(tmp_path) in p]
+    assert await files_kept(tmp_path) == []
 
 
 # ─── the event loop ──────────────────────────────────────────────────────

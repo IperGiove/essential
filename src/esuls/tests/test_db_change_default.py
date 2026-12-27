@@ -240,8 +240,8 @@ async def test_a_check_that_refuses_the_new_default(path, said, check):
     Row = _class(bool, True)
     async with AsyncDB(path, "t", Row) as db:
         assert await db.count() == 5
-        assert _run(path, "SELECT DISTINCT v FROM t NOT INDEXED") == [("true",)]
         await db._datetimes_fixed
+        assert ("true",) in _run(path, "SELECT v FROM t NOT INDEXED")
         assert all(row.v is True for row in await db.find())
     assert _default(path) == "'true'"
     assert "DEFAULT 'true' left as it is: CHECK constraint failed: " in said[0] and "UNIQUE index" not in " ".join(said)

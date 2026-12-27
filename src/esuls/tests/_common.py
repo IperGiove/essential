@@ -6,9 +6,13 @@ Centralises duplication that pylint's R0801 (duplicate-code) flagged:
   module that needs an AsyncDB instance.
 - `run_test_suite`: the standard `[Test N]` runner used at the bottom of
   every test file's `__main__` block.
+- `as_after_a_restart`, `files_kept`: what the process remembers of its files.
 """
+import asyncio
+import gc
 import inspect
 import sys
+import time
 from dataclasses import dataclass
 from typing import ClassVar
 
@@ -75,3 +79,16 @@ def as_after_a_restart() -> None:
     """Have every table looked at again at its next use, as a new process does."""
     for file in list(db_cli._files.values()):
         file.opened.ready.clear()
+
+
+async def files_kept(under) -> list[str]:
+    """The files in `under`, a folder or a file, that the process keeps with no AsyncDB on
+    them. Asked for 5 s before it says so: a coroutine that is ending may hold its AsyncDB
+    for some 30 ms after the `async with`."""
+    end = time.monotonic() + 5
+    while True:
+        gc.collect()
+        kept = [path for path in list(db_cli._files) if path.startswith(str(under))]
+        if not kept or time.monotonic() > end:
+            return kept
+        await asyncio.sleep(0.01)

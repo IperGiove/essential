@@ -10,6 +10,7 @@ from sqlalchemy import text
 
 import esuls.db_cli as db_cli
 from esuls.db_cli import AsyncDB, IdModel
+from esuls.tests._common import files_kept
 
 
 @dataclass
@@ -67,8 +68,7 @@ async def test_a_declared_full_outlives_the_file(tmp_path):
         await db.save(_Row(id="1"), skip_errors=False)
         path = db._path_str
     del db
-    gc.collect()
-    assert path not in db_cli._files
+    assert await files_kept(path) == []
     async with AsyncDB(path, "rows", _Row) as db:
         await db.count()
         assert db._file.here().lock.writer().durable
