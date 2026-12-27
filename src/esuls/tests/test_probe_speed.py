@@ -342,3 +342,56 @@ async def test_fetch_asks_only_for_the_codings_it_decodes():
             await s.fetch("/")
     assert [{k.lower(): v for k, v in headers.items()}["accept-encoding"]
             for _, _, headers in seen] == ["gzip, deflate", "identity"]
+
+
+async def test_fetch_stops_at_the_end_of_a_gzip_stream():
+    wire = gzip.compress(b"x") + bytes(65 * 1024 * 1024)
+    tracemalloc.start()
+    try:
+        r, errors = await fetched("gzip", wire)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 5 * 1024 * 1024
+    assert errors == [] and r.body == b"x"
+
+
+async def test_fetch_does_not_wait_for_what_follows_a_gzip_stream():
+    def handle(h):
+        h.send_response(200)
+        h.send_header("Content-Encoding", "gzip")
+        h.send_header("Content-Length", "1000")
+        h.end_headers()
+        h.wfile.write(gzip.compress(b"x") + b"junk")
+        time.sleep(1.5)
+        h.close_connection = True
+
+    with serving(handle) as (url, _):
+        async with Session(url, QUICK) as s:
+            r = await s.fetch("/")
+    assert r is not None and r.body == b"x"
+
+
+async def test_fetch_reuses_the_connection_after_a_chunked_gzip_body():
+    def handle(h):
+        body = gzip.compress(b"hello")
+        h.send_response(200)
+        h.send_header("Content-Encoding", "gzip")
+        h.send_header("Transfer-Encoding", "chunked")
+        h.end_headers()
+        h.wfile.write(b"%x\r\n%s\r\n" % (len(body), body))
+        time.sleep(0.05)                        # the end arrives on its own
+        h.wfile.write(b"0\r\n\r\n")
+
+    with serving(handle) as (url, seen):
+        async with Session(url) as s:
+            bodies = [(await s.fetch("/")).body for _ in range(3)]
+    assert bodies == [b"hello"] * 3
+    assert len({conn for conn, _, _ in seen}) == 1
+
+
+async def test_fetch_reads_the_first_member_of_a_gzip_body_as_httpx_does():
+    wire = gzip.compress(b"first ") + gzip.compress(b"second")
+    r, _ = await fetched("gzip", wire)
+    assert r.body == httpx.Response(200, headers={"Content-Encoding": "gzip"},
+                                    content=iter([wire])).read() == b"first "

@@ -130,7 +130,8 @@ waits 3 s at most.
 
 Of a response the probe keeps the start: 256 KB at most, less for most checks.
 It asks for `gzip` and `deflate`, and a body compressed once with one of them is
-inflated only as far as it is kept. Any other `Content-Encoding` (`br`, `zstd`,
+inflated only as far as it is kept; what follows the end of the compressed
+stream is dropped. Any other `Content-Encoding` (`br`, `zstd`,
 two codings one over the other, a name it does not know) is kept as it arrived:
 if it really is compressed, what a check looks for in that body is not found,
 while statuses and headers are read as usual.

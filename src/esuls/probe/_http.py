@@ -76,6 +76,11 @@ async def _read_body(r: httpx.Response, max_bytes: int) -> bytes:
                     inflate = zlib.decompressobj(-zlib.MAX_WBITS)    # deflate with no header
                     chunk = inflate.decompress(chunk, max_bytes)
             body += chunk
+            # What follows the end of the stream would pile up in unused_data.
+            # (The end itself is not enough to stop: a chunked answer still has
+            # its last chunk to be read, or the connection is not used again.)
+            if inflate and inflate.unused_data:
+                break
             if len(body) >= max_bytes:
                 break
     except zlib.error as e:
