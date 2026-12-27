@@ -46,9 +46,10 @@ _PERMANENT_ERRORS = (
 # Seconds a connection stays open without being used, and so its client: after
 # them it has none left to use again.
 _KEEPALIVE_SECONDS = 30.0
+_MAX_CONNECTIONS = 20
 _LIMITS = httpx.Limits(
-    max_connections=20,
-    max_keepalive_connections=10,
+    max_connections=_MAX_CONNECTIONS,
+    max_keepalive_connections=_MAX_CONNECTIONS,  # with fewer, one that is free is closed while calls wait
     keepalive_expiry=_KEEPALIVE_SECONDS,
 )
 # A client that has lost so many of its connections, see `_watch`, is replaced.
@@ -144,10 +145,34 @@ class _PooledClient:
     attempts: dict[asyncio.Timeout, bool] = field(default_factory=dict)
     given_back: asyncio.Event = field(default_factory=asyncio.Event)
     lost: int = 0           # connections that httpcore counts and nobody can use
+    turns: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(_MAX_CONNECTIONS))
+    turns_are_over: bool = False
+
+    async def turn(self, seconds: Optional[float]) -> None:
+        """Wait until there is a connection for one more attempt, `seconds` at most.
+        Here and not in httpcore, that compares each request that waits with each
+        connection every time one begins or ends: 1000 calls at once stopped the
+        event loop for most of a second. The attempt gives the turn back."""
+        if self.turns_are_over:
+            return
+        try:
+            async with asyncio.timeout(seconds):
+                await self.turns.acquire()
+        except TimeoutError as e:
+            raise httpx.PoolTimeout("no connection was free") from e
+        if self.turns_are_over:
+            self.turns.release()  # the next one that waits does the same, up to the last
+
+    def end_turns(self) -> None:
+        """Nobody has to wait any more."""
+        self.turns_are_over = True
+        self.turns.release()
 
     async def close(self) -> None:
         """Out of the pool, when the attempts that have it are over: httpx forgets
-        a connection that is being made."""
+        a connection that is being made. Those that wait for a turn go to another
+        client."""
+        self.end_turns()
         while self.attempts:
             self.given_back.clear()
             await self.given_back.wait()
@@ -215,10 +240,11 @@ async def _domain_client(
     jar: CookieJar,
     http2: bool = True,
     verify_ssl: bool = True,
+    timeout: Optional[float] = None,
 ) -> AsyncIterator[tuple[httpx.AsyncClient, Callable[..., Coroutine[Any, Any, None]]]]:
     """The HTTP client of `owner` for a domain, for one attempt, with `jar` for
     cookies, and the `trace` to give to its request. It is not closed until the
-    attempt leaves the context.
+    attempt leaves the context, and waits `timeout` seconds at most to be free.
 
     If the client is replaced while the attempt still waits for a connection, the
     context ends there, with no error: the attempt has sent nothing, and can be
@@ -232,7 +258,11 @@ async def _domain_client(
     `_create_insecure_ssl_context` for the security trade-off.
     """
     pool, key = owner.domain_clients, _client_key(domain, http2, verify_ssl)
-    pooled = _pooled_client(owner, key, http2, verify_ssl)
+    while True:
+        pooled = _pooled_client(owner, key, http2, verify_ssl)
+        await pooled.turn(timeout)
+        if pool.get(key) is pooled:
+            break
     waiting = asyncio.timeout_at(None)
     try:
         async with waiting:
@@ -246,6 +276,7 @@ async def _domain_client(
         pooled.attempts.pop(waiting, None)
         pooled.last_used = time.monotonic()
         pooled.given_back.set()
+        pooled.turns.release()
         if pool.get(key) is pooled:
             pool[key] = pool.pop(key)  # last: the pool goes by last use
 
@@ -298,8 +329,9 @@ def _watch(
     owner: _Owner, key: str, pooled: _PooledClient, waiting: asyncio.Timeout,
 ) -> Callable[..., Coroutine[Any, Any, None]]:
     """The `trace` that httpcore calls at each step of an attempt with `pooled`,
-    the client `key`, from when it is given a connection. It does what httpcore,
-    up to 1.0.9, the last, does not when the TLS handshake fails:
+    the client `key`, from when it is given a connection. With HTTP/2 no other has
+    to wait for one. And it does what httpcore, up to 1.0.9, the last, does not
+    when the TLS handshake fails:
 
     - it closes the connection, that a cancellation leaves open;
     - through a proxy, the connection keeps its place in the client for ever, one
@@ -324,6 +356,8 @@ def _watch(
                     if not connected:
                         attempt.reschedule(asyncio.get_running_loop().time())
             await connection.aclose()
+        elif event == "http2.send_connection_init.started":
+            pooled.end_turns()  # one connection carries all the requests
 
     return trace
 
@@ -419,6 +453,7 @@ async def _request_httpx(
         "cookies": cookies,
         "follow_redirects": follow_redirects,
     }
+    timeout = httpx.Timeout(timeout_request)
     if domain is None:
         domain = _extract_domain(url)
     key = _client_key(domain, http2, verify_ssl)
@@ -426,7 +461,7 @@ async def _request_httpx(
 
     async def send() -> Response:
         while True:  # again if the client was replaced before it had sent anything
-            async with _domain_client(owner, domain, jar, http2, verify_ssl) as (client, trace):
+            async with _domain_client(owner, domain, jar, http2, verify_ssl, timeout.pool) as (client, trace):
                 return await _stream_with_body_cap(
                     client, method, url, params, {**request_kwargs, "extensions": {"trace": trace}}, max_body_bytes)
 

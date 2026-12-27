@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Faster
+
+- Many calls at once to one domain, with `make_request`, `AsyncRequest` and
+  `Client()`: those that wait for a connection no longer slow down the others.
+  1000 calls to a site that answers in 0.2 s take 10 s instead of 19, and the
+  event loop stops for 0.1 s at most, not 0.6. 300 calls through a proxy that
+  fails: 2 s instead of 37.
+- All the 20 connections to a domain stay open for the next calls. Those beyond
+  10 were closed as soon as they were free, and a call that was waiting opened
+  another.
+
+[Upgrading from 0.34.1](https://github.com/IperGiove/essential/blob/main/docs/requests.md#upgrading-from-0341)
+says what a caller can notice.
+
 ## 0.34.1 — 2026-12-27
 
 ### Fixed

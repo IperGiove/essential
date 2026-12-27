@@ -63,6 +63,23 @@ async def server():
 
 
 @pytest.fixture
+def comparisons(monkeypatch):
+    """Those that httpcore makes, one item each time a request begins or ends: of
+    each request that waits with each connection. They stop the event loop."""
+    import httpcore
+
+    counts = []
+    assign = httpcore.AsyncConnectionPool._assign_requests_to_connections
+
+    def counted(pool):
+        counts.append(sum(request.is_queued() for request in pool._requests) * len(pool.connections))
+        return assign(pool)
+
+    monkeypatch.setattr(httpcore.AsyncConnectionPool, "_assign_requests_to_connections", counted)
+    return counts
+
+
+@pytest.fixture
 def no_disk(monkeypatch):
     """For tests that time esuls: an fsync takes 15 ms on this disk or 250 ms on a
     busy one, and a write waits for it. What a slow disk does has its own tests."""

@@ -3,6 +3,8 @@
 Open items only, at most 60 lines. Rewrite, never prepend; a closed item is deleted (git log keeps it).
 
 ## In progress
+- 0.35.0 of `request_cli/`, branch `speed-request`: after the pool, still to do the body, the import, the JSON, the
+  `User-Agent`, the waits between attempts and 300 domains. Patches in `.audit/patches/` of the main checkout.
 - Audit of `request_cli/`, `download_icon.py` and the HTTP part of `probe/`: bugs, speed (measured), Python quality
   (ruff and mypy, that CI runs on the database layer only). Candidates listed in `.audit/candidates-*.md` of the main
   checkout, none reproduced yet for icon and probe; the discovery on `request_cli/` is still to do.
@@ -14,6 +16,8 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
   written wrong: the errors show its password.
 - httpcore 1.0.9, https without a proxy and `http2=True`: of the calls that share a connection being made, one that is
   cancelled or out of time makes the pool forget it, and no closing closes it. httpx alone does it too; as in 0.34.0.
+- httpcore 1.0.9, a call cancelled at one exact step: as its connection has been made or its answer has ended, one of the
+  20 places is lost until the client is closed; as an HTTP/2 one begins, the others on it get a raw `ValueError`.
 - Audit, `download_icon.py` (no tests today): downloads up to 100 MB before its 10 MB limit; a name with `../` from the
   URL; image checks on the event loop.
 - Audit, `probe/`: no time limit for a whole response; checks one after another, each with new connections.

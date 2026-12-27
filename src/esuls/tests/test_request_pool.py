@@ -1,7 +1,10 @@
 """
 The clients make_request keeps, one per domain: which ones it closes, and when.
+And how more calls than their connections wait.
 """
 import asyncio
+from functools import partial
+from types import SimpleNamespace
 
 import pytest
 
@@ -9,6 +12,7 @@ from esuls.request_cli import (
     AsyncRequest, _httpx, close_domain_client, close_shared_client, make_request, make_request_cffi,
 )
 from esuls.request_cli._state import _req_loop_state
+from esuls.tests._server import Http2Server
 
 
 @pytest.fixture
@@ -229,3 +233,88 @@ async def test_a_closing_that_is_cancelled_gets_to_the_end(server, limits, who):
     with pytest.raises(asyncio.CancelledError):
         await closing
     assert await open_connections(server, 0) == 0
+
+
+# ─── more calls than connections ──────────────────────────────────────────
+
+
+async def soon(condition):
+    async with asyncio.timeout(5):
+        while not condition():
+            await asyncio.sleep(0.001)
+
+
+async def test_many_calls_at_once(server, comparisons):
+    """Each one costs the same as when they are few."""
+    responses = await asyncio.gather(*[make_request(server.url, max_attempt=1) for _ in range(300)])
+    assert {response.status_code for response in responses} == {200}
+    assert sum(comparisons) / 300 < 100
+
+
+async def test_a_connection_that_is_free_is_for_a_call_that_waits(server):
+    """Beyond 10 it was closed, and the call opened another."""
+    server.hold = SimpleNamespace(wait=partial(asyncio.sleep, 0.02))  # a site that takes a moment
+    responses = await asyncio.gather(*[make_request(server.url, max_attempt=1) for _ in range(60)])
+    assert {response.status_code for response in responses} == {200}
+    assert server.accepted == 20
+
+
+async def test_a_call_that_gives_up_leaves_its_turn(server):
+    """At each step of the event loop after a turn is given back, that may already
+    be of the call that is cancelled."""
+    ask = partial(make_request, server.url, max_attempt=1)
+    for steps in range(6):
+        server.hold, first = asyncio.Event(), len(server.requests)
+        busy = [asyncio.create_task(ask()) for _ in range(20)]
+        await soon(lambda: len(server.requests) == first + 20)
+        waiting = [asyncio.create_task(ask()) for _ in range(6)]
+        await asyncio.sleep(0)
+        busy[0].cancel()
+        for _ in range(steps):
+            await asyncio.sleep(0)
+        for call in waiting[:3]:
+            call.cancel()
+        # One place is free: the first of the others has it, and nobody else.
+        await soon(lambda: len(server.requests) >= first + 21)
+        server.hold.set()
+        assert [(await call).status_code for call in waiting[3:]] == [200] * 3, steps
+        await asyncio.gather(*busy[1:])
+    # All the places are still there.
+    server.hold, first = asyncio.Event(), len(server.requests)
+    calls = [asyncio.create_task(ask()) for _ in range(20)]
+    await soon(lambda: len(server.requests) == first + 20)
+    server.hold.set()
+    await asyncio.gather(*calls)
+
+
+@pytest.mark.parametrize("before", [0, 1])
+async def test_with_http2_one_connection_carries_them_all(before):
+    """Up to 100 at once, whether the first ones come together or one is alone."""
+    server = Http2Server()
+    ask = partial(make_request, await server.listen(tls=True), verify_ssl=False, max_attempt=1)
+    for _ in range(before):
+        assert (await ask()).status_code == 200
+    server.hold = asyncio.Event()
+    calls = [asyncio.create_task(ask()) for _ in range(100)]
+    await soon(lambda: len(server.requests) == before + 100)
+    assert server.accepted == 1
+    server.hold.set()
+    assert {(await call).status_code for call in calls} == {200}
+    await close_shared_client()
+    server.close()
+
+
+async def test_with_http2_the_wait_for_a_place_has_no_limit(monkeypatch):
+    """Of the calls beyond 100: `timeout_request` is for a connection, and they
+    have one. With as many as ours, slow answers, they would fail."""
+    server = Http2Server(hold=asyncio.Event())
+    ask = partial(make_request, await server.listen(tls=True), "POST", verify_ssl=False, max_attempt=1)
+    calls = [asyncio.create_task(ask(timeout_request=60)) for _ in range(100)]
+    await soon(lambda: len(server.requests) == 100)
+    last = [asyncio.create_task(ask(timeout_request=0.2)) for _ in range(30)]
+    await asyncio.sleep(0.5)
+    assert not any(call.done() for call in last)
+    server.hold.set()
+    assert {(await call).status_code for call in [*calls, *last]} == {200}
+    await close_shared_client()
+    server.close()

@@ -12,6 +12,7 @@ response. All take `http://` and `https://` URLs.
 - [Cookies and sessions](#cookies-and-sessions)
 - [Limits](#limits)
 - [Parameters](#parameters)
+- [Upgrading from 0.34.1](#upgrading-from-0341)
 - [Upgrading from 0.34](#upgrading-from-034)
 - [Upgrading from 0.33](#upgrading-from-033)
 
@@ -430,7 +431,8 @@ has, for itself alone, the limits of `make_request`, `make_request_cffi` or
 `make_request_playwright`, by its kind.
 
 - `make_request`: 20 connections for each domain. A call that waits longer than
-  `timeout_request` for one fails that attempt.
+  `timeout_request` for one fails that attempt. A site that speaks HTTP/2 gets
+  one, that carries up to 100 requests at a time.
 - `AsyncRequest`: 20 connections in all.
 - `make_request_cffi`: 10 requests with `verify_ssl=True`, and 10 more with
   `False`.
@@ -534,6 +536,12 @@ async def main():
 
 asyncio.run(main())
 ```
+
+## Upgrading from 0.34.1
+
+| Before | Now | For the old behaviour |
+|---|---|---|
+| With httpx, of the connections to a domain those beyond 10 were closed as soon as they were free | All 20 stay open for 30 s, for the next calls | No option. `close_domain_client(url)` closes them |
 
 ## Upgrading from 0.34
 
