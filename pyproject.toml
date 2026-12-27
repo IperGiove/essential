@@ -71,7 +71,8 @@ all = ["esuls[config,http,scraping,pdf,pdf-sign,icons,probe]"]
 # the tests come from the extras: `uv run --all-extras --group dev pytest`.
 [dependency-groups]
 dev = [
-    "pytest>=8.3",
+    # 9.2 undoes a monkeypatch in a way that `_Everywhere` (tests/conftest.py) does not take.
+    "pytest>=8.3,<9.2",
     "pytest-asyncio>=0.24",
     "pytest-cov>=5.0",
     "ruff>=0.17",
