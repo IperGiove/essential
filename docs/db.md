@@ -622,8 +622,9 @@ Two files are two transactions: one can be saved and the other not.
   together, up to 256; one that breaks a constraint fails alone. Not if only the COMMIT finds it, as with a
   foreign key that you make `DEFERRED` with SQLAlchemy: they all raise its error, and none is saved.
   There is no order:
-  - while a table is made ready, at its first use, also after `close()` or a migration, between the
-    writes on it and the others: if it matters, `await db.count()` before them;
+  - among the writes called while a table is made ready, at its first use, also during or after `close()`
+    or after a migration: those on that table too, and between them and the others. Of a `gather` of
+    `save`s of one row the last may not win. If it matters, `await db.count()` before them;
   - between two event loops, or two programs;
   - between the tasks of one `transaction()`, but [that in which they come to it](#transactions).
 - **Reads** wait for nobody and go on together, but for the first use of a table.
@@ -691,7 +692,7 @@ A write, a batch or a `transaction()` is in the file whole, or not at all.
 | A cancellation or `asyncio.timeout()` while the call waits for its turn | Nothing of it |
 | The same inside a `transaction()` | Nothing of the block |
 | The same while a write, or the end of a block, is being saved | **Perhaps all of it**, though the call raised `CancelledError` or `TimeoutError` |
-| The same just after: a write that ends lets the other tasks run, every 10 ms or so, and it may come then | **All of it**, though the call raised the same |
+| The same just after: a write that ends lets the other tasks run, every 10 ms or so, and it may come then | **All of it**, though the call raised the same. Nothing if the write had failed: its error, or the `False` of `skip_errors=True`, is not told |
 | Ctrl-C under `asyncio.run()` | It cancels the task: as above |
 | The process dies, also `kill -9` | Every write that had returned |
 | A power cut, with `synchronous="NORMAL"`, the default | The last writes may be gone, though they had returned |

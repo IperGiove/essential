@@ -145,6 +145,22 @@ async def test_a_write_gives_the_loop_its_step(tmp_path, name, n):
     await db.close()
 
 
+@pytest.mark.parametrize("skip_errors", [False, True])
+async def test_a_cancellation_that_comes_in_the_step_of_a_write_that_failed(
+    tmp_path, skip_errors,
+):
+    """Nothing is in the file, and the error, or the False, is not told."""
+    db = await _open(tmp_path)
+    db_cli._yielded.t = 0.0
+    task = _call(db.save(_Row("j", -1), skip_errors=skip_errors))
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert await db.get_by_id("j") is None
+    await db.save(_Row("j", 3))
+    await db.close()
+
+
 @pytest.mark.parametrize("name", _WRITES)
 async def test_a_cancellation_that_comes_in_that_step(tmp_path, name):
     """The write is in the file, and says that it was cancelled. A block has not begun."""
@@ -285,6 +301,49 @@ async def test_none_while_a_table_is_made_ready(tmp_path, monkeypatch, when, cou
     assert (await db.get_by_id("k")).n == (3 if count else 2)
     await db.close()
     await other.close()
+
+
+async def _last_of_eight(path, when, count):
+    """Eight `save`s of one row, called one after the other as its table is to be made ready:
+    which is in the file at the end."""
+    path.mkdir()
+    db = AsyncDB(path / "x.db", "rows", _Row)
+    closing = None
+    if when != "a new file":
+        await db.count()
+    if when in ("a file already there", "after close()"):
+        await db.close()
+    if when == "a file already there":
+        db = AsyncDB(path / "x.db", "rows", _Row)
+    if when == "during close()":
+        closing = _call(db.close())
+        await asyncio.sleep(0)
+    if when == "a migration":
+        db.migrations_dir.mkdir()
+        (db.migrations_dir / "001_x.py").write_text("version = 1\nasync def upgrade(conn): pass")
+        async with AsyncDB(path / "x.db", "third", _Row) as third:
+            await third.count()                         # applies it
+    if count:
+        await db.count()
+    await asyncio.gather(*[db.save(_Row("k", n)) for n in range(1, 9)])
+    if closing is not None:
+        await closing
+    last = (await db.get_by_id("k")).n
+    await db.close()
+    return last
+
+
+@pytest.mark.parametrize("when", [
+    "a new file", "a file already there", "after close()", "during close()", "a migration"])
+async def test_nor_among_the_writes_on_that_table(tmp_path, when):
+    last = 8
+    for n in range(200):                                # by chance: one in two or three
+        if last != 8 or when == "a migration":          # after one: the test above
+            break
+        last = await _last_of_eight(tmp_path / str(n), when, count=False)
+    assert last != 8 or when == "a migration"
+    for n in range(20):
+        assert await _last_of_eight(tmp_path / f"count{n}", when, count=True) == 8
 
 
 async def test_none_between_two_event_loops(tmp_path, monkeypatch):

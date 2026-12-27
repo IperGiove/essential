@@ -29,6 +29,7 @@ ends a loop of them, is in the file although it raises `CancelledError`.
 Every 10 ms or so, as one of calls that succeed. Not so before with an object of another class, a value that is
 no member of its Enum, an unknown column, an empty list, and with `conn=` whatever the error: an import of
 bad rows with `skip_errors=True` held the program to its end, and no `asyncio.timeout()` could stop it.
+A cancellation that comes there takes the place of the error, or of the False.
 
 What has no order, and what changes for a program:
 [From 0.35.0](https://github.com/IperGiove/essential/blob/main/docs/db.md#from-0350).
