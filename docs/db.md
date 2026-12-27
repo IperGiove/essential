@@ -614,9 +614,16 @@ Two files are two transactions: one can be saved and the other not.
 
 ## Loops, threads, processes
 
-- **Tasks** of an event loop write one at a time. `save`s that wait together are written
-  together; one that breaks a constraint fails alone. So a `save` can go before a
-  `save_batch` called earlier: if the order matters, await one before the other.
+- **Tasks** of an event loop write one at a time, in the order in which they call: the last call wins,
+  be it a `save`, a `save_batch`, an `update_many` or a `delete`, and what refers to a row of another
+  table comes after it. `gather` and `create_task` call in the order in which you write them; a
+  `transaction()` has its place from its `async with`. The `save`s, `delete`s and `update_fields` without an
+  expression that wait next to each other, with no other write called in between, are written
+  together, up to 256; one that breaks a constraint fails alone. There is no order:
+  - while a table is made ready, at its first use, also after `close()` or a migration, between the
+    writes on it and the others: if it matters, `await db.count()` before them;
+  - between two event loops, or two programs;
+  - between the tasks of one `transaction()`, but [that in which they come to it](#transactions).
 - **Reads** wait for nobody and go on together, but for the first use of a table.
 - **Event loops**: the same `AsyncDB` works in several `asyncio.run()`, one after the
   other or at once in several threads. Each loop that writes has a connection of its own, and
@@ -912,7 +919,16 @@ either: a set or a tuple comes back as a list, a `Decimal | float` as text.
 
 ## Upgrading
 
+### From 0.35.0
+
+| Before | Now | For the old behaviour |
+|---|---|---|
+| A `save`, a `delete` or an `update_fields` without an expression that had to wait, and about every 10 ms any write, could be written before a `save_batch`, an `update_many`, a `transaction()` or any other write called earlier, or after one called later: on the same row the older value stayed | In the [order of the calls](#loops-threads-processes). So it waits for all those before it, and they count in [its 30 s](#how-long-a-call-can-wait) | No option |
+| A write that waited for nobody and raised `CancelledError` was not in the file, as when an `asyncio.timeout()` ends a loop of `save`s | [Perhaps it is](#what-a-cancellation-a-crash-or-a-power-cut-leaves), as was so already of one that waits or goes to the disk | No option: look, or make it one that can be repeated |
+
 ### From 0.34.2
+
+Those above, and this.
 
 | Before | Now | For the old behaviour |
 |---|---|---|

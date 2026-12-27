@@ -24,8 +24,8 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
   `cookies=` after a redirect; popups and some workers say `HeadlessChrome`, workers send no `Accept-Language`.
 - `pdf/layout.py` reads the text with `pypdf._font`, private and gone from pypdf 6.20 on: `esuls[pdf]` stays before that
   one, without its later fixes, until the text is read in another way.
-- db, first to fix: a `save` joins the group that waits before a `save_batch` called earlier, and writes first: on the
-  same row the older value stays (`_drain_writes` in `_db/writes.py`). It changes the queue: stress after it.
+- db, known and not fixed: the writes called while a table is made ready (first use) have no order, as docs/db.md says.
+  To order them, open the file under `init_lock` too, and nobody goes past those who wait there (`_opened`).
 - db, known and not fixed: class A, then B, then A again on one table in a process: the last one does not see that a
   column of numbers is TEXT (False reads True). The fix tried checks the table again each time two classes alternate.
 - db, found writing its guide and described there as it is, each to fix or to keep:

@@ -109,13 +109,13 @@ def _stopped_here() -> None:
     raise asyncio.CancelledError(*args)
 
 
-# How long inline work may keep the event loop before giving it a step
-# (`AsyncDB._ensure_open`), and when it last did.
+# How long inline work may keep the event loop before giving it a step (`_step_if_due`), and
+# when it last did.
 _YIELD_EVERY = 0.010
 
 
 class _YieldClock(threading.local):
-    """When this thread's loop last got a step from `_ensure_open`. One per
+    """When this thread's loop last got a step from esuls. One per
     process let a loop in another thread reset it: this one then stopped
     yielding, 140 ms stalls."""
     t = 0.0
@@ -127,6 +127,15 @@ class _YieldClock(threading.local):
 
 
 _yielded = _YieldClock()
+
+
+async def _step_if_due() -> None:
+    """For the loop: point reads and short writes await nothing, so `for x in xs: await
+    db.save(x)` would hold it to the end. In a write never before it has its place among the
+    others: what they call in that step went in first."""
+    if monotonic() - _yielded.t > _YIELD_EVERY:
+        _yielded.t = monotonic()
+        await asyncio.sleep(0)
 
 
 def _wake(fut: asyncio.Future | None) -> None:

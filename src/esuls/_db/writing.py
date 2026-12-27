@@ -1,6 +1,5 @@
 """`AsyncDB`: `save`, `delete`, `update_fields` and the others.
 """
-import asyncio
 import contextlib
 import functools
 import sqlite3
@@ -21,17 +20,16 @@ from sqlalchemy.sql.elements import ClauseElement
 
 from .block import ConnLike, _raw_conn
 from .common import _UNSET, utcnow
-from .connections import _WRITE_LOCK_TIMEOUT, _dbapi_of, _open_reader
+from .connections import _dbapi_of, _open_reader
 from .errors import _in_transaction
-from .fsync import _started
 from .locks import _refuse_to_wait_for_itself
 from .models import SchemaType
 from .moves import _Moves, _moves
 from .reading import _Reading
 from .statements import _PK_BIND, _FastStmt, _remember
-from .threads import _INLINE_LIMIT, _YIELD_EVERY, _a_step, _yielded
+from .threads import _INLINE_LIMIT, _YIELD_EVERY, _a_step, _step_if_due, _yielded
 from .values import _is_integer_type
-from .writes import _NOT_NOW, _drain_writes, _Queued, _try_inline_write
+from .writes import _NOT_NOW, _in_a_group, _try_inline_write
 
 
 @contextlib.contextmanager
@@ -167,25 +165,23 @@ class _Writing(_Reading[SchemaType]):
     async def _point_write(self, stmt: _FastStmt, params: tuple, long: bool = False) -> int:
         """Execute one point write and return its rowcount.
 
-        At once if the writer is free (`_try_inline_write`). Otherwise, or if it is
-        `long`, it joins the file's queue, committed together with whatever else is
-        waiting (`_drain_writes`).
+        At once if nobody in this loop writes or waits to (`_try_inline_write`). Otherwise,
+        or if it is `long`, in a group: committed together with those that wait next to it
+        (`_Group`).
         """
-        here = self._file.here()
-        lock, queue = here.lock, here.queue
-        if queue.task is None and not queue.pending and not lock.locked() and not long:
-            result = _try_inline_write(lock, stmt, params)
-            if result is not _NOT_NOW:
-                return result
-        elif lock.locked():
+        lock = self._file.here().lock
+        if lock.locked():
             _refuse_to_wait_for_itself(self._file, "a write")
-        loop = asyncio.get_running_loop()
-        fut = loop.create_future()
-        queue.pending.append(
-            _Queued(stmt, params, fut, loop.time() + _WRITE_LOCK_TIMEOUT, long))
-        if queue.task is None or queue.task.done():
-            queue.task = _started(loop, _drain_writes(queue, lock))
-        return await fut
+        elif not (lock.waiting or long):
+            try:
+                result = _try_inline_write(lock, stmt, params)
+            except Exception:
+                await _step_if_due()
+                raise
+            if result is not _NOT_NOW:
+                await _step_if_due()
+                return result
+        return await _in_a_group(lock, stmt, params, long)
 
     def _dialect(self) -> Dialect:
         return (self._reader or _open_reader(self._file)).dialect
@@ -239,10 +235,10 @@ class _Writing(_Reading[SchemaType]):
         identify the row; the primary key by default. The upsert is one statement,
         so concurrent writers of the same key do not race.
 
-        Returns once committed. While the writer is busy the write waits, without
-        blocking the event loop, and is committed in one transaction with the others
-        waiting; one that breaks a constraint fails alone. After 30 s:
-        "database is locked".
+        Returns once committed. The writes of an event loop are done in the order in which
+        they are called. One that finds the writer busy waits, without blocking the event
+        loop, and is committed in one transaction with those that wait next to it; one
+        that breaks a constraint fails alone. After 30 s: "database is locked".
 
         An error is raised, with and without `conn=`. `skip_errors=True` logs those of the
         database and returns False, and so for an object of another class. The others are
@@ -291,7 +287,7 @@ class _Writing(_Reading[SchemaType]):
 
         # Outside the try: a failed schema init or migration is not a write error for
         # `skip_errors` to swallow.
-        await self._ensure_open()
+        await self._opened()
         try:
             stmt = self._fast_upsert(conflict_target, row, self._dialect())
             await self._point_write(stmt, stmt.bind(row))
@@ -436,7 +432,7 @@ class _Writing(_Reading[SchemaType]):
                 await _a_step()
             return deleted
 
-        await self._ensure_open()
+        await self._opened()
         stmt = self._fast_delete(self._dialect())
         return (await self._point_write(
             stmt, stmt.bind({_PK_BIND: record_id}),
@@ -513,7 +509,7 @@ class _Writing(_Reading[SchemaType]):
                 await _a_step()
             return updated
 
-        await self._ensure_open()
+        await self._opened()
         stmt = self._fast_update(values, self._dialect())
         return (await self._point_write(
             stmt, stmt.bind(params),

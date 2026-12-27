@@ -1,5 +1,5 @@
-"""The queue of point writes that found the writer busy: who gets into a group, who
-fails and when, and what a caller is told (`esuls._db.writes`)."""
+"""The point writes that found the writer busy: who gets into a group, who fails and when,
+and what a caller is told (`esuls._db.writes`). Their order: test_db_write_order.py."""
 import asyncio
 import contextvars
 import sqlite3
@@ -39,46 +39,74 @@ def _save(db, id: str) -> asyncio.Task:
         db.save(_Row(id=id), skip_errors=False), context=contextvars.Context())
 
 
+def _last(db) -> "db_cli._Group | None":
+    return db._file.here().lock.last
+
+
 async def _until(condition):
     async with asyncio.timeout(10):
         while not condition():
             await asyncio.sleep(0.001)
 
 
-async def test_a_group_leaves_out_who_gave_up_and_who_is_late(rows, monkeypatch):
-    queue = rows._file.here().queue
-    late, gone, a, b, c = (_queued(1.0), _queued(9.0, done=True), _queued(9.0),
-                           _queued(9.0), _queued(9.0))
-    queue.pending.extend((late, gone, a, b, c))
-    monkeypatch.setattr(db_cli, "_MAX_GROUP", 2)
-    batch: list = []
-    queue.fill(batch, now=5.0)
-    assert batch == [a, b] and list(queue.pending) == [c]
+def _sizes(monkeypatch) -> list[int]:
+    """How many writes each group commits."""
+    real, sizes = db_cli._run_group, []
+
+    def _run_group(dbapi, batch):
+        sizes.append(len(batch))
+        return real(dbapi, batch)
+    monkeypatch.setattr(db_cli, "_run_group", _run_group)
+    return sizes
+
+
+async def test_who_waits_together_shares_a_commit(rows, monkeypatch):
+    assert db_cli._MAX_GROUP == 256
+    sizes = _sizes(monkeypatch)
+    async with rows.transaction():
+        saves = [_save(rows, str(i)) for i in range(10)]
+        await asyncio.sleep(0)
+        batch = asyncio.create_task(rows.save_batch([_Row("b")]), context=contextvars.Context())
+        await asyncio.sleep(0)
+        saves += [_save(rows, str(i)) for i in range(10, 14)]
+        await asyncio.sleep(0)
+    await asyncio.gather(*saves, batch)
+    assert sizes == [10, 4]                 # one more for the batch between them
+    monkeypatch.setattr(db_cli, "_MAX_GROUP", 4)
+    async with rows.transaction():
+        saves = [_save(rows, str(i)) for i in range(10)]
+        await asyncio.sleep(0)
+    await asyncio.gather(*saves)
+    assert sizes[2:] == [4, 4, 2]
+
+
+async def test_a_wait_for_the_lock_fails_only_those_whose_time_has_come(rows):
+    loop = asyncio.get_running_loop()
+    now = loop.time()
+    late, gone, a = _queued(now - 1), _queued(now - 1, done=True), _queued(now + 9)
+    group = db_cli._Group(late)
+    group.items += [gone, a]
+    db_cli._expire_at_deadline(group, loop)
     with pytest.raises(Exception, match="database is locked"):
         late.fut.result()
-    queue.put_back(batch)
-    assert list(queue.pending) == [a, b, c]             # in the order they came
-    queue.pending.clear()
+    assert gone.fut.cancelled() and not a.fut.done()
+    assert group.timer.when() == a.deadline
+    group.stop_timer()
 
 
 async def test_a_locked_file_fails_only_those_whose_time_has_come(rows):
-    queue = rows._file.here().queue
-    late, early, gone = _queued(1.0), _queued(9.0), _queued(9.0, done=True)
-    since = _queued(9.5)
-    queue.pending.append(since)
-    db_cli._fail_group(queue, [late, early, gone], db_cli._locked_out(), 5.0)
+    late, early, gone = _queued(1.0), _queued(9.0), _queued(1.0, done=True)
+    db_cli._fail_group([late, early, gone], db_cli._locked_out(), 5.0)
     assert late.fut.exception() is not None and not early.fut.done()
-    assert list(queue.pending) == [early, since]
-    queue.pending.clear()
     # Any other error is everybody's: waiting would not help.
-    db_cli._fail_group(queue, [early], sqlite3.OperationalError("disk I/O error"), 5.0)
-    assert "disk I/O" in str(early.fut.exception()) and not queue.pending
+    db_cli._fail_group([early], sqlite3.OperationalError("disk I/O error"), 5.0)
+    assert "disk I/O" in str(early.fut.exception())
 
 
 async def test_a_caller_that_gives_up_in_the_queue_is_not_written(rows):
     async with rows.transaction():
         saves = [_save(rows, str(i)) for i in range(4)]
-        await _until(lambda: len(rows._file.here().queue.pending) == 4)
+        await _until(lambda: _last(rows) and len(_last(rows).items) == 4)
         saves[1].cancel()
         await asyncio.sleep(0)
     done = await asyncio.gather(*saves, return_exceptions=True)
@@ -86,10 +114,10 @@ async def test_a_caller_that_gives_up_in_the_queue_is_not_written(rows):
     assert {r.id for r in await rows.find()} == {"0", "2", "3"}
 
 
-async def test_the_drain_cancelled_in_a_commit_tells_what_happened(rows, monkeypatch):
-    """A loop shutting down cancels every task, the drain too: the group in the
+async def test_a_group_cancelled_in_a_commit_tells_what_happened(rows, monkeypatch):
+    """A loop shutting down cancels every task, those of the groups too: the group in the
     writer's thread ends and its callers know; the writes behind it are cancelled."""
-    queue, entered, go = rows._file.here().queue, threading.Event(), threading.Event()
+    entered, go = threading.Event(), threading.Event()
     real = db_cli._run_group
 
     def held(dbapi, batch):
@@ -101,17 +129,20 @@ async def test_the_drain_cancelled_in_a_commit_tells_what_happened(rows, monkeyp
     monkeypatch.setattr(db_cli, "_commits_off_loop", lambda file: True)
     async with rows.transaction():
         first = _save(rows, "first")
-        await _until(lambda: queue.pending)
+        await _until(lambda: _last(rows))
     await _until(entered.is_set)
     behind = _save(rows, "behind")
-    await _until(lambda: queue.pending)
-    drain = queue.task
-    drain.cancel()
+    await _until(lambda: _last(rows))
+    groups = [t for t in asyncio.all_tasks() if t.get_coro().__name__ == "_write_group"]
+    assert len(groups) == 2
+    for group in groups:
+        group.cancel()
     await asyncio.sleep(0.01)
     go.set()
     assert await first is True
     with pytest.raises(asyncio.CancelledError):
         await behind
-    assert drain.cancelled() or (await asyncio.wait([drain]) and drain.cancelled())
+    await asyncio.wait(groups)
+    assert all(group.cancelled() for group in groups)
     assert {r.id for r in await rows.find()} == {"first"}
     assert await rows.save(_Row(id="after"), skip_errors=False)

@@ -20,7 +20,7 @@ from .fsync import _commits_off_loop, _ticket_after_commit, _timed, _until_durab
 from .locks import _refuse_to_wait_for_itself, _transaction_here, _TransactionToTakeOver
 from .models import SchemaType
 from .statements import _FastStmt
-from .threads import _YIELD_EVERY, _a_step, _yielded
+from .threads import _YIELD_EVERY, _a_step, _step_if_due, _yielded
 
 
 class _LockedWrites(_Core[SchemaType]):
@@ -122,13 +122,18 @@ class _LockedWrites(_Core[SchemaType]):
                 used.append(writer)
                 return result
 
-        await lock.acquire_from_block()
         try:
-            result = await self._retried_until(deadline, _attempt, max_retries)
-            ticket = _ticket_after_commit(self._file, used[-1])
-        finally:
-            lock.release()
+            await lock.acquire_from_block()
+            try:
+                result = await self._retried_until(deadline, _attempt, max_retries)
+                ticket = _ticket_after_commit(self._file, used[-1])
+            finally:
+                lock.release()
+        except Exception:
+            await _step_if_due()
+            raise
         await _until_durable(ticket)
+        await _step_if_due()
         return result
 
     async def _write[T](

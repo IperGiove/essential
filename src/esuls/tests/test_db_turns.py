@@ -346,12 +346,11 @@ async def test_the_turn_ends_when_whoever_it_was_kept_for_is_cancelled(db, monke
     async def _through_the_queue():
         save = asyncio.create_task(db.save(_Row(name="never"), skip_errors=False))
         saves.append(save)
-        # A few steps: save() may give the loop one first (`_YIELD_EVERY`).
         for _ in range(10):
             await asyncio.sleep(0)
-            queue = db._file.here().queue
-            if queue.task is not None:
-                return queue.task
+            for task in asyncio.all_tasks():
+                if task.get_coro().__name__ == "_write_group":
+                    return task
         raise AssertionError("the save never queued")
 
     saves: list = []

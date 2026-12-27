@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+### Wrong values: a write that went in before one called earlier
+
+A `save`, a `delete` or an `update_fields` that found the file busy joined the ones that waited, and
+those may have stood before a `save_batch`, an `update_many` or a `transaction()` called meanwhile:
+`save(other)`, `save_batch([k=2])` and `save(k=3)`, started together while another program wrote, left k=2.
+Now the writes of an event loop are done in the order in which they are called, on all the tables
+of a file. So also where the older value could stay in other ways:
+
+- a `save` called before a `save_batch`, as a group was being saved, or with `synchronous="FULL"` in the
+  same moment, was written after it;
+- any write, every 10 ms, let the other tasks run before it wrote, and what they saved then went first;
+- a `save` called just as a `transaction()` ended went before the write that waited for that end;
+- a group that SQLite had undone (a full disk), or whose first write had waited its 30 s, went to the end
+  of the line.
+
+Writes that wait next to each other still share one COMMIT. A `save` between two batches has one of its
+own, where it shared that of the others.
+
+A write now lets the other tasks run after it, no longer before. So one that is cancelled there, as when an
+`asyncio.timeout()` ends a loop of `save`s, is in the file although it raises `CancelledError`.
+
+What has no order, and what changes for a program:
+[From 0.35.0](https://github.com/IperGiove/essential/blob/main/docs/db.md#from-0350).
+
 ## 0.35.0 — 2026-12-27
 
 ### Breaks programs: `AsyncDB.save()` raises on an error

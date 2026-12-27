@@ -36,7 +36,7 @@ from .moves import _forget_moves
 from .old_json import _end_date_checks
 from .schema import _Schema
 from .state import _db_state_guard, _refuse_if_open_in_the_parent, _this_loop
-from .threads import _YIELD_EVERY, _in_own_thread, _own_thread_to_the_end, _wait_out, _yielded
+from .threads import _in_own_thread, _own_thread_to_the_end, _step_if_due, _wait_out
 
 # How long `close()` waits for a reader that keeps the WAL from being emptied, when an
 # fsync has failed.
@@ -51,16 +51,14 @@ class _Lifecycle(_Schema[SchemaType]):
     """Opening the file, closing it, and the checkpoints asked for."""
 
     async def _ensure_open(self) -> Engine:
-        """Open the file, and make its table ready, if need be; returns the readers'
-        engine.
+        """`_opened()`, for a read."""
+        await _step_if_due()
+        return await self._opened()
 
-        Here the loop gets a step every `_YIELD_EVERY`: point reads and writes await
-        nothing, so `for x in xs: await db.save(x)` would hold it to the end.
+    async def _opened(self) -> Engine:
+        """Open the file, and make its table ready, if need be; returns the readers'
+        engine. Else it awaits nothing: a write is to take its place among the others.
         """
-        now = monotonic()
-        if now - _yielded.t > _YIELD_EVERY:
-            _yielded.t = now
-            await asyncio.sleep(0)
         if self._reader is None:
             _refuse_if_open_in_the_parent(self._path_str)
             await _ensure_wal(self._file)       # before the first connection opens it
@@ -75,7 +73,7 @@ class _Lifecycle(_Schema[SchemaType]):
         elif not self._schema_ready:
             await self._ensure_schema_initialized()
         # None if another task closed it meanwhile.
-        return self._reader or await self._ensure_open()
+        return self._reader or await self._opened()
 
     # ──────────────── lifecycle ────────────────
 
@@ -123,8 +121,6 @@ class _Lifecycle(_Schema[SchemaType]):
             if file.users:
                 return                  # another AsyncDB still uses the file
         await _end_date_checks(file.opened)
-        if here.queue.task is not None:
-            await asyncio.wait((here.queue.task,))
         checkpoint, here.checkpoint = here.checkpoint, None
         if checkpoint is not None:
             await asyncio.wait((checkpoint,))
@@ -325,7 +321,7 @@ class _Lifecycle(_Schema[SchemaType]):
         first use of a table with its numbers in TEXT, `delete_many(c__lt=50)`
         compared text: of 9, 10 and 100 it deleted 10 and 100."""
         if conn is None:
-            await self._ensure_open()
+            await self._opened()
         else:
             await self._ready_on(conn, turn=False)      # `_write` waits
 

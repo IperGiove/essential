@@ -7,9 +7,11 @@ Proved elsewhere:
   test_every_asyncdb_of_a_file_meets_at_one_object;
 - a full disk is no error of one item for `save_each`: test_db_audit.py,
   test_a6_save_each_on_a_full_disk_keeps_nothing_it_did_not_say;
+- the order of the writes, and what has none: test_db_write_order.py;
 - writes that wait together are written together, and a bad one fails alone:
   test_db_write_path.py, test_writes_that_queue_share_one_commit and
-  test_a_bad_write_fails_alone_inside_its_group;
+  test_a_bad_write_fails_alone_inside_its_group; up to 256, with no other write in between:
+  test_db_write_queue.py, test_who_waits_together_shares_a_commit;
 - the tasks of a block write in order: test_db_after_split.py,
   test_the_tasks_of_a_block_write_in_order_of_arrival;
 - the queue of the processes: test_db_turns.py;
@@ -1559,27 +1561,6 @@ async def test_a_write_waits_for_its_own_loop(db, monkeypatch, name):
             assert not done
             go.set()
             await writing
-
-
-async def _in_order(*calls):
-    """Started one after the other, each as far as it goes."""
-    tasks = []
-    for call in calls:
-        tasks.append(asyncio.create_task(call))
-        for _ in range(5):
-            await asyncio.sleep(0)
-    return tasks
-
-
-async def test_in_which_order_the_tasks_write(db):
-    async with _held(db):
-        tasks = await _in_order(*[db.save(_Row("saves", n=n)) for n in range(5)])
-    await asyncio.gather(*tasks)
-    assert (await db.get_by_id("saves")).n == 4
-    async with _held(db):
-        tasks = await _in_order(db.save(_Row("other")), db.save_batch([_Row("k", n=2)]), db.save(_Row("k", n=3)))
-    await asyncio.gather(*tasks)
-    assert (await db.get_by_id("k")).n == 2                     # the last save went with the first
 
 
 async def test_the_first_use_of_a_table_waits_for_its_own_loop(db, path, monkeypatch):

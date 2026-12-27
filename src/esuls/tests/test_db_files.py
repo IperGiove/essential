@@ -159,7 +159,7 @@ async def test_what_a_loop_keeps_goes_with_the_last_close(tmp_path):
     await a.save(_Row(id="1"), skip_errors=False)
     await b.save(_Row(id="1"), skip_errors=False)
     here = a._file.here()
-    assert here is b._file.here() and here.queue.pending is here.lock.pending
+    assert here is b._file.here()
     await a.close()
     assert b._file in db_cli._this_loop().files
     await b.close()

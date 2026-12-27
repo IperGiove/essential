@@ -1,7 +1,6 @@
 """A file's write lock in an event loop, and the wait for the other writers, on the loop.
 """
 import asyncio
-import collections
 import contextlib
 import contextvars
 import sqlite3
@@ -29,6 +28,7 @@ from .turns import _AGAIN, _WAIT, _Turn
 if TYPE_CHECKING:
     from .block import _TransactionConn
     from .files import _File, _InLoop
+    from .writes import _Group
 
 
 # The write transaction the running code is in, seen by the tasks it starts too. A
@@ -64,6 +64,9 @@ class _WriteLock(asyncio.Lock):
     Two event loops are to each other what two processes are: each has a connection, a
     transaction and a place in the queue of its own, and they meet in SQLite.
 
+    asyncio's lock gives itself in the order in which it is asked for, and that is the
+    order of the loop's writes: a write asks for it with no `await` before.
+
     The turn is taken by `_begin_immediate`, under this lock, and outlives it while more
     writes are ready here: handing the file to another writer after each one would cost
     more than the writes.
@@ -78,11 +81,12 @@ class _WriteLock(asyncio.Lock):
         self.here = here
         self.turn = _Turn(file)
         self.waiting = 0
+        # Of the last to ask for the lock, if it is one that others can still join.
+        self.last: _Group | None = None
         self._lingering = False
         self._idle_steps = 0
         self._released = 0.0
         self._series = _SERIES          # > 0: writes have been coming in series
-        self.pending: collections.deque = collections.deque()     # `_WriteQueue`'s
         self.thread = _WriterThread()
         self._writer: _Writer | None = None
         # Whoever has the lock waits for the file, to BEGIN: nobody uses the connection.
@@ -190,7 +194,9 @@ class _WriteLock(asyncio.Lock):
                 self._writer = None
             self._let_go()
 
-    async def acquire(self) -> Literal[True]:
+    async def acquire(self, group: _Group | None = None) -> Literal[True]:
+        """`group`: the point writes it is for, which those called next join."""
+        self.last = group
         if self.locked() or monotonic() - self._released < _IN_A_ROW:
             self._series = _SERIES
         elif self._series:
@@ -208,12 +214,12 @@ class _WriteLock(asyncio.Lock):
         tx = _open_transaction.get()
         if tx is None or tx.done or not self.locked():
             await self.acquire()
-            return
-        try:
-            async with asyncio.timeout(_WRITE_LOCK_TIMEOUT):
-                await self.acquire()
-        except TimeoutError:
-            raise _locked_out(f", inside a transaction() on {tx.path}") from None
+        else:
+            try:
+                async with asyncio.timeout(_WRITE_LOCK_TIMEOUT):
+                    await self.acquire()
+            except TimeoutError:
+                raise _locked_out(f", inside a transaction() on {tx.path}") from None
 
     def release(self) -> None:
         if self.loop.is_closed():
@@ -237,14 +243,14 @@ class _WriteLock(asyncio.Lock):
                 return
             if not self.turn.held:
                 if (self.turn.place is not None
-                        and not (self.waiting or self.pending or self._series)):
+                        and not (self.waiting or self._series)):
                     # Written without the turn (`got_past`), or given up. The place
                     # is for nobody, and the turn would come to a loop that may
                     # not be running.
                     self.turn.drop()
             elif self.turn.expired():
                 self.turn.end()
-            elif not (self.waiting or self.pending):
+            elif not self.waiting:
                 if not self._series:
                     self.turn.end()
                     return
@@ -256,7 +262,7 @@ class _WriteLock(asyncio.Lock):
     def _linger(self) -> None:
         with self.mutex:
             self._lingering = False
-            if self.locked() or self.waiting or self.pending:
+            if self.locked() or self.waiting:
                 return                  # their `release()` settles it
             self._idle_steps += 1
             if self._idle_steps < 2:

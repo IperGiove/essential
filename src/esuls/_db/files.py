@@ -22,7 +22,6 @@ from .fsync import _FsyncRounds, _WalFd
 from .locks import _WriteLock
 from .state import _db_state_guard, _forget_closed_loops, _loops, _this_loop
 from .threads import _Guard, _start_thread, _wait_for_threads_of
-from .writes import _WriteQueue
 
 if TYPE_CHECKING:
     from .connections import _EngineDisposalMarker, _Writer
@@ -100,14 +99,13 @@ class _Opened:
 class _InLoop:
     """What one event loop keeps of a file: asyncio's locks, tasks and futures
     belong to a loop, and so does the connection its short reads share."""
-    __slots__ = ("lock", "owner", "queue", "init_lock", "init_owner", "read_conn",
+    __slots__ = ("lock", "owner", "init_lock", "init_owner", "read_conn",
                  "fsyncs", "checkpoint", "__weakref__")
 
     def __init__(self, file: _File) -> None:
         self.lock = _WriteLock(file, self)
         # The task inside a `transaction()`, or making a table: it holds the lock.
         self.owner: asyncio.Task | None = None
-        self.queue = _WriteQueue(self.lock.pending)
         # Held, before the write lock, to make a table (`_ensure_schema_initialized`).
         self.init_lock = asyncio.Lock()
         self.init_owner: asyncio.Task | None = None
@@ -117,7 +115,7 @@ class _InLoop:
 
     def in_use(self) -> bool:
         return (self.lock.locked() or self.lock.waiting > 0 or self.init_lock.locked()
-                or self.queue.task is not None or self.fsyncs.task is not None)
+                or self.fsyncs.task is not None)
 
     def holds_nothing(self) -> bool:
         """Whether the loop can forget it: what it keeps open, only this one closes."""

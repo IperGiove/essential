@@ -23,7 +23,7 @@ class _StoredValues(_LockedWrites[SchemaType]):
         never ran where a table's first use was inside a transaction."""
         opened, table = self._file.opened, self.table_name
         if self._reader is None or table in opened.dates_checked or not self._fixable_columns():
-            return              # not open: `_ensure_open` calls again
+            return              # not open: `_opened` calls again
         loop = asyncio.get_running_loop()
         ref = opened.dates_tasks.get(table)
         task = None if ref is None else ref()

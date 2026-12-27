@@ -16,7 +16,7 @@ from .fsync import _commits_off_loop, _ticket_after_commit, _timed, _until_durab
 from .lifecycle import _Lifecycle
 from .locks import _open_transaction, _open_write, _refuse_to_wait_for_itself
 from .models import SchemaType
-from .threads import _INLINE_LIMIT, _cancel_due, _stopped_here
+from .threads import _INLINE_LIMIT, _cancel_due, _step_if_due, _stopped_here
 
 
 class _Transactions(_Lifecycle[SchemaType]):
@@ -88,7 +88,7 @@ class _WriteBlock(contextlib.AbstractAsyncContextManager[_AwaitableConn]):
         self.db = db
 
     async def __aenter__(self) -> _TransactionConn:
-        await self.db._ensure_open()
+        await self.db._opened()
         file = self.db._file
         here = self.here = file.here()
         if here.lock.locked():
@@ -99,6 +99,7 @@ class _WriteBlock(contextlib.AbstractAsyncContextManager[_AwaitableConn]):
         await here.lock.acquire_from_block()
         try:
             here.owner = asyncio.current_task()
+            await _step_if_due()
             writer, dbapi = await _open_write(here.lock, deadline)
             self.conn = _TransactionConn(writer, dbapi, file.path, here.lock.thread)
         except BaseException as e:
