@@ -17,7 +17,7 @@ from esuls.probe._http import Session
 
 
 @contextmanager
-def serving(handle):
+def serving(handle, connected: set | None = None):
     """A keep-alive server that runs `handle(request)` for every method and
     yields its URL and the list of (connection, path, headers) received."""
     seen = []
@@ -27,6 +27,16 @@ def serving(handle):
 
         def log_message(self, *a):
             pass
+
+        def setup(self):
+            super().setup()
+            if connected is not None:
+                connected.add(self.client_address[1])
+
+        def finish(self):
+            if connected is not None:
+                connected.discard(self.client_address[1])
+            super().finish()
 
         def _any(self):
             self.rfile.read(int(self.headers.get("Content-Length") or 0))
@@ -100,6 +110,27 @@ async def test_full_ratelimit_and_auth_open_their_own_connections():
     assert headers_ & cors
     assert not ratelimit & (headers_ | cors | methods)
     assert not auth & (headers_ | cors | ratelimit | methods)
+
+
+@pytest.mark.parametrize("defense", ["ratelimit", "auth"])
+async def test_full_closes_the_shared_connections_before_a_defense_check(defense):
+    """Idle ones would count against a limit on open connections."""
+    connected, held = set(), []
+
+    def handle(h):
+        # The third simulated client is the defense check.
+        if h.headers["X-Forwarded-For"].endswith(".13") and not held:
+            others = lambda: connected - {h.client_address[1]}
+            until = time.monotonic() + 2
+            while others() and time.monotonic() < until:
+                time.sleep(0.01)
+            held.append(len(others()))
+        not_found(h)
+
+    with serving(handle, connected) as (url, _):
+        await run_full_probe(url, ProbeOptions(concurrency=1), ratelimit_requests=3,
+                             auth_max_attempts=3, checks=("headers", "cors", defense))
+    assert held == [0]
 
 
 # ── a target that never answers ───────────────────────────────────────────
