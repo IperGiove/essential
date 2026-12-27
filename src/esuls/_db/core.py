@@ -117,9 +117,12 @@ class _Core(Generic[SchemaType]):
         synchronous: str | None = None,
     ) -> None:
         """
-        `strict_schema=True` raises `RuntimeError` where the table differs from the
-        dataclass (a type, a NOT NULL that could not be added, a column no longer
-        declared) instead of logging a warning.
+        `strict_schema=True` raises `RuntimeError` where a difference between the table
+        and the dataclass would be a warning or an error in the log: a type, a NOT NULL that
+        could not be added, a column no longer declared, duplicates where it is now unique.
+        Not every difference is: an index, a UNIQUE or a CHECK no longer declared stays in
+        silence, and so does the text of a `str` that is now a `datetime`. See "When the
+        dataclass changes" in docs/db.md.
 
         `synchronous` sets SQLite's `PRAGMA synchronous` for the FILE. Both modes
         keep the database consistent. In a power cut or a crash of the system
@@ -128,7 +131,8 @@ class _Core(Generic[SchemaType]):
         share one fsync, so the disk is waited for once per group.
 
         Every AsyncDB on a file shares its connections: their declarations must
-        agree, and come before its first use. `None` takes what the file has.
+        agree, and come before its first use. `None` takes what another one has given in
+        this program, or `"NORMAL"`: the file does not keep it.
         """
         if not is_dataclass(schema_class):
             raise TypeError(f"Schema must be a dataclass, got {schema_class}")

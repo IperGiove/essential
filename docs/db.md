@@ -67,7 +67,9 @@ A `@dataclass` that inherits from one of these:
 
 They are in `esuls` and in `esuls.db_cli`. `created_at` is when the object was
 made, and saving the row again does not change it. `updated_at` is set by every
-write. `utcnow()` is the time they use.
+write, except an `update_many` that gives it. `utcnow()` is the time they use. A
+`datetime` with this name in a class of your own is set too; of another type, a `float`
+say, it keeps what you give it.
 
 Options of a field go in `field(metadata={...})`:
 
@@ -80,8 +82,8 @@ Options of a field go in `field(metadata={...})`:
 | `"primary_key": True` | Your own key, in a class without the bases above |
 | `"required": False` | Takes None though there is no default, below |
 
-A field is NOT NULL when it has no default and its type does not admit `None`. A
-field with a default is not: it takes `None`.
+A field is NOT NULL when it has no default and its type is neither `X | None` nor
+another union, as `int | float`. The others take `None`.
 
 For more than one field, in the class: `__unique_together__ = [("user_id", "day")]`
 and `__table_constraints__ = ["CHECK (hours > 0)"]`.
@@ -142,25 +144,33 @@ asyncio.run(main())
 | `str` | TEXT | By character: `"Z"` before `"a"` | |
 | `int`, `float`, `bool` | INTEGER, FLOAT, BOOLEAN | As numbers | A `float` NaN is stored as NULL, comes back as `None`; where the field is NOT NULL it is an `IntegrityError`. Infinity is kept |
 | `int \| float` | NUMERIC | As numbers | `1.0` as the int `1` |
-| `Decimal` | TEXT, every digit | As numbers: 9.5 equals 9.50. Sums are exact | With the same digits |
+| `Decimal` | TEXT, every digit | As numbers: 9.5 equals 9.50. Sums are exact, up to 1000 digits | With the same digits |
 | `datetime` | TEXT, in UTC | As instants, whatever the zone | In UTC. One without a zone is taken as UTC |
 | `date` | DATE | | A `datetime` saved there loses its time |
-| `time` | TEXT, with its offset | By what the clock shows, the offset apart | |
+| `time` | TEXT, with its offset | By what the clock shows, not as instants. Equal only with the same offset | |
 | `UUID` | TEXT | As it is written | A `UUID` |
 | `Enum` | Its value | As the value: ints as numbers, floats as text | The member |
 | `bytes` | BLOB | | |
 | `list`, `dict`, `tuple`, `set`, a dataclass, `Literal["a", "b"]`, other unions, `Any` | TEXT, as JSON | As the text of the JSON | As the annotation says: `list[Decimal]` as Decimals, a dataclass as itself. A tuple and a set as a list |
 
 An alias, `NewType("Money", Decimal)` or `type Money = Decimal`, is stored as the
-type it stands for. `X | None` as `X`.
+type it stands for; that of a `date` in a TEXT column. `X | None` as `X`.
 
-The values are not checked against the annotation. A number in a `str` field comes back
-as text; text in an `int` field as the number it is, `"05"` as 5, or as text if it is none.
-What the file cannot hold is an error when you save it: a value that the `Enum` does not
-have or text that is not a `UUID` (`ValueError`), text that is no number for a `float` or a
-`Decimal`, anything but true, false, 1 and 0 for a `bool`, text for a `date`, a `datetime` or
-a `time`, a `datetime` or a `date` for a `time`, a `time` for a `datetime`, an `int` beyond 64
-bits, an object that is not JSON in a JSON field.
+The values are not checked against the annotation. Something else is saved if the column
+can hold it, and what it cannot is an [error](#errors) when you save it:
+
+| Field | Takes too | Refuses |
+|---|---|---|
+| `str` | An `int` and a `float`, which come back as text; a `date` and a `datetime` too, with a `DeprecationWarning` of Python; `bytes`, as they are | The rest, as a `Decimal` or a list, and an `int` beyond 64 bits |
+| `int`, `int \| float` | Text, which comes back as the number it is, `"05"` as 5, or as text if it is none; a `float`; a `date`, a `datetime` and `bytes` as above | The same |
+| `float` | An `int`, beyond 64 bits too, a `Decimal`, text or `bytes` that are a number | The rest |
+| `Decimal` | An `int`, a `float`, text that is a number | The rest |
+| `bool` | 1 and 0 | The rest |
+| `date` | A `datetime` | The rest, text too |
+| `datetime`, `time` | | The rest: text, a `date` or a `datetime` for a `time`, a `date` or a `time` for a `datetime` |
+| `bytes` | A `bytearray` | The rest, text too |
+| `UUID`, `Enum` | Text that is a UUID; the value of a member | The rest, with a `ValueError` |
+| Those kept as JSON | All that can be JSON, also of another type | The rest |
 
 ## Reading
 
@@ -190,11 +200,12 @@ true.
 | `neq` | Different. A row without a value is not found, but `neq=None` finds those that have one |
 | `gt`, `gte`, `lt`, `lte` | |
 | `between=(low, high)` | Both included |
-| `in`, `not_in` | Any number of values, in anything but a `str`; of `bytes` no more than 32766. `None` among them matches no row, and makes `not_in` find nothing at all |
+| `in`, `not_in` | Any number of values, in anything but a `str` or `bytes`; of `bytes` no more than 32766. `None` among them matches no row, and makes `not_in` find nothing at all |
 | `like` | `%` is any text, `_` any character. A to Z in capitals or not are the same, other letters are not |
 | `is_null`, `not_null` | `True` or `False` |
 
-`like` reads the text that is in the file. With a `datetime`, `time`, `Decimal` or `bytes`
+`like` reads the text that is in the file; of a text kept as JSON, in a `Literal` or a union, what
+is between its quotes. With a `datetime`, `time`, `Decimal` or `bytes`
 field it raises `StatementError`: for a month write
 `at__gte=datetime(2026, 12, 1), at__lt=datetime(2027, 1, 1)`.
 
@@ -310,7 +321,9 @@ asyncio.run(main())
 
 `transaction(read_only=True)` gives a connection that reads: each `conn.execute()` of the
 block sees the file as the first that read it found it, and a write raises `OperationalError`.
-`find` and the other methods do not use it: they see what was written since.
+Do not end it: after a `conn.commit()`, a `conn.rollback()` or a `COMMIT` in SQL, which here are
+accepted, the next `conn.execute()` sees a newer file. `find` and the other methods do not use it:
+they see what was written since.
 `await conn.execute(...)` takes `text("...")` with `:name` parameters, or the
 statements of SQLAlchemy, and gives an SQLAlchemy result. The values are those in
 the file: a `Decimal` or a `datetime` is text.
@@ -341,11 +354,11 @@ asyncio.run(main())
 ### What holds the event loop
 
 A short read runs on the event loop, which does nothing else meanwhile; what may read
-many rows runs in a thread. The library decides from the call, not from the data. On
-the loop:
+many rows runs in a thread, and so do `aggregate` and `stream`. The library decides from the
+call, not from the data. On the loop:
 
-- one filter, equal or `in` with up to 1000 values, on `id` or on a unique column, but
-  not `=None`, which many rows may have. Other filters may go with it;
+- one filter, equal or `in` with a list, tuple or set of up to 1000 values, on `id` or on a
+  unique column, but not `=None`, which many rows may have. Other filters may go with it;
 - `find`, `find_one`, `find_columns` with one such filter on another indexed column, or
   `=None` on a unique one, no `order_by`, and `limit` plus `offset` up to 1000; `count` and
   `exists` with that filter only;
@@ -355,11 +368,12 @@ the loop:
   or unique column. Not a `delete` that takes many rows with it, by `CASCADE`, nor one on a
   table with a foreign key to it that has no index. With `synchronous="FULL"` they do so only
   in a `transaction()`;
-- in a `transaction()`, `save_batch` of up to 1000 objects and `save_each` of up to 10;
+- in a `transaction()`, `save_batch` of up to 1000 objects and `save_each` of up to 10, and any
+  read of a table whose first use is in the block;
 - **`await conn.execute(...)`, whatever it reads.** For a long one use `find`,
   `stream` or `update_many`.
 
-An index on a `Decimal` does not count: those filters read the table. A loop of short
+An index on a `Decimal`, `unique` or not, does not count: those filters read the table. A loop of short
 calls, `for x in items: await db.save(x)`, lets the other tasks run every 10 ms or so. One of
 `await conn.execute(...)` never does: put an `await asyncio.sleep(0)` in it.
 
@@ -386,10 +400,14 @@ with `"unique": True`, or a tuple of them: one of `__unique_together__`, or a pr
 two columns. A UNIQUE written in `__table_constraints__` raises `ValueError`. The object you
 pass is not changed: with an `int` id given by the file it stays `None`.
 
+With a primary key of two columns there is no default: `save`, `save_batch` and `save_each`
+without `on_conflict` raise `ValueError`, and so do `get_by_id`, `update_fields` and `delete`.
+Use `find_one`, `update_many` and `delete_many`.
+
 `update_fields` and `update_many` take `db.col("n") + 1` as a value: read and written
 in one step, so that no update is lost. `update_many` and `delete_many` want at least
-one filter: for all the rows write `id__neq=None`. With no values to write nothing is looked
-at: `update_fields(id)` gives `False`, `update_many({}, …)` 0.
+one filter: for all the rows write `id__neq=None`. With nothing to write nothing is looked
+at: `update_fields(id)` gives `False`, `update_many({}, …)` and `save_batch([])` 0.
 
 ```python
 import asyncio
@@ -442,12 +460,13 @@ They are those of `sqlalchemy.exc`:
 |---|---|
 | `IntegrityError` | A UNIQUE, a foreign key, a CHECK, a NOT NULL |
 | `OperationalError` | `database is locked`: the wait [was too long](#how-long-a-call-can-wait). A full disk. SQL that is wrong |
-| `StatementError` | A value that its column cannot store. The two above are ones too. An `int` beyond 64 bits is the `OverflowError` of Python in `save_batch`, `update_many` and in a filter |
+| `StatementError` | A value that its column [cannot store](#types). The two above are ones too, and the `ProgrammingError` of a `Decimal` or a list in a `str` or an `int` field. An `int` beyond 64 bits in those fields is the `OverflowError` of Python in `save_batch` and `update_many`, and in any filter |
 
 What `save` does not turn into `False`:
 
 - a mistake in the call: a name that is not there, an `on_conflict` that is not unique,
   a value that the `Enum` or the `UUID` does not take (`ValueError`);
+- a `save` without `conn=` inside a [block](#transactions) on the same file (`RuntimeError`);
 - a table that cannot be prepared at its first use: a migration that fails,
   `strict_schema`, a file locked for too long.
 
@@ -505,9 +524,10 @@ In the block:
 
 - `save(conn=conn)` raises on an error. With `skip_errors=True` it gives `False` and the
   block goes on, without that row. An exception of any write that you catch inside the
-  block leaves the others in place, `save_batch` undoes itself only.
+  block leaves the others in place, `save_batch` undoes itself only. But a full disk undoes the
+  whole block, and what follows raises, its end too.
 - `find` and the other reads do not see what the block has written: they take no `conn=`.
-  `conn.execute()` sees it.
+  `conn.execute()` sees it. Of a table whose first use is in the block they do see it.
 - A write without `conn=`, another `transaction()` on the same file, or `close()` of its
   last `AsyncDB`, raises `RuntimeError` at once: it would wait for the block for ever. Also
   in a task that the block started. `transaction(read_only=True)` can be opened there, and
@@ -515,21 +535,22 @@ In the block:
 - Tasks started with `gather` may write with the same `conn`: a statement at a time, in
   order. Await them inside the block. Its end waits for the statement that one of them is
   running, which is saved or undone with the block, though the call gives its result. What they
-  call later raises `ResourceClosedError`, and so may what waits behind that statement.
+  call later raises `ResourceClosedError`, or gives `False` if it is a `save` with
+  `skip_errors=True`; and so may what waits behind that statement.
 - `conn.commit()` and `conn.rollback()`, without `await`, end the transaction early. After it a
-  write or a `conn.execute()` raises, and `save(skip_errors=True)` gives `False`. `COMMIT` or
-  `ROLLBACK` in SQL is refused.
+  write or a `conn.execute()` raises, and `save(skip_errors=True)` gives `False`. `COMMIT`, `END`
+  or `ROLLBACK` in SQL raises `InvalidRequestError`, and ends nothing.
 - `conn.begin_nested()` is a savepoint: `rollback()` on it undoes what was written since,
   by any task.
 - The rows of `conn.execute()` are read at once, so that what the block does next does not
   change them, and can be used after the block. `execution_options={"yield_per": 1000}` reads
   them little by little with a `select()` of SQLAlchemy, not with `text()`.
-- `save` on an `int` id: `SELECT last_insert_rowid()` right after it gives the new id. If it
-  replaced a row, an older one.
+- `save` on an `int` id: `SELECT last_insert_rowid()` right after it gives the new id. Not if it
+  replaced a row: then it is 0, or the id of an insert before it, of another table too.
 
 While the block is open the other writes of the file wait for its end, those of this
-program and of others; reads do not wait, and see the file without it. Keep it short: no
-network inside.
+program and of others; reads do not wait, but for the first use of a table, and see the file
+without it. Keep it short: no network inside.
 
 Two files are two transactions: one can be saved and the other not.
 
@@ -579,19 +600,20 @@ asyncio.run(hits.close())
 | Who waits | For what | How long |
 |---|---|---|
 | A read | | It does not |
-| `save`, `update_fields`, `delete` | The writes before it, of anyone | 30 s |
+| `save`, `delete`, and `update_fields` without an expression as `db.col("n") + 1` | The writes before it, of anyone | 30 s |
 | The other writes, `transaction()` | Those of the same event loop | No limit. 30 s from inside a `transaction()` on another file |
 | | Another event loop, process or program | 30 s |
 | The first use of a table, reads too, also after `close()` | The writes of the same event loop, a `transaction()` too | No limit |
 | | Another event loop, process or program that writes | 30 s |
 | `checkpoint()` | The writes, as `save_batch` does | As above |
-| The same, in any mode but `"PASSIVE"` | The reads, and the other programs that write | 10 s, then `busy` is 1. An `asyncio.timeout()` comes only after them |
+| `checkpoint()` in another mode than `"PASSIVE"` | The writes of the same event loop | No limit |
+| | The reads, and another event loop, process or program that writes | 10 s, then `busy` is 1. An `asyncio.timeout()` comes only after them |
 | `close()` | The writes of the same event loop, a `transaction()` too | No limit |
 | | Those in progress of the other event loops | 30 s, then a warning: the file is still open |
 
-After the 30 s it is `OperationalError`, `database is locked`: `save` gives `False`, and
-nothing has been written. The event loop is free meanwhile. For a shorter limit use
-`asyncio.timeout()`.
+After the 30 s it is `OperationalError`, `database is locked`, and nothing has been written.
+`save` gives `False`, but at the first use of its table it raises too. The event loop is free
+meanwhile. For a shorter limit use `asyncio.timeout()`.
 
 ## What a cancellation, a crash or a power cut leaves
 
@@ -626,8 +648,10 @@ so do all the later ones until the file is closed and opened again. They may be 
 
 SQLite writes in a log beside the file: while it is open there are `app.db`, `app.db-wal`
 and `app.db-shm`. **What was written last is in the `-wal`**: never delete it. Copy the file with
-the `backup()` of `sqlite3`, or after `close()` if no other program has it open: a copy of the three
-while they are in use can be without the last writes, or broken.
+the `backup()` of `sqlite3`; or copy `app.db` after `close()`, when no `app.db-wal` is left. It is
+there as long as something has the file open: a `stream()`, a `transaction(read_only=True)`, another
+`AsyncDB`, another program. A copy without it may lack the last writes, or the tables; one of the
+three while they are in use may be broken.
 
 `close()` waits for the writes in progress, puts the log into the file and closes it: only
 `app.db` is left, if no read is open and no other program has the file. It is the last
@@ -673,21 +697,22 @@ asyncio.run(main())
 ## When the dataclass changes
 
 The first use of a table compares it with the dataclass. What can be done without
-rebuilding the table is done; the rest is a warning in the log, and everything goes on.
+rebuilding the table is done; most of the rest is a warning in the log, and everything goes on.
 
 | In the dataclass | In the table |
 |---|---|
-| A new field | The column is added. The rows there get the default when it is a value, `list`, `dict`, `set` or `tuple`; `None` when it is another function, there is none, or the field is `unique` |
-| A new index, `unique` or `__unique_together__` | Made. Not if there are duplicates: an error in the log, and `save` with that `on_conflict` gives `False`. Take them away and start again |
+| A new field | The column is added. The rows there get the default when it is a value, or a `default_factory` that is `list`, `dict`, `set`, `frozenset` or `tuple`; `None` when it is another function or a `float` infinity, there is none, or the field is `unique`. A `foreign_key` on it is a warning: it is not enforced |
+| A new index, `unique` or `__unique_together__` | Made. But a unique one not if there are duplicates: an error in the log, and `save` with that `on_conflict` gives `False`. Take them away and start again |
 | A new CHECK | Added, if no row breaks it and SQLite is 3.53 or later (`sqlite3.sqlite_version`): otherwise a warning, and it is not enforced |
 | A field removed | The column stays, with a warning. If it is NOT NULL without a default every `save` fails, also of a row that is there; `update_fields` works |
-| A field renamed | It is one removed and one new, without the values |
+| A field renamed | It is one removed and one new, without the values. If only capitals change it is the same column |
 | Another type, foreign key, primary key, NOT NULL | A warning. The rows stay as they are |
-| Another type with the same column in the [table above](#types): `str` to `datetime`, `Decimal` or `list`; `datetime` to `str` | **Nothing says so**, and the old rows may not be read: rewrite them in a migration. The same of `int` and `bool` |
-| An index, `unique` or CHECK removed | **It stays, and nothing says so**: drop it in a migration |
+| Another type with the same column in the [table above](#types): `str` to `datetime`, `Decimal` or `list`; `datetime` to `str`. Also `int` to `bool` and back | **Nothing says so**, and the old rows may not be read: rewrite them in a migration |
+| An index, `unique`, `__unique_together__` or CHECK removed | **It stays, and nothing says so**: drop it in a migration |
 
-`strict_schema=True` raises `RuntimeError` in place of the warnings, at each use of the
-table, and nothing of the above is done.
+`strict_schema=True` raises `RuntimeError` in place of the warnings, and of the error for the
+duplicates, at each use of the table, and then nothing of the above is done. Where nothing says so,
+it says nothing either.
 
 ### Migrations
 
@@ -735,14 +760,16 @@ asyncio.run(main())
 
 - They run at the first use of the file, before the table is compared, each once, all in one
   transaction: if one fails nothing of any is left, and every call on the file raises its
-  error, `save` too.
+  error, `save` too. One added while the file is in use waits for the next first use of a table,
+  outside a `transaction()`; the tables in use go on without it.
 - A new file starts from the dataclasses: it takes them all as done, and runs none.
 - A migration may not commit, roll back or begin a transaction. Foreign keys are off while it
   runs, so that a table can be rebuilt, and are checked at the end.
 - A `.py` file in the folder that begins with a digit and is not named so raises `ValueError`.
 - There is no way back but another migration.
-- `list_migrations()` is a use of the file: it runs what is still to run, and says that all are
-  applied. To look only, `discover_migrations(folder)` does not open the file.
+- `list_migrations()` is a use of the file as the others: if it is the first it runs them, and all
+  are `"applied": True`; one added later is `False` as long as it waits. To look only,
+  `discover_migrations(folder)` does not open the file.
 
 ## Parameters
 
@@ -753,7 +780,7 @@ asyncio.run(main())
 | `db_path` | The file, `str` or `Path`. `~` is your home. `":memory:"` raises `ValueError` |
 | `table_name` | Letters without accents, digits and `_`, no digit first. The names of the fields too |
 | `schema_class` | The dataclass |
-| `strict_schema` | Raise if the table is not as the dataclass says, see [above](#when-the-dataclass-changes) |
+| `strict_schema` | Raise where a difference between the table and the dataclass would be a warning in the log, see [above](#when-the-dataclass-changes) |
 | `synchronous` | `"NORMAL"` or `"FULL"`, see [above](#what-a-cancellation-a-crash-or-a-power-cut-leaves). `None`: what another `AsyncDB` of the program has given for this file, closed or not, or `"NORMAL"`. It is not kept in the file |
 
 The methods that are not in the tables of [Reading](#reading) and [Writing](#writing):
@@ -762,18 +789,18 @@ The methods that are not in the tables of [Reading](#reading) and [Writing](#wri
 
 | Parameter | Of | |
 |---|---|---|
-| `record_id` | `get_by_id`, `update_fields`, `delete` | The primary key |
+| `record_id` | `get_by_id`, `update_fields`, `delete` | The primary key, if it is one column |
 | `**filters` | Reading, `update_many`, `delete_many` | See [Filters](#filters) |
 | `order_by` | Reading | Column, `"-column"` or a list. In `aggregate` the keys of the result |
-| `limit`, `offset` | `find`, `find_columns`; `aggregate` has `limit` | `None` is no limit, `0` no rows |
+| `limit`, `offset` | `find`, `find_columns`; `aggregate` has `limit` | How many rows, and how many to leave out before them. A `limit` of `None` is no limit, of `0` no rows |
 | `columns` | `find_columns` | A list of names |
 | `batch_size` | `stream` | Rows read at a time, at least 1 |
 | `group_by`, `count`, `count_distinct`, `sum`, `avg`, `min`, `max`, `having` | `aggregate` | See [Sums and groups](#sums-and-groups) |
 | `item`, `items` | `save`; `save_batch`, `save_each` | An object of the dataclass; any iterable of them |
-| `on_conflict` | `save`, `save_batch`, `save_each` | The unique column, or tuple of them, that says which row to replace. The primary key by default |
-| `skip_errors` | `save` | `True`: an error gives `False`. `False`: it raises. By default `True` without `conn=`, `False` with it |
+| `on_conflict` | `save`, `save_batch`, `save_each` | The unique column, or tuple of them, that says which row to replace. By default the primary key, if it is one column |
+| `skip_errors` | `save` | `True`: an [error](#errors) gives `False`. `False`: it raises. By default `True` without `conn=`, `False` with it |
 | `conn` | Writing | The connection of the `transaction()` to write in |
-| `values` | `update_fields`, by name; `update_many`, a dict | The columns to change. Not `updated_at` in `update_fields`: it is always now |
+| `values` | `update_fields`, by name; `update_many`, a dict | The columns to change. Not an `updated_at` that is a `datetime` in `update_fields`: it is always now |
 | `max_retries` | Writing | For old callers. The wait has [its limits](#how-long-a-call-can-wait) whatever you give |
 | `deprecated_kwargs` | `save_batch` | `skip_errors=True`, deprecated: it is `save_each`, with a `DeprecationWarning`. Any other name raises `TypeError` |
 | `read_only` | `transaction` | See [SQL of your own](#sql-of-your-own) |
@@ -783,7 +810,8 @@ The methods that are not in the tables of [Reading](#reading) and [Writing](#wri
 A column called `conn` or `max_retries` can be a filter or a value like any other, `None` too: on a table
 with a column `conn`, leave `conn=` out to write without a transaction. With one of the four
 [bases](#declaring-a-table) an object has `to_dict()`, with values that JSON takes, and the class
-`from_dict(data)`, its contrary, but for a set or a tuple, which come back as lists.
+`from_dict(data)`, its contrary, but for what the [file](#types) does not give back as it was
+either: a set or a tuple comes back as a list, a `Decimal | float` as text.
 
 ## Known limits
 
@@ -802,8 +830,8 @@ with a column `conn`, leave `conn=` out to write without a transaction. With one
   the `UUID`. Give `UUID` objects, not text.
 - A `date` field is equal to no `datetime`, and comes before each one of its own day, midnight
   too: pass `value.date()`.
-- `Decimal | float`, `date | datetime` and other unions are JSON: a `Decimal` or a `date` comes back
-  as text.
+- `Decimal | float`, `date | datetime` and the other unions but `int | float` are JSON: a `Decimal` or a
+  `date` comes back as text.
 - An `Enum` of floats is compared as text: 10.5 is less than 2.5.
 - A field declared `bool`, `int` or `float` whose column in the file is TEXT (it was a `str`, or an alias
   up to 0.28; the log says so) is compared as a number, but for `=`, `neq`, `in` and `not_in`: they
@@ -815,6 +843,8 @@ with a column `conn`, leave `conn=` out to write without a transaction. With one
 - `sum` and `avg` of a `float` column with both infinities are `None`.
 - `update_many({"n_1": ...}, n=3)` raises `CompileError`: a column with the name of another
   and `_1`. Write the filter as `n__in=[3]`.
+- `ROLLBACK TRANSACTION name TO s` in a block is refused, though SQLite takes it: write
+  `ROLLBACK TO s`.
 - `checkpoint()` in any mode but `"PASSIVE"`, called inside your own `transaction()`, waits 10 s for
   it.
 - With `strict_schema=True`, a new field without a default passes the first time, and raises at the
@@ -832,6 +862,7 @@ with a column `conn`, leave `conn=` out to write without a transaction. With one
 | A `datetime` or a `date` in a `time` field, and a `time` in a `datetime` field, were saved, and every read of the table raised `ValueError`. In a filter, `clock__lt=datetime(…)`, they were compared as text | StatementError, in a filter too; `save` logs it and gives False. A row already there still raises: `update_fields(id, …)` or `delete(id)` | Nothing |
 | `on_conflict` with two columns each unique by itself, or with half of a primary key of two: `save` gave False and `save_each` 0, with warnings in the log; `save_batch` raised OperationalError | `ValueError` | Nothing |
 | `update_fields(id, n=db.col("n") + 1, updated_at=…)` kept the `updated_at` given; without an expression it never did | It is always now | `update_many({…}, id=id)` |
+| In the SQL of a block, `COMMIT`, `END` or `ROLLBACK` after a `;` or a U+FEFF, and `ROLLBACK TRANSACTION TO$`, were run: the block was saved, or undone, and then raised | `InvalidRequestError`, as without the `;`, and the block goes on. In a migration, `BEGIN` too, `RuntimeError`: it was `DatabaseError` | `conn.commit()`, `conn.rollback()` |
 
 ### From 0.32
 

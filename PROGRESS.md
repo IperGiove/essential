@@ -36,7 +36,15 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
   - a `save` joins the group that waits before a `save_batch` called earlier, and writes first: on the same row the
     older value stays (`_drain_writes` in `_db/writes.py`);
   - `"FULL"`: what `conn.commit()` saved in a block that then raises has no fsync until the next write
-    (`_WriteBlock.__aexit__` in `_db/transactions.py`).
+    (`_WriteBlock.__aexit__` in `_db/transactions.py`);
+  - `transaction(read_only=True)` accepts `conn.commit()`, `conn.rollback()` and `COMMIT`, and then reads a newer file;
+  - a new field on a table that is there: its `foreign_key` is not enforced, a `float` infinity is no default for the
+    old rows (`_default_sql` in `_db/drift.py`);
+  - `update_fields` with an expression waits for its own loop without a limit, without one 30 s;
+  - a `date` in a `str` or an `int` field is saved by an adapter of `sqlite3` that Python has deprecated;
+  - as a block ends, a `save` of another task that waits behind the running statement may still go in, with the block.
+- db, a test that can fail on a busy computer: `test_exit_and_fork_do_not_keep_the_turn` (test_db_turns.py) takes the turn
+  before the forked child has let go of it (seen once, in a full suite). Let it try again for a few seconds.
 - At the release: the README links to the guides by tag (`blob/v<version>/docs/`), and test_db_guide.py fails if they and
   pyproject.toml differ. `v0.34.0` has no docs/db.md: that link works from the next tag.
 - Guides for pdf and probe, each the next time that part is modified.

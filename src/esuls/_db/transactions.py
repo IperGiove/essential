@@ -33,8 +33,9 @@ class _Transactions(_Lifecycle[SchemaType]):
           blocking the event loop. A block made of `save`, `update_fields` and `delete`
           with `conn=` is the fastest: see `_TransactionConn`.
         - Reader (`read_only=True`): beside the writers. The block reads one snapshot:
-          what was committed when it first read, however long it lasts. A write in it
-          fails ("attempt to write a readonly database").
+          what was committed when it first read, until its end, or until a
+          `conn.commit()`, a `conn.rollback()` or a `COMMIT` in SQL, which are not refused
+          here. A write in it fails ("attempt to write a readonly database").
 
         Tables of the same file can be written together:
 

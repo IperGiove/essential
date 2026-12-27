@@ -23,6 +23,9 @@ Rows proved elsewhere:
   test_on_conflict_takes_what_is_unique;
 - `updated_at` with an expression: test_db_after_split.py,
   test_update_fields_always_sets_updated_at;
+- `COMMIT` after a `;` or a U+FEFF: test_db_after_split.py,
+  test_nothing_hides_the_end_of_a_block and test_the_same_in_a_migration; that the block goes
+  on, and `conn.commit()`: test_db_claims.py, test_ending_a_block_early;
 - two transactions, each writing to the other's file: test_db_after_split.py,
   test_two_transactions_that_wait_for_each_other_give_up;
 - the 10 s of `checkpoint()`: test_db_claims.py, test_the_limits and

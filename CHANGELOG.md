@@ -40,14 +40,15 @@ there, as any other. Tables without such a column were never touched by it.
   3.6 s with 26, the event loop with it.
 - `COMMIT`, `END` and `ROLLBACK` after a `;` or a U+FEFF, and `ROLLBACK TRANSACTION TO$`, whose
   `TO$` is a name, are refused in a `transaction()` as without: the block was saved, or undone, and
-  then raised that it had been rolled back. `ROLLBACK /* c */ TO s`, of a savepoint, is no longer
-  refused for its comment.
+  then raised that it had been rolled back. In a migration, where a `BEGIN` counts too, SQLite
+  stopped them, as "not authorized"; now it is the RuntimeError that says why. `ROLLBACK /* c */ TO s`,
+  of a savepoint, is no longer refused for its comment, in both.
 
 ### Docs
 
 - [docs/db.md](https://github.com/IperGiove/essential/blob/main/docs/db.md) says how the
-  database works now; its examples are run by the tests, and each statement has one. The README
-  keeps an example. What changed for who comes from 0.34.0, 0.32 or 0.28, and how to get the old
+  database works now. Its examples are run by the tests, and others check what it says of types,
+  filters, errors, waits and files. The README keeps an example. What changed for who comes from 0.34.0, 0.32 or 0.28, and how to get the old
   behaviour back: [Upgrading](https://github.com/IperGiove/essential/blob/main/docs/db.md#upgrading).
 - `execution_options={"yield_per": n}` reads the rows of `conn.execute()` little by little with a
   `select()` of SQLAlchemy only: the README said it of `text()` too, which reads them all.

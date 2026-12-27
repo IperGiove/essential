@@ -14,6 +14,8 @@ Proved elsewhere:
 - the queue of the processes: test_db_turns.py;
 - a loop closed in the middle of a transaction: test_db_ended_loops.py,
   test_a_loop_that_only_reads_frees_the_file_of_a_block_left_open;
+- the end of a block hidden in SQL: test_db_after_split.py,
+  test_nothing_hides_the_end_of_a_block and test_the_same_in_a_migration;
 - the fork: test_db_loops.py, test_a_child_refuses_a_file_that_close_could_not_close (it
   shows the 30 s and the warning of `close()` too),
   test_a_child_refuses_a_file_that_a_read_still_has_open and
@@ -188,6 +190,25 @@ async def test_the_times_of_a_row(path):
             seen.append(row.updated_at)
 
 
+async def test_the_times_of_a_class_of_its_own(path):
+    """`updated_at` is esuls' if it is a `datetime`; `created_at` stays, of any type."""
+    old = datetime(2000, 1, 1, tzinfo=UTC)
+    Mine = make_dataclass("Mine", [("created_at", date, None), ("updated_at", datetime, None)], bases=(IdModel,))
+    async with AsyncDB(path, "mine", Mine) as db:
+        for write in (db.save(Mine("1", date(2020, 1, 1), old)), db.save(Mine("1", date(2021, 1, 1), old)),
+                      db.save_batch([Mine("1", date(2021, 1, 1), old)]), db.update_fields("1", updated_at=old)):
+            assert await write
+            row = await db.get_by_id("1")
+            assert row.created_at == date(2020, 1, 1) and row.updated_at > old
+    Mine = make_dataclass("Mine", [("n", int, 0), ("updated_at", float, None)], bases=(IdModel,))
+    async with AsyncDB(path, "floats", Mine) as db:
+        for write, given in ((db.save(Mine("1", 1, 1.5)), 1.5), (db.update_fields("1", n=2), 1.5),
+                             (db.update_fields("1", updated_at=2.5), 2.5), (db.update_many({"n": 3}, id="1"), 2.5),
+                             (db.save_batch([Mine("1")]), None)):
+            assert await write
+            assert (await db.get_by_id("1")).updated_at == given
+
+
 async def test_many_rows_without_a_unique_value(db):
     await db.save_batch([_Row(), _Row()])
     assert await db.count(email=None) == 2
@@ -248,15 +269,19 @@ async def test_which_fields_take_none(path):
     @dataclass(kw_only=True)
     class Row(IdModel):
         bare: int
+        any: Any
         optional: int | None
+        union: int | float
+        other: int | str
         relaxed: int = field(metadata={"required": False})
         default: int = 0
-    full = {"bare": 1, "optional": 1, "relaxed": 1, "default": 1}
+    full = dict.fromkeys(["bare", "any", "optional", "union", "other", "relaxed", "default"], 1)
     async with AsyncDB(path, "nulls", Row) as db:
-        for name in ("optional", "relaxed", "default"):
+        for name in ("optional", "union", "other", "relaxed", "default"):
             assert await db.save(Row(**full | {name: None}), skip_errors=False)
-        with pytest.raises(sa_exc.IntegrityError, match="NOT NULL constraint failed: nulls.bare"):
-            await db.save(Row(**full | {"bare": None}), skip_errors=False)
+        for name in ("bare", "any"):
+            with pytest.raises(sa_exc.IntegrityError, match=f"NOT NULL constraint failed: nulls.{name}"):
+                await db.save(Row(**full | {name: None}), skip_errors=False)
 
 
 # ─── Types ───────────────────────────────────────────────────────────────
@@ -281,6 +306,7 @@ class _Point:
 ROME = timezone(timedelta(hours=2))
 Money = NewType("Money", Decimal)
 type Cash = Decimal
+Day = NewType("Day", date)
 
 # annotation, column, value, in the file, what comes back
 TYPES = [
@@ -306,6 +332,7 @@ TYPES = [
      datetime(2025, 12, 31, 23, tzinfo=UTC)),
     (datetime, "TEXT", datetime(2026, 1, 1), "2026-01-01T00:00:00+00:00", datetime(2026, 1, 1, tzinfo=UTC)),
     (date, "DATE", date(2026, 1, 1), "2026-01-01", date(2026, 1, 1)),
+    (Day, "TEXT", date(2026, 1, 1), "2026-01-01", date(2026, 1, 1)),
     (time, "TEXT", time(1, tzinfo=ROME), "01:00:00+02:00", time(1, tzinfo=ROME)),
     (uuid.UUID, "TEXT", uuid.UUID(int=10), str(uuid.UUID(int=10)), uuid.UUID(int=10)),
     (_Word, "TEXT", _Word.A, "a", _Word.A),
@@ -361,6 +388,52 @@ async def test_what_a_type_refuses(path, type_, value, error):
         assert await db.count() == 0
 
 
+VALUES = [Decimal("1.5"), [1], {"a": 1}, uuid.UUID(int=1), time(1), date(2026, 1, 1), datetime(2026, 1, 1), 2**70,
+          -2**63, "x", "05", str(uuid.UUID(int=1)), 5, 5.5, 1, 0, b"5", b"x", bytearray(b"x"), _Word.A, "a", object()]
+AS_JSON = [("1.5", Decimal("1.5")), ([1], [1]), ({"a": 1}, {"a": 1}), ("x", "x"), (5, 5), (2**70, 2**70),
+           ("01:00:00", time(1)), ("2026-01-01", date(2026, 1, 1)), ("b64:NQ==", b"5"), ("a", _Word.A)]
+# What comes back of each value that a field takes, for the rows of the table "Takes too"
+IN_TEXT = [("5", 5), ("5.5", 5.5), ("1", 1), ("0", 0), (str(-2**63), -2**63), ("x", "x"), ("05", "05"), ("a", "a"),
+           (str(uuid.UUID(int=1)), str(uuid.UUID(int=1))), ("2026-01-01", date(2026, 1, 1)),
+           ("2026-01-01 00:00:00", datetime(2026, 1, 1)), (b"5", b"5"), (b"x", b"x"), (b"x", bytearray(b"x"))]
+IN_AN_INT = [(given if isinstance(given, (int, float)) else 5 if given == "05" else back, given)
+             for back, given in IN_TEXT]
+TAKES = [
+    (str, IN_TEXT), (int, IN_AN_INT), (int | float, IN_AN_INT),
+    (float, [(1.5, Decimal("1.5")), (2.0**70, 2**70), (-2.0**63, -2**63), (5.0, "05"), (5.0, 5), (5.5, 5.5),
+             (1.0, 1), (0.0, 0), (5.0, b"5")]),
+    (Decimal, [(Decimal("1.5"), Decimal("1.5")), (Decimal(2**70), 2**70), (Decimal(-2**63), -2**63),
+               (Decimal(5), "05"), (Decimal(5), 5), (Decimal("5.5"), 5.5), (Decimal(1), 1), (Decimal(0), 0)]),
+    (bool, [(True, 1), (False, 0)]),
+    (date, [(date(2026, 1, 1), date(2026, 1, 1)), (date(2026, 1, 1), datetime(2026, 1, 1))]),
+    (datetime, [(datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 1, 1))]), (time, [(time(1), time(1))]),
+    (bytes, [(b"5", b"5"), (b"x", b"x"), (b"x", bytearray(b"x"))]),
+    (uuid.UUID, [(uuid.UUID(int=1), uuid.UUID(int=1)), (uuid.UUID(int=1), str(uuid.UUID(int=1)))]),
+    (_Word, [(_Word.A, _Word.A), (_Word.A, "a")]),
+    (list, AS_JSON), (dict, AS_JSON), (Any, AS_JSON), (int | str, AS_JSON),
+]
+
+
+@pytest.mark.parametrize("type_, takes", TAKES, ids=[str(type_) for type_, _ in TAKES])
+async def test_what_a_field_takes(path, type_, takes):
+    """And that it refuses the rest, but for JSON, which refuses only what it cannot be."""
+    Typed = _of(type_)
+    error = ValueError if type_ in (uuid.UUID, _Word) else sa_exc.StatementError
+    async with AsyncDB(path, "typed", Typed) as db:
+        for back, given in takes:
+            warned = type(given) in (date, datetime) and type_ in (str, int, int | float)
+            with pytest.warns(DeprecationWarning, match="adapter") if warned else contextlib.nullcontext():
+                assert await db.save(Typed("1", given), skip_errors=False)
+            got = (await db.get_by_id("1")).v
+            assert (got, type(got)) == (back, type(back)), given
+        await db.delete("1")
+        for given in [VALUES[-1]] if takes is AS_JSON else VALUES:
+            if repr(given) not in [repr(taken) for _, taken in takes]:
+                with pytest.raises(error):
+                    await db.save(Typed("1", given), skip_errors=False)
+        assert await db.count() == 0
+
+
 async def test_nan_where_null_is_not_allowed(path):
     Typed = make_dataclass("Typed", [("v", float)], bases=(IdModel,), kw_only=True)
     async with AsyncDB(path, "typed", Typed) as db:
@@ -382,14 +455,28 @@ async def test_how_a_type_is_compared(path, type_, in_order):
         assert await _ids(db, v__gt=in_order[0]) == [str(n) for n in range(1, len(in_order))]
 
 
+async def test_how_many_digits_a_sum_has(path):
+    Typed = _of(Decimal)
+    async with AsyncDB(path, "typed", Typed) as db:
+        for zeros, exact in ((999, True), (1000, False)):
+            big = Decimal("1" + "0" * zeros)
+            await db.save_batch([Typed("1", big), Typed("2", Decimal(1))])
+            total = (await db.aggregate(sum="v"))[0]["sum_v"]
+            assert (str(total) == "1" + "0" * (zeros - 1) + "1") is exact
+
+
 async def test_equal_values_written_in_two_ways(path):
     Typed = make_dataclass("Typed", [("money", Decimal, None), ("at", datetime, None), ("on", date, None),
-                                     ("key", uuid.UUID, None)], bases=(IdModel,))
+                                     ("key", uuid.UUID, None), ("clock", time, None)], bases=(IdModel,))
     key = uuid.UUID(int=10)
     async with AsyncDB(path, "typed", Typed) as db:
         await db.save(Typed("1", Decimal("9.50"), datetime(2026, 1, 1, tzinfo=UTC), date(2026, 1, 1), key))
         assert await db.exists(money=Decimal("9.5")) and await db.exists(money=9.5)
         assert await db.exists(at=datetime(2026, 1, 1, 2, tzinfo=ROME)) and await db.exists(at=datetime(2026, 1, 1))
+        await db.save(Typed("3", clock=time(1, tzinfo=ROME)))
+        assert await db.exists(clock=time(1, tzinfo=ROME))
+        assert not await db.exists(clock=time(1)) and not await db.exists(clock=time(1, tzinfo=UTC))
+        assert not await db.exists(clock=datetime(2026, 1, 1, 1, tzinfo=ROME).astimezone(UTC).timetz())
         # Known limits
         assert await db.exists(on=date(2026, 1, 1)) and not await db.exists(on=datetime(2026, 1, 1))
         assert await db.exists(key=key) and not await db.exists(key=str(key).upper())
@@ -399,11 +486,11 @@ async def test_equal_values_written_in_two_ways(path):
 
 def test_what_to_dict_and_from_dict_do_not_do():
     """Of the rest: test_db_audit_values.py, test_to_dict_from_dict_survive_json."""
-    Typed = make_dataclass("Typed", [("some", set[int], None), ("pair", tuple[int, date], None)],
-                           bases=(IdModel,))
-    data = Typed("1", {1}, (1, date(2026, 1, 1))).to_dict()
-    assert data == {"id": "1", "some": [1], "pair": [1, "2026-01-01"]}
-    assert Typed.from_dict(data) == Typed("1", [1], [1, date(2026, 1, 1)])
+    Typed = make_dataclass("Typed", [("some", set[int], None), ("pair", tuple[int, date], None),
+                                     ("either", Decimal | float, None)], bases=(IdModel,))
+    data = Typed("1", {1}, (1, date(2026, 1, 1)), Decimal("1.5")).to_dict()
+    assert data == {"id": "1", "some": [1], "pair": [1, "2026-01-01"], "either": "1.5"}
+    assert Typed.from_dict(data) == Typed("1", [1], [1, date(2026, 1, 1)], "1.5")
     assert not hasattr(_Point, "from_dict") and not hasattr(_Point(), "to_dict")
 
 
@@ -441,6 +528,16 @@ async def test_like_reads_the_text_of_the_file(path, type_, value, pattern):
     async with AsyncDB(path, "typed", Typed) as db:
         await db.save(Typed("1", value))
         assert await db.count(v__like=pattern) == 1 and await db.count(v__like="x" + pattern) == 0
+
+
+@pytest.mark.parametrize("type_", [Literal["ab", "b"], int | str, Any])
+async def test_like_reads_no_quotes_of_a_text_kept_as_json(path, type_):
+    Typed = _of(type_)
+    async with AsyncDB(path, "typed", Typed) as db:
+        await db.save_batch([Typed("1", "ab"), Typed("2", "b")])
+        assert _sql(path, "SELECT v FROM typed ORDER BY id") == [('"ab"',), ('"b"',)]
+        assert await _ids(db, v__like="a%") == ["1"] and await _ids(db, v__like="%b") == ["1", "2"]
+        assert await _ids(db, v__like='"%') == []
 
 
 @pytest.mark.parametrize("type_, pattern", [
@@ -483,8 +580,9 @@ async def test_what_a_filter_refuses(db):
     for wrong in ({"zz": 1}, {"n__zz": 1}, {"n__between": 1}, {"order_by": "zz"}):
         with pytest.raises(ValueError):
             await db.find(**wrong)
-    with pytest.raises(sa_exc.ArgumentError):
-        await db.find(name__in="ab")
+    for one in "ab", b"ab":
+        with pytest.raises(sa_exc.ArgumentError):
+            await db.find(name__in=one)
 
 
 async def test_a_column_named_as_a_parameter(path):
@@ -501,6 +599,7 @@ async def test_where_the_rows_without_a_value_come(db):
     assert await _ids(db, order_by="name") == ["2", "1", "3"]
     assert await _ids(db, order_by="-name") == ["3", "1", "2"]
     assert await _ids(db, limit=0) == [] and await _ids(db, limit=None, offset=1) == ["2", "3"]
+    assert await _ids(db, limit=None, offset=0) == ["1", "2", "3"] and await _ids(db, limit=1, offset=1) == ["2"]
 
 
 async def test_what_aggregate_gives(db):
@@ -541,6 +640,21 @@ async def test_a_read_only_block_is_one_moment_of_the_file(db):
     assert await db.count() == 4
 
 
+@pytest.mark.parametrize("end", [
+    lambda conn: conn.commit(), lambda conn: conn.rollback(), lambda conn: conn.execute(text("COMMIT"))],
+    ids=["commit()", "rollback()", "COMMIT"])
+async def test_a_read_only_block_that_is_ended_early(db, end):
+    async with db.transaction(read_only=True) as conn:
+        async def _count():
+            return (await conn.execute(text("SELECT count(*) FROM rows"))).scalar_one()
+        assert await _count() == 0
+        await db.save(_Row("1"))
+        assert await _count() == 0
+        if (ended := end(conn)) is not None:
+            await ended
+        assert await _count() == 1
+
+
 async def test_sql_gives_the_values_of_the_file(path):
     Typed = make_dataclass("Typed", [("money", Decimal, None), ("at", datetime, None)], bases=(IdModel,))
     async with AsyncDB(path, "typed", Typed) as db:
@@ -559,6 +673,11 @@ class _Indexed(IdModel):
     money: Decimal = field(default=Decimal(0), metadata={"index": True})
     email: str | None = field(default=None, metadata={"unique": True})
     other: str = ""
+    cents: Decimal | None = field(default=None, metadata={"unique": True})
+
+
+async def _all(rows) -> list:
+    return [row async for row in rows]
 
 
 THOUSAND = [str(n) for n in range(1001)]
@@ -566,6 +685,8 @@ ON_THE_LOOP = {
     "id": lambda db: db.get_by_id("1"),
     "id and another": lambda db: db.find(id="1", other="x"),
     "1000 ids": lambda db: db.find(id__in=THOUSAND[:1000]),
+    "a tuple of ids": lambda db: db.find(id__in=("1", "2")),
+    "a set of ids": lambda db: db.find(id__in={"1", "2"}),
     "unique": lambda db: db.find_columns(["name"], email="x"),
     "index, limit": lambda db: db.find(name="a", limit=600, offset=400),
     "unique, None, limit": lambda db: db.find(email=None, limit=10),
@@ -584,6 +705,12 @@ ON_THE_LOOP = {
 }
 IN_A_THREAD = {
     "1001 ids": lambda db: db.find(id__in=THOUSAND),
+    "a dict of ids": lambda db: db.find(id__in={"1": 1}),
+    "a generator of ids": lambda db: db.find(id__in=(id for id in ("1", "2"))),
+    "aggregate, id": lambda db: db.aggregate(count=True, id="1"),
+    "aggregate, limit": lambda db: db.aggregate(count=True, limit=1),
+    "stream, id": lambda db: _all(db.stream(id="1")),
+    "unique Decimal": lambda db: db.find(cents=1),
     "index, no limit": lambda db: db.find(name="a"),
     "unique, None": lambda db: db.find(email=None),
     "unique, None, and another": lambda db: db.find_one(email=None, other="x"),
@@ -616,11 +743,11 @@ def held(monkeypatch):
         dbapi.set_trace_callback(lambda sql: seen.append((threading.get_ident(), sql)))
     monkeypatch.setattr(db_cli, "_register_decimal_sql", _traced)
 
-    async def _held(call, *verbs):
+    async def _held(call, *verbs, of=""):
         seen.clear()
         await call()
         here = {thread == threading.get_ident() for thread, sql in seen
-                if sql.lstrip()[:6].upper() in (verbs or ("SELECT", "INSERT", "UPDATE", "DELETE"))}
+                if sql.lstrip()[:6].upper() in (verbs or ("SELECT", "INSERT", "UPDATE", "DELETE")) and of in sql}
         assert len(here) == 1
         return here.pop()
     return _held
@@ -635,6 +762,11 @@ async def test_which_calls_hold_the_event_loop(path, held):
                 assert await held(lambda call=call: call(db)) is on_the_loop, name
         async with db.transaction() as conn:
             assert await held(lambda: conn.execute(text("SELECT count(*) FROM indexed WHERE other = 'a'")))
+        async with AsyncDB(path, "new", _Indexed) as new, db.transaction() as conn:
+            await new.save(_Indexed("1", name="a"), conn=conn)
+            for name, call in IN_A_THREAD.items():
+                if not name.startswith(("save", "update", "delete")):
+                    assert await held(lambda call=call: call(new), of="FROM new"), name
 
 
 WRITES_OF_ONE_ROW = {
@@ -766,6 +898,25 @@ async def test_the_row_that_save_replaces(path):
             await db.save(Seat("1"), on_conflict="who")
 
 
+async def test_a_primary_key_of_two_columns(path):
+    @dataclass
+    class Seat:
+        room: str = field(metadata={"primary_key": True})
+        place: int = field(metadata={"primary_key": True})
+        who: str = ""
+    seat, key = Seat("a", 1, "Alice"), ("room", "place")
+    async with AsyncDB(path, "seats", Seat) as db:
+        assert await db.save(seat, on_conflict=key) and await db.save_batch([seat], on_conflict=key) == 1
+        assert await db.save_each([seat], on_conflict=key) == 1
+        for call in (db.save(seat), db.save_batch([seat]), db.save_each([seat]), db.get_by_id("a"),
+                     db.update_fields("a", who="Bob"), db.delete("a")):
+            with pytest.raises(ValueError, match="primary key"):
+                await call
+        assert await db.find_one(room="a", place=1) == seat
+        assert await db.update_many({"who": "Bob"}, room="a", place=1) == 1
+        assert await db.delete_many(room="a", place=1, who="Bob") == 1
+
+
 async def test_a_unique_of_the_constraints_is_no_on_conflict(path):
     Tag = make_dataclass("Tag", [("name", str, "")], bases=(IdModel,),
                          namespace={"__table_constraints__": ["UNIQUE (name)"]})
@@ -802,9 +953,23 @@ async def test_the_new_id_of_a_row(path):
         async with db.transaction() as conn:
             await db.save(item, conn=conn)
             new = (await conn.execute(text("SELECT last_insert_rowid()"))).scalar_one()
-            await db.save(Row(1, n=8), conn=conn)                # replaces: the number stays
-            assert (await conn.execute(text("SELECT last_insert_rowid()"))).scalar_one() == new
         assert item.id is None and (await db.get_by_id(new)).n == 7
+
+
+async def test_the_id_after_a_row_is_replaced(path):
+    Row = make_dataclass("Row", [("n", int, 0)], bases=(IntIdModel,))
+
+    async def _last(conn):
+        return (await conn.execute(text("SELECT last_insert_rowid()"))).scalar_one()
+    async with AsyncDB(path, "numbered", Row) as db:
+        await db.save_batch([Row(), Row()])
+    async with AsyncDB(path, "numbered", Row) as db, AsyncDB(path, "others", Row) as others:
+        async with db.transaction() as conn:
+            assert await db.save(Row(2, n=8), conn=conn) and await _last(conn) == 0
+            await others.save(Row(9), conn=conn)
+            assert await db.save(Row(2, n=9), conn=conn) and await _last(conn) == 9
+            assert await db.save(Row(), conn=conn) and await _last(conn) == 3
+            assert await db.save(Row(1, n=9), conn=conn) and await _last(conn) == 3
 
 
 async def test_writing_every_row_has_to_be_said(db):
@@ -820,6 +985,7 @@ async def test_a_write_of_no_values(db):
     await db.save(_Row("1"))
     assert await db.update_fields("1") is False
     assert await db.update_many({}, id="1") == await db.update_many({}) == 0
+    assert await db.save_batch([]) == await db.save_each([]) == 0
 
 
 async def test_no_update_is_lost(db):
@@ -840,6 +1006,14 @@ async def test_the_kinds_of_errors(db):
     for call in (db.save_batch([_Row("1", n=2**63)]), db.update_many({"n": 2**63}, id="1"), db.find(n=2**63)):
         with pytest.raises(OverflowError):
             await call
+    for call in (db.save(_Row("1", n=2**63), skip_errors=False), db.update_fields("1", n=2**63)):
+        with pytest.raises(sa_exc.StatementError, match="OverflowError"):
+            await call
+    for value in Decimal(1), [1]:
+        for call in (db.save_batch([_Row("1", name=value)]), db.save(_Row("1", n=value), skip_errors=False)):
+            with pytest.raises(sa_exc.ProgrammingError):
+                await call
+    assert issubclass(sa_exc.ProgrammingError, sa_exc.StatementError)
 
 
 async def test_an_object_of_another_class(db):
@@ -895,6 +1069,34 @@ async def test_errors_in_a_block(db):
     assert await _ids(db) == ["0", "1", "5"]
 
 
+async def test_a_full_disk_in_a_block(db):
+    """The file may not grow: as a disk that is full, for SQLite."""
+    with pytest.raises(sa_exc.SQLAlchemyError):
+        async with db.transaction() as conn:
+            await db.save(_Row("1"), conn=conn)
+            pages = (await conn.execute(text("PRAGMA page_count"))).scalar_one()
+            await conn.execute(text(f"PRAGMA max_page_count = {pages}"))
+            with pytest.raises(sa_exc.OperationalError, match="full"):
+                await db.save(_Row("2", name="x" * 100_000), conn=conn)
+            with pytest.raises(sa_exc.SQLAlchemyError):
+                await db.save(_Row("3"), conn=conn)
+    assert await db.count() == 0
+
+
+async def test_a_table_first_used_in_a_block(db, path):
+    """No other connection can see it yet: its reads are those of the block."""
+    new, read_first = AsyncDB(path, "new", _Row), AsyncDB(path, "read_first", _Row)
+    async with new, read_first, db.transaction() as conn:
+        await new.save(_Row("1"), conn=conn)
+        assert await read_first.count() == 0
+        await read_first.save(_Row("1"), conn=conn)
+        for table_ in new, read_first:
+            assert await table_.count() == len(await table_.find()) == 1 and await table_.get_by_id("1")
+            assert [row.id for row in await _all(table_.stream())] == ["1"]
+        await db.save(_Row("1"), conn=conn)
+        assert await db.count() == 0
+
+
 async def test_who_sees_an_open_block(db, path):
     async with db.transaction() as conn:
         await db.save(_Row("1"), conn=conn)
@@ -935,6 +1137,13 @@ async def test_the_tasks_of_a_block(db):
     late.set()
     with pytest.raises(sa_exc.ResourceClosedError):
         await task
+    for call in (db.save_batch([_Row()], conn=conn), db.save_each([_Row()], conn=conn), db.delete("1", conn=conn),
+                 db.update_fields("1", n=1, conn=conn), db.update_many({"n": 1}, id="1", conn=conn),
+                 db.delete_many(id="1", conn=conn), conn.execute(text("SELECT 1"))):
+        with pytest.raises(sa_exc.ResourceClosedError):
+            await call
+    assert await db.save(_Row(), conn=conn, skip_errors=True) is False
+    assert await db.save_batch([], conn=conn) == 0
     assert await db.count() == 20
 
 
@@ -994,11 +1203,13 @@ async def test_ending_a_block_early(db):
     async with db.transaction() as conn:
         await db.save(_Row("3"), conn=conn)
         conn.rollback()
-    for end in ("COMMIT", "ROLLBACK", "END"):
+    for end in ("COMMIT", "ROLLBACK", "END", ";COMMIT"):
         async with db.transaction() as conn:
+            await db.save(_Row(end), conn=conn)
             with pytest.raises(sa_exc.InvalidRequestError):
                 await conn.execute(text(end))
-    assert await _ids(db) == ["1"]
+            await db.save(_Row(f"after {end}"), conn=conn)
+    assert len(await _ids(db)) == 9 and await db.exists(id="1") and not await db.exists(id="3")
 
 
 async def test_a_savepoint_is_of_every_task(db):
@@ -1060,6 +1271,7 @@ async def _block(db):
 WRITES = {
     "save": lambda db: db.save(_Row("w"), skip_errors=False),
     "update_fields": lambda db: db.update_fields("0", n=1),
+    "update_fields, expression": lambda db: db.update_fields("0", n=db.col("n") + 1),
     "delete": lambda db: db.delete("0"),
     "save_batch": lambda db: db.save_batch([_Row("w")]),
     "save_each": lambda db: db.save_each([_Row("w")]),
@@ -1223,13 +1435,43 @@ async def test_a_checkpoint_waits_for_another_program_so_long(db, path, monkeypa
     assert (await db.checkpoint(mode))[0] == 0
 
 
-async def test_a_checkpoint_waits_for_its_own_loop(db, monkeypatch):
+@pytest.mark.parametrize("mode", ["PASSIVE", "FULL"])
+async def test_a_checkpoint_waits_for_its_own_loop(db, monkeypatch, mode):
     monkeypatch.setattr(db_cli, "_WRITE_LOCK_TIMEOUT", 0.1)
+    monkeypatch.setattr(db_cli, "_CHECKPOINT_WAIT", 0.1)
     async with _held(db):
-        checkpoint = asyncio.create_task(db.checkpoint("FULL"))
+        checkpoint = asyncio.create_task(db.checkpoint(mode))
         done, _ = await asyncio.wait([checkpoint], timeout=0.3)
         assert not done
     assert (await checkpoint)[0] == 0
+
+
+@pytest.mark.parametrize("mode", ["PASSIVE", "FULL", "RESTART", "TRUNCATE"])
+async def test_a_checkpoint_waits_for_another_loop_so_long(db, monkeypatch, mode):
+    monkeypatch.setattr(db_cli, "_WRITE_LOCK_TIMEOUT", 0.1)
+    monkeypatch.setattr(db_cli, "_CHECKPOINT_WAIT", 0.1)
+    await db.save(_Row("1"))
+    inside, go = threading.Event(), threading.Event()
+
+    async def _hold():
+        async with db.transaction():
+            inside.set()
+            await asyncio.to_thread(go.wait)
+    holding = threading.Thread(target=lambda: asyncio.run(_hold()))
+    holding.start()
+    try:
+        await asyncio.to_thread(inside.wait)
+        if mode == "PASSIVE":
+            with pytest.raises(sa_exc.OperationalError, match="database is locked"):
+                await db.checkpoint(mode)
+        else:
+            start = clock.monotonic()
+            assert (await db.checkpoint(mode))[0] == 1
+            assert clock.monotonic() - start < 5
+    finally:
+        go.set()
+        await asyncio.to_thread(holding.join)
+    assert (await db.checkpoint(mode))[0] == 0
 
 
 # ─── What a cancellation, a crash or a power cut leaves ──────────────────
@@ -1422,6 +1664,37 @@ async def test_a_copy_of_the_three_files_in_use(db, path, tmp_path):
         _sql(copy, "SELECT count(name) FROM rows")
 
 
+@pytest.mark.parametrize("who", ["stream()", "read_only", "AsyncDB", "program"])
+async def test_a_copy_after_close(path, tmp_path, who):
+    """`app.db` alone is the whole of it when there is no `-wal`, and not before."""
+    copy = tmp_path / "copy.db"
+    db, other = AsyncDB(path, "rows", _Row), AsyncDB(path, "others", _Row)
+    await db.save_batch([_Row(str(n)) for n in range(20)])
+
+    async def _close_and_copy():
+        await db.close()
+        shutil.copy(path, copy)
+        return Path(f"{path}-wal").exists(), _sql(copy, "SELECT count(*) FROM sqlite_master WHERE name = 'rows'")
+    async with contextlib.AsyncExitStack() as still_open:
+        if who == "stream()":
+            rows = await still_open.enter_async_context(contextlib.aclosing(db.stream(batch_size=5)))
+            await anext(rows)
+        elif who == "read_only":
+            conn = await still_open.enter_async_context(db.transaction(read_only=True))
+            await conn.execute(text("SELECT * FROM rows"))
+        elif who == "AsyncDB":
+            await still_open.enter_async_context(other)
+            await other.count()
+        else:
+            raw = still_open.enter_context(contextlib.closing(sqlite3.connect(path)))
+            raw.execute("BEGIN")
+            raw.execute("SELECT count(*) FROM rows").fetchall()
+        assert await _close_and_copy() == (True, [(0,)])
+    await db.count()
+    assert await _close_and_copy() == (False, [(1,)])
+    assert _sql(copy, "SELECT count(*) FROM rows") == [(20,)]
+
+
 async def test_close_with_another_program_on_the_file(path):
     db = AsyncDB(path, "rows", _Row)
     await db.save(_Row("1"))
@@ -1495,12 +1768,33 @@ async def test_a_new_field(path):
            ("made", str, field(default_factory=lambda: "y")), ("empty", int | None, None),
            ("some", set, field(default_factory=set)), ("pair", tuple, field(default_factory=tuple)),
            ("mapping", dict, field(default_factory=dict)),
+           ("frozen", frozenset, field(default_factory=frozenset)),
+           ("endless", float, math.inf), ("money", Decimal, Decimal("1.50")),
            ("only", str, field(default="x", metadata={"unique": True}))]
     db, _ = await _changed(path, ([], {}), (new, {}), [("1",)], strict_schema=True)
     async with db:
         row = await db.get_by_id("1")
         assert (row.text, row.many, row.made, row.empty) == ("x", [], None, None)
         assert (row.some, row.pair, row.mapping, row.only) == ([], [], {}, None)
+        assert (row.frozen, row.endless, str(row.money)) == ([], None, "1.50")
+
+
+async def test_a_new_field_with_a_foreign_key(path, log):
+    new = [("other", str | None, field(default=None, metadata={"foreign_key": "t.id"}))]
+    db, Row = await _changed(path, ([], {}), (new, {}), [("1",)])
+    async with db:
+        assert await db.save(Row("2", "nobody")) and await db.fetch_all() == [Row("1"), Row("2", "nobody")]
+        assert len(_logged(log, "WARNING")) == 1
+    async with AsyncDB(path, "t", Row, strict_schema=True) as db:
+        with pytest.raises(RuntimeError, match="strict_schema"):
+            await db.count()
+
+
+async def test_a_field_renamed_in_its_capitals_only(path, log):
+    db, Row = await _changed(path, ([("name", str, "")], {}), ([("Name", str, "")], {}), [("1", "kept")],
+                             strict_schema=True)
+    async with db:
+        assert await db.fetch_all() == [Row("1", "kept")] and _logged(log, "WARNING") == []
 
 
 async def test_a_new_index_or_unique(path, log):
@@ -1579,7 +1873,7 @@ async def test_what_only_a_rebuild_changes(path, log, before, after):
 
 @pytest.mark.parametrize("before, after, value, read", [
     (str, datetime, "a", ValueError), (str, Decimal, "a", ArithmeticError), (str, list, "a", "a"),
-    (datetime, str, datetime(2026, 1, 1), "2026-01-01T00:00:00+00:00"), (int, bool, 7, True)])
+    (datetime, str, datetime(2026, 1, 1), "2026-01-01T00:00:00+00:00"), (int, bool, 7, True), (bool, int, True, 1)])
 async def test_a_change_of_type_that_nothing_says(path, log, before, after, value, read):
     db, _ = await _changed(path, ([("v", before, None)], {}), ([("v", after, None)], {}), [("1", value)],
                            strict_schema=True)
@@ -1593,15 +1887,19 @@ async def test_a_change_of_type_that_nothing_says(path, log, before, after, valu
             assert (await db.get_by_id("1")).v == read
 
 
-async def test_strict_schema_changes_nothing(path):
+@pytest.mark.parametrize("wrong, names", [
+    (("n", str, ""), {}), (("n", int, field(default=0, metadata={"unique": True})), {}),
+    (("n", int, 0), {"__table_constraints__": ["CHECK (n > 5)"]})], ids=["type", "duplicates", "CHECK"])
+async def test_strict_schema_changes_nothing(path, wrong, names):
     before = [("n", int, 0)]
-    after = [("n", str, ""), ("added", str, "x"), ("name", str, field(default="", metadata={"index": True}))]
-    db, _ = await _changed(path, (before, {}), (after, {}), [("1", 1)], strict_schema=True)
+    after = [wrong, ("added", str, "x"), ("name", str, field(default="", metadata={"index": True}))]
+    db, _ = await _changed(path, (before, {}), (after, names), [("1", 1), ("2", 1)], strict_schema=True)
     async with db:
         for _ in range(2):
             with pytest.raises(RuntimeError, match="strict_schema"):
                 await db.count()
     assert [name for _, name, *_ in _sql(path, "PRAGMA table_info(t)")] == ["id", "n"]
+    assert _sql(path, "SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL") == []
 
 
 async def test_another_primary_key(path, log):
@@ -1614,12 +1912,15 @@ async def test_another_primary_key(path, log):
 
 async def test_what_is_removed_from_the_class_stays_in_silence(path, log):
     unique = ("n", int, field(default=0, metadata={"unique": True}))
-    db, Row = await _changed(path, ([unique], {"__table_constraints__": ["CHECK (n < 10)"]}),
-                             ([("n", int, 0)], {}), [("1", 1)], strict_schema=True)
+    others = [("a", int, None), ("b", int, None)]
+    db, Row = await _changed(
+        path, ([unique, *others], {"__table_constraints__": ["CHECK (n < 10)"], "__unique_together__": [("a", "b")]}),
+        ([("n", int, 0), *others], {}), [("1", 1, 1, 1)], strict_schema=True)
     async with db:
         log.clear()
         assert await db.count() == 1 and log == []
         assert not await db.save(Row("2", 1)) and not await db.save(Row("3", 10))
+        assert not await db.save(Row("4", 4, 1, 1)) and await db.save(Row("5", 5, 1, 2))
 
 
 async def test_strict_schema_and_a_new_field_without_a_default(path):
@@ -1672,6 +1973,25 @@ async def test_list_migrations_runs_them(tmp_path, path):
     async with AsyncDB(path, "rows", _Row) as db:
         assert [step["applied"] for step in await db.list_migrations()] == [True]
     assert _sql(path, "SELECT id FROM rows") == []
+
+
+async def test_a_migration_added_while_the_file_is_in_use(tmp_path, path):
+    async with (AsyncDB(path, "rows", _Row) as db, AsyncDB(path, "second", _Row) as second,
+                AsyncDB(path, "third", _Row) as third):
+        async def _applied():
+            return [step["applied"] for step in await db.list_migrations()]
+        await db.save(_Row("1"))
+        _migration(tmp_path, 1, "raise KeyError('no')")
+        assert await _applied() == [False]
+        async with db.transaction() as conn:                    # the first use, but in a block
+            await second.save(_Row("1"), conn=conn)
+        assert await second.count() == 1 and await _applied() == [False]
+        with pytest.raises(KeyError):
+            await third.count()
+        assert await db.save(_Row("2")) and await db.count() == 2       # it goes on without it
+        _migration(tmp_path, 1, "await conn.execute(text('DELETE FROM rows'))")
+        assert await third.count() == 0 and await _applied() == [True]
+        assert await db.count() == 0
 
 
 async def test_a_new_file_runs_no_migration(tmp_path, path):
@@ -1750,6 +2070,20 @@ async def test_a_date_against_a_datetime(path):
         for operator, found in {"eq": "", "neq": "123", "lt": "12", "lte": "12", "gt": "3", "gte": "3"}.items():
             assert await _ids(db, **{f"on__{operator}": midnight}) == list(found), operator
         assert await _ids(db, on__between=(midnight, datetime(2026, 1, 3))) == ["3"]
+
+
+async def test_a_savepoint_of_a_named_transaction(db):
+    async with db.transaction() as conn:
+        for sql, refused in (("ROLLBACK TRANSACTION name TO s", True), ("ROLLBACK TO s", False)):
+            conn.sqlite.execute("SAVEPOINT s")
+            await db.save(_Row("1"), conn=conn)
+            if refused:
+                with pytest.raises(sa_exc.InvalidRequestError):
+                    await conn.execute(text(sql))
+                conn.sqlite.execute(sql)                        # SQLite takes it
+            else:
+                await conn.execute(text(sql))
+    assert await db.count() == 0
 
 
 async def test_a_decimal_primary_key(path):
