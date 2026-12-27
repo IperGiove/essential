@@ -79,6 +79,10 @@ its own, and the cancellation comes at the next write, at the end of the block o
   nothing in it, from about 65 to 85 with one SELECT, and 3 µs more for each other statement.
 - A table made by hand could not be used, OperationalError, if one of its indexes had a `"` in its
   name.
+- **SQLAlchemy 2.1**: `__like` on a field that is not text (a number, a date, `bytes`) and the first use of a
+  table called what 2.1 warns it will take away. The answers are the same. In SQL of your own,
+  `db.col("n").like("1%")` on such a field has that warning from SQLAlchemy: write
+  `sa.type_coerce(db.col("n"), sa.Text).like("1%")`.
 
 ## 0.35.0 — 2026-12-27
 

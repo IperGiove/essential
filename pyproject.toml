@@ -98,6 +98,8 @@ Changelog = "https://github.com/IperGiove/essential/blob/main/CHANGELOG.md"
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["src/esuls/tests"]
+# What SQLAlchemy is going to take away: `sqlalchemy>=2.0.36` lets its next versions in.
+filterwarnings = ["error::sqlalchemy.exc.SADeprecationWarning"]
 
 [tool.ruff]
 line-length = 100
