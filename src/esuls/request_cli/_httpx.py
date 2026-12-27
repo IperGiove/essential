@@ -12,6 +12,7 @@ import asyncio
 import copy
 import io
 import json
+import math
 import ssl
 import time
 from loguru import logger
@@ -122,28 +123,60 @@ class _PooledClient:
     lost: int = 0           # connections that httpcore counts and nobody can use
     sockets: list[Any] = field(default_factory=list)  # of its connections, the closed ones too
     connections: int = 0    # that it has, or its attempts can ask for: see `_count_connections`
+    answered: float = -math.inf  # when the site last did, in the time of the event loop
     turns: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(_MAX_CONNECTIONS))
     turns_are_over: bool = False
 
+    def __post_init__(self) -> None:
+        self.client.event_hooks = {"response": [self._answer]}
+
+    async def _answer(self, response: httpx.Response) -> None:
+        self.answered = asyncio.get_running_loop().time()
+        if response.http_version == "HTTP/2":
+            self.end_turns()
+
     async def turn(self, seconds: Optional[float]) -> None:
-        """Wait until there is a connection for one more attempt, `seconds` at most.
-        Here and not in httpcore, that compares each request that waits with each
-        connection every time one begins or ends: 1000 calls at once stopped the
-        event loop for most of a second. The attempt gives the turn back."""
+        """Wait until there is a connection for one more attempt, that gives the turn
+        back. Here and not in httpcore, that compares each request that waits with
+        each connection every time one begins or ends: 1000 calls at once stopped the
+        event loop for most of a second.
+
+        It gives up when the site has answered nobody for `seconds`. As long as it
+        does the queue goes on, however long: the alarm looks at the last answer, and
+        is set again."""
         if self.turns_are_over:
             return
-        try:
-            async with asyncio.timeout(seconds):
-                await self.turns.acquire()
-        except TimeoutError as e:
-            raise httpx.PoolTimeout("no connection was free") from e
+        if self.turns.locked():
+            loop, patience = asyncio.get_running_loop(), math.inf if seconds is None else seconds
+            began = loop.time()
+
+            def look() -> None:
+                nonlocal alarm
+                end = max(began, self.answered) + patience
+                if end > loop.time():
+                    alarm = loop.call_at(end, look)
+                else:
+                    limit.reschedule(end)
+
+            alarm = loop.call_later(patience, look)
+            try:
+                async with asyncio.timeout(None) as limit:
+                    await self.turns.acquire()
+            except TimeoutError as e:
+                raise httpx.PoolTimeout(f"no connection was free, and no answer came for {seconds} s") from e
+            finally:
+                alarm.cancel()
+        else:
+            await self.turns.acquire()  # at once
         if self.turns_are_over:
             self.turns.release()  # the next one that waits does the same, up to the last
 
     def end_turns(self) -> None:
-        """Nobody has to wait any more."""
-        self.turns_are_over = True
-        self.turns.release()
+        """Nobody has to wait any more: the client is closed, or its connection carries
+        all the requests."""
+        if not self.turns_are_over:
+            self.turns_are_over = True
+            self.turns.release()
 
     async def close(self) -> None:
         """Out of the pool, when the attempts that have it are over: httpx forgets
@@ -324,9 +357,13 @@ def _watch(
 ) -> Callable[..., Coroutine[Any, Any, None]]:
     """The `trace` that httpcore calls at each step of an attempt with `pooled`,
     the client `key`, from when it is given a connection. It takes note of the
-    sockets, and opens none before those that make room for it are closed. With HTTP/2
-    no other has to wait for one. And it does what httpcore, up to 1.0.9, the last,
-    does not when the TLS handshake fails:
+    sockets, opens none before those that make room for it are closed, and ends the turns when httpcore gives everybody the same connection:
+    with HTTP/2, as soon as it is made. Through a proxy each request makes one of its
+    own instead, until the first answer: a connection that has just been made cannot
+    take many, it does not know yet how many the server accepts.
+
+    And it does what httpcore, up to 1.0.9, the last, does not when the TLS handshake
+    fails:
 
     - it closes the connection, that a cancellation leaves open;
     - through a proxy, the connection keeps its place in the client for ever, one
@@ -334,13 +371,15 @@ def _watch(
       still wait for a connection go to the new one.
     """
     connection: Any = None
+    tunnel = False
 
     async def trace(event: str, info: Dict[str, Any]) -> None:
-        nonlocal connection
+        nonlocal connection, tunnel
         if pooled.attempts.get(waiting) is False:
             pooled.attempts[waiting] = True
             waiting.reschedule(None)  # if it was about to go to another client, it does not
         layer, _, step = event.partition(".")
+        tunnel = tunnel or layer == "proxy"
         if step == "connect_tcp.complete":
             connection = info["return_value"]
             pooled.sockets.append(connection.get_extra_info("socket"))
@@ -354,8 +393,8 @@ def _watch(
                     if not connected:
                         attempt.reschedule(asyncio.get_running_loop().time())
             await connection.aclose()
-        elif event == "http2.send_connection_init.started":
-            pooled.end_turns()  # one connection carries all the requests
+        elif event == "http2.send_connection_init.started" and not tunnel:
+            pooled.end_turns()
 
     return trace
 

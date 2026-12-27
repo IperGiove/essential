@@ -6,9 +6,9 @@
 
 - Many calls at once to one domain, with `make_request`, `AsyncRequest` and
   `Client()`: those that wait for a connection no longer slow down the others.
-  1000 calls to a site that answers in 0.2 s take 10 s instead of 19, and the
-  event loop stops for 0.1 s at most, not 0.6. 300 calls through a proxy that
-  fails: 2 s instead of 37.
+  1000 calls to a site that answers in 0.2 s take 10 s, they took from 17 to 27,
+  and the event loop stops for 0.2 s at most, not for 0.4 s or for whole seconds.
+  300 calls through a proxy that fails: 2 s instead of 32.
 - All the 20 connections to a domain stay open for the next calls. Those beyond
   10 were closed as soon as they were free, and a call that was waiting opened
   another.
@@ -25,6 +25,12 @@
 
 ### Fixed
 
+- Many calls to a slow site, with httpx: a call waited `timeout_request` for a
+  connection and failed, even if the site was answering the others. 150 calls to
+  an `http://` site that takes 1 s, with `timeout_request=3`: 90 failed. Now they
+  wait as long as the site answers, and fail when it has answered nobody for
+  `timeout_request`. When a site is down they all end together: on `https://` 200
+  calls took 10 times `timeout_request`.
 - With an `exception_sleep` that is not a whole number, a call that got more than
   1024 times a 429 raised `OverflowError`.
 

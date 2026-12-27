@@ -14,7 +14,7 @@ from esuls.request_cli import (
     AsyncRequest, _httpx, close_domain_client, close_shared_client, make_request, make_request_cffi,
 )
 from esuls.request_cli._state import _req_loop_state
-from esuls.tests._server import Http2Server
+from esuls.tests._server import DRIP, Http2Server, Tunnel
 
 
 @pytest.fixture
@@ -343,6 +343,70 @@ async def test_a_connection_that_is_free_is_for_a_call_that_waits(server):
     assert server.accepted == 20
 
 
+@pytest.mark.parametrize("tls", [False, True])
+async def test_the_queue_goes_on_as_long_as_the_site_answers(server, tls):
+    """However long it is: the last calls wait 1.4 s, with a `timeout_request` of 1 s."""
+    server.hold = SimpleNamespace(wait=partial(asyncio.sleep, 0.2))
+    url = await server.listen(tls=tls)
+    calls = [make_request(url, verify_ssl=False, max_attempt=1, timeout_request=1) for _ in range(160)]
+    responses = await asyncio.gather(*calls)
+    assert sum(response is None for response in responses) == 0
+    assert server.accepted == 20
+
+
+@pytest.mark.parametrize("attempts, seconds", [(1, 1.5), (3, 6)])
+async def test_the_queue_of_a_site_that_never_answers_ends_together(server, attempts, seconds):
+    """Not 20 calls at a time, that for 200 would be 10 times `timeout_request`."""
+    server.hold = asyncio.Event()
+    calls = [make_request(server.url, max_attempt=attempts, exception_sleep=0, timeout_request=0.4) for _ in range(200)]
+    start = asyncio.get_running_loop().time()
+    assert set(await asyncio.gather(*calls)) == {None}
+    assert asyncio.get_running_loop().time() - start < seconds
+    server.hold.set()
+
+
+async def test_the_queue_of_a_site_that_stops_answering_ends(server):
+    """`timeout_request` after its last answer, not after the call began."""
+    server.answers, loop = [200] * 20 + [DRIP], asyncio.get_running_loop()
+    server.hold = SimpleNamespace(wait=partial(asyncio.sleep, 0.3))
+    calls = [asyncio.create_task(make_request(server.url, max_attempt=1, timeout_request=0.5, total_timeout=3))
+             for _ in range(41)]
+    start = loop.time()
+    await calls[-1]
+    assert 0.9 < loop.time() - start < 2
+    for call in calls:
+        call.cancel()
+    await asyncio.wait(calls)
+
+
+async def test_a_call_that_waited_sends_the_cookies_received_meanwhile(server):
+    server.reply = lambda request: (200, ["Set-Cookie: session=1"], request.headers.get("cookie", "").encode())
+    server.hold = asyncio.Event()
+    calls = [asyncio.create_task(make_request(server.url, keep_cookies=True, max_attempt=1)) for _ in range(21)]
+    assert await settled(server, 20) == 20
+    server.hold.set()
+    assert [(await call).text for call in calls] == [""] * 20 + ["session=1"]
+
+
+async def test_a_call_that_had_its_turn_has_no_more_alarms(server):
+    errors, loop = [], asyncio.get_running_loop()
+    loop.set_exception_handler(lambda loop, context: errors.append(context))
+    server.hold = SimpleNamespace(wait=partial(asyncio.sleep, 0.02))
+    responses = await asyncio.gather(*[make_request(server.url, max_attempt=1, timeout_request=0.3) for _ in range(40)])
+    assert {response.status_code for response in responses} == {200}
+    await asyncio.sleep(0.5)
+    assert errors == []
+
+
+async def settled(server, expected):
+    """How many requests the server has, some time after it got the `expected` ones."""
+    deadline = asyncio.get_running_loop().time() + 2
+    while len(server.requests) < expected and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.001)
+    await asyncio.sleep(0.02)
+    return len(server.requests)
+
+
 async def test_a_call_that_gives_up_leaves_its_turn(server):
     """At each step of the event loop after a turn is given back, that may already
     be of the call that is cancelled."""
@@ -350,7 +414,7 @@ async def test_a_call_that_gives_up_leaves_its_turn(server):
     for steps in range(6):
         server.hold, first = asyncio.Event(), len(server.requests)
         busy = [asyncio.create_task(ask()) for _ in range(20)]
-        await soon(lambda: len(server.requests) == first + 20)
+        assert await settled(server, first + 20) - first == 20, f"a turn was lost, {steps}"
         waiting = [asyncio.create_task(ask()) for _ in range(6)]
         await asyncio.sleep(0)
         busy[0].cancel()
@@ -358,33 +422,57 @@ async def test_a_call_that_gives_up_leaves_its_turn(server):
             await asyncio.sleep(0)
         for call in waiting[:3]:
             call.cancel()
-        # One place is free: the first of the others has it, and nobody else.
-        await soon(lambda: len(server.requests) >= first + 21)
+        # One turn is free: the first of the others has it, and nobody else.
+        assert await settled(server, first + 21) - first == 21, f"turns after {steps} steps"
         server.hold.set()
         assert [(await call).status_code for call in waiting[3:]] == [200] * 3, steps
         await asyncio.gather(*busy[1:])
-    # All the places are still there.
+    # There are still 20.
     server.hold, first = asyncio.Event(), len(server.requests)
-    calls = [asyncio.create_task(ask()) for _ in range(20)]
-    await soon(lambda: len(server.requests) == first + 20)
+    calls = [asyncio.create_task(ask()) for _ in range(25)]
+    assert await settled(server, first + 20) - first == 20
     server.hold.set()
     await asyncio.gather(*calls)
 
 
-@pytest.mark.parametrize("before", [0, 1])
-async def test_with_http2_one_connection_carries_them_all(before):
-    """Up to 100 at once, whether the first ones come together or one is alone."""
+@pytest.mark.parametrize("before, proxied", [(0, False), (1, False), (1, True)])
+async def test_with_http2_one_connection_carries_them_all(monkeypatch, before, proxied):
+    """Up to 100 at once, whether the first ones come together or one is alone.
+    Through a proxy, once it has answered."""
     server = Http2Server()
-    ask = partial(make_request, await server.listen(tls=True), verify_ssl=False, max_attempt=1)
+    url = await server.listen(tls=True)
+    tunnel = Tunnel(int(url.rsplit(":", 1)[1].strip("/")))
+    if proxied:
+        monkeypatch.setenv("HTTPS_PROXY", await tunnel.listen())
+    ask = partial(make_request, "https://site.test/" if proxied else url, verify_ssl=False, max_attempt=1)
     for _ in range(before):
         assert (await ask()).status_code == 200
     server.hold = asyncio.Event()
     calls = [asyncio.create_task(ask()) for _ in range(100)]
-    await soon(lambda: len(server.requests) == before + 100)
-    assert server.accepted == 1
+    assert await settled(server, before + 100) == before + 100
+    assert (server.accepted, tunnel.accepted) == (1, int(proxied))
     server.hold.set()
     assert {(await call).status_code for call in calls} == {200}
     await close_shared_client()
+    if proxied:
+        tunnel.close()
+    server.close()
+
+
+@pytest.mark.parametrize("streams", [1, 2, 10])
+async def test_with_http2_through_a_proxy_and_few_requests_at_a_time(monkeypatch, streams):
+    """A connection that has just been made does not know yet how many it can carry:
+    who waited for a turn goes to it after the first answer."""
+    server = Http2Server(streams=streams, hold=SimpleNamespace(wait=partial(asyncio.sleep, 0.02)))
+    url = await server.listen(tls=True)
+    tunnel = Tunnel(int(url.rsplit(":", 1)[1].strip("/")))
+    monkeypatch.setenv("HTTPS_PROXY", await tunnel.listen())
+    calls = [make_request("https://site.test/", "POST", verify_ssl=False, max_attempt=1) for _ in range(100)]
+    responses = await asyncio.gather(*calls)
+    assert sum(response is None for response in responses) == 0
+    assert len(server.requests) == 100
+    await close_shared_client()
+    tunnel.close()
     server.close()
 
 

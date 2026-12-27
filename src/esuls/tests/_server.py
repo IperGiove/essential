@@ -113,14 +113,17 @@ class Server:
 
 @dataclass
 class Http2Server(Server):
-    """The same in HTTP/2, with TLS: a connection carries many requests at once."""
+    """The same in HTTP/2, with TLS: a connection carries many requests at once,
+    `streams` at most."""
 
+    streams: int = 100
     protocol = "h2"
 
     async def _handle(self, reader, writer) -> None:
         from h2.config import H2Configuration
         from h2.connection import H2Connection
         from h2.events import RequestReceived
+        from h2.settings import SettingCodes
 
         async def answer(stream: int, request: Request) -> None:
             if self.hold is not None:
@@ -132,6 +135,7 @@ class Http2Server(Server):
 
         http2 = H2Connection(H2Configuration(client_side=False, header_encoding="latin1"))
         http2.initiate_connection()
+        http2.update_settings({SettingCodes.MAX_CONCURRENT_STREAMS: self.streams})
         self.connections += 1
         self.accepted += 1
         answers = []
