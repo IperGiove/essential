@@ -31,7 +31,6 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
   - `strict_schema=True`: a new field without a default passes at the first start and raises at the next one;
   - `update_fields` overwrites an `updated_at` given to it, `update_many` keeps it; a `date` field is equal to no
     `datetime`; an Enum of floats is compared as text; `checkpoint("FULL")` in its own block waits 10 s;
-  - `transaction(read_only=True)` accepts `conn.commit()`, `conn.rollback()` and `COMMIT`, and then reads a newer file;
   - a new field on a table that is there: its `foreign_key` is not enforced, a `float` infinity is no default for the
     old rows (`_default_sql` in `_db/drift.py`);
   - `update_fields` with an expression waits for its own loop without a limit, without one 30 s;

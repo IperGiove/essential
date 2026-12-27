@@ -8,10 +8,12 @@ from types import TracebackType
 
 import sqlalchemy.exc as sa_exc
 from loguru import logger
+from sqlalchemy import event
+from sqlalchemy.engine import Connection
 
-from .block import _AwaitableConn, _TransactionConn
+from .block import _ONE_MOMENT, _AwaitableConn, _SnapshotConn, _TransactionConn
 from .checkpoints import _after_commit
-from .connections import _WRITE_LOCK_TIMEOUT, _dbapi_of
+from .connections import _ENDS_IT, _WRITE_LOCK_TIMEOUT, _dbapi_of
 from .errors import _db_closed
 from .fsync import (
     _commits_off_loop,
@@ -40,9 +42,9 @@ class _Transactions(_Lifecycle[SchemaType]):
           blocking the event loop. A block made of `save`, `update_fields` and `delete`
           with `conn=` is the fastest: see `_TransactionConn`.
         - Reader (`read_only=True`): beside the writers. The block reads one snapshot:
-          what was committed when it first read, until its end, or until a
-          `conn.commit()`, a `conn.rollback()` or a `COMMIT` in SQL, which are not refused
-          here. A write in it fails ("attempt to write a readonly database").
+          what was committed when it first read, until its end. `conn.commit()`,
+          `conn.rollback()` and a `COMMIT` in SQL are refused, InvalidRequestError. A
+          write in it fails ("attempt to write a readonly database").
 
         Tables of the same file can be written together:
 
@@ -64,6 +66,7 @@ class _ReadBlock(contextlib.AbstractAsyncContextManager[_AwaitableConn]):
 
     async def __aenter__(self) -> _AwaitableConn:
         reader = await self.db._ensure_open()
+        self.begun = False
         try:
             self.conn = reader.connect()
             # A write fails: accepted and thrown away at the end of the block, it looked
@@ -72,7 +75,22 @@ class _ReadBlock(contextlib.AbstractAsyncContextManager[_AwaitableConn]):
         except Exception as e:
             self._if_closed(e)
             raise
-        return _AwaitableConn(self.conn)
+        event.listen(self.conn, "before_cursor_execute", self._keep_the_snapshot)
+        return _SnapshotConn(self.conn)
+
+    def _keep_the_snapshot(
+        self, conn: Connection, cursor: object, statement: str, *_: object,
+    ) -> None:
+        """The first statement is the BEGIN. Outside of its transaction, a read would see
+        what was written since."""
+        if self.begun and not _dbapi_of(conn).in_transaction:
+            raise sa_exc.InvalidRequestError(
+                "the transaction of this transaction(read_only=True) block has ended: a read "
+                "after it would see a newer file; open another block instead")
+        self.begun = True
+        if _ENDS_IT.match(statement):
+            raise sa_exc.InvalidRequestError(
+                f"{statement.strip()[:40]!r} inside an esuls transaction: {_ONE_MOMENT}")
 
     async def __aexit__(
         self, kind: type[BaseException] | None, error: BaseException | None,
@@ -80,6 +98,7 @@ class _ReadBlock(contextlib.AbstractAsyncContextManager[_AwaitableConn]):
     ) -> None:
         with self.conn, contextlib.suppress(sqlite3.Error, sa_exc.SQLAlchemyError):
             _dbapi_of(self.conn).execute("PRAGMA query_only=0")
+        del self.conn                   # which refers to the block, through its listener
         self._if_closed(error)
 
     def _if_closed(self, error: BaseException | None) -> None:

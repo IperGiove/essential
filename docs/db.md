@@ -327,8 +327,10 @@ asyncio.run(main())
 
 `transaction(read_only=True)` gives a connection that reads: each `conn.execute()` of the
 block sees the file as the first that read it found it, and a write raises `OperationalError`.
-Do not end it: after a `conn.commit()`, a `conn.rollback()` or a `COMMIT` in SQL, which here are
-accepted, the next `conn.execute()` sees a newer file. `find` and the other methods do not use it:
+Nothing ends it before the end of the block: `conn.commit()`, `conn.rollback()` and a `COMMIT`, an
+`END` or a `ROLLBACK` in SQL raise `sqlalchemy.exc.InvalidRequestError`, and the block goes on. After
+a `with conn.begin():` of yours the next `conn.execute()` raises it. `conn.begin_nested()` can be
+used. To see a newer file open another block. `find` and the other methods do not use the connection:
 they see what was written since.
 `await conn.execute(...)` takes `text("...")` with `:name` parameters, or the
 statements of SQLAlchemy, and gives an SQLAlchemy result. The values are those in
@@ -924,6 +926,7 @@ either: a set or a tuple comes back as a list, a `Decimal | float` as text.
 | On a table with a `bool`, `int` or `float` in a [TEXT column](#known-limits), an `AsyncDB` of one class, then one of another, then one of the first again: the last read a `False` as `True`, and compared numbers as text, in the filters of a `delete_many` too | What the class declares, whichever class had the table before | Nothing |
 | With `synchronous="FULL"`, what `conn.commit()` had saved in a block that then raised, or was cancelled, had no fsync until a later write: a power cut could undo it | The block ends after that fsync, a cancelled one too | No option |
 | An index, a `unique`, a `__unique_together__` or a CHECK taken out of the class stayed in the table, and nothing said so. Nor of a UNIQUE or a CHECK of a table made by hand that the class does not declare | A [warning](#when-the-dataclass-changes) at the first use, and `RuntimeError` with `strict_schema=True`: **a program that has it may not start** | Declare it, or drop it in a migration as the warning says; or leave `strict_schema` out |
+| `transaction(read_only=True)` accepted `conn.commit()`, `conn.rollback()` and a `COMMIT` in SQL, and read a newer file after them | `sqlalchemy.exc.InvalidRequestError`. [See above](#sql-of-your-own) | Take them out; to read what was written since, end the block and open another |
 
 ### From 0.34.2
 

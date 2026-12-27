@@ -50,6 +50,23 @@ class _AwaitableConn:
         return getattr(self._conn, name)
 
 
+_ONE_MOMENT = (
+    "a transaction(read_only=True) block reads the file as it was at its first read, until "
+    "it ends; to read what was written since, open another block")
+
+
+class _SnapshotConn(_AwaitableConn):
+    """Of a `transaction(read_only=True)` block, which nothing ends before its end."""
+
+    __slots__ = ()
+
+    def commit(self) -> NoReturn:
+        raise sa_exc.InvalidRequestError(f"conn.commit(): {_ONE_MOMENT}")
+
+    def rollback(self) -> NoReturn:
+        raise sa_exc.InvalidRequestError(f"conn.rollback(): {_ONE_MOMENT}")
+
+
 def _read_at_once(result: CursorResult[Any]) -> CursorResult[Any]:
     """Where one may write, the rows of a statement are those of when it ran, as with
     SQLAlchemy's AsyncConnection: read little by little, a loop over a SELECT that updated

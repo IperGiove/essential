@@ -31,6 +31,11 @@ table made by any version from 0.4.0 on.
   saved is on the disk, however it ends: a cancellation too goes on after that fsync. If the fsync
   fails, the exception of the block is still the one that is raised, with a note that says so, and
   there is an error in the log.
+- **A `transaction(read_only=True)` block could read two moments of the file.** It accepted
+  `conn.commit()`, `conn.rollback()` and a `COMMIT`, an `END` or a `ROLLBACK` in SQL, and the next
+  read saw what was written since. They raise InvalidRequestError now, as in the other blocks for
+  those in SQL, and the block goes on with what it was reading. After a `with conn.begin():`, whose
+  end is one of them, the next read raises it. A block takes 25 µs more, 92 with one SELECT.
 - A table made by hand could not be used, OperationalError, if one of its indexes had a `"` in its
   name.
 

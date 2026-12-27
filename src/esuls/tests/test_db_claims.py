@@ -676,18 +676,26 @@ async def test_a_read_only_block_is_one_moment_of_the_file(db):
 
 
 @pytest.mark.parametrize("end", [
-    lambda conn: conn.commit(), lambda conn: conn.rollback(), lambda conn: conn.execute(text("COMMIT"))],
-    ids=["commit()", "rollback()", "COMMIT"])
-async def test_a_read_only_block_that_is_ended_early(db, end):
+    lambda conn: conn.commit(), lambda conn: conn.rollback(), *(
+        lambda conn, sql=sql: conn.execute(text(sql)) for sql in ("COMMIT", "END", "ROLLBACK"))],
+    ids=["commit()", "rollback()", "COMMIT", "END", "ROLLBACK"])
+async def test_a_read_only_block_is_not_ended_early(db, end):
     async with db.transaction(read_only=True) as conn:
         async def _count():
             return (await conn.execute(text("SELECT count(*) FROM rows"))).scalar_one()
         assert await _count() == 0
         await db.save(_Row("1"))
         assert await _count() == 0
-        if (ended := end(conn)) is not None:
-            await ended
-        assert await _count() == 1
+        with pytest.raises(sa_exc.InvalidRequestError):
+            await end(conn)
+        with conn.begin_nested():
+            assert await _count() == 0
+        assert await _count() == 0
+    async with db.transaction(read_only=True) as conn:
+        with conn.begin():
+            assert await _count() == 1
+        with pytest.raises(sa_exc.InvalidRequestError):
+            await _count()
 
 
 async def test_sql_gives_the_values_of_the_file(path):

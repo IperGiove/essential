@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import errno
 import gc
+import inspect
 import sqlite3
 import time
 import weakref
@@ -589,3 +590,185 @@ async def test_what_a_block_finds_at_the_first_use_of_a_table(path, said):
     async with AsyncDB(path, "t", Plain) as db, db.transaction() as conn:
         assert await db.save(Plain(), conn=conn)
     assert len(said) == 1 and "CHECK (n < 10)" in said[0]
+
+
+# ─── transaction(read_only=True) is one moment of the file, to its end ───
+
+@pytest.fixture
+async def names(path):
+    async with AsyncDB(path, "t", _Name) as db:
+        await db.save(_Name("0"))
+        yield db
+
+
+COUNT = text("SELECT count(*) FROM t")
+
+
+@contextlib.asynccontextmanager
+async def _snapshot(db):
+    """A block that has read, and a row written since; it goes on as it was, and after it the
+    connections that read are as they were."""
+    async with db.transaction(read_only=True) as conn:
+        assert (await conn.execute(COUNT)).scalar_one() == 1
+        await db.save(_Name("since"))
+        yield conn
+        assert (await conn.execute(COUNT)).scalar_one() == 1
+    await _readers_are_free(db)
+    with db._reader.connect() as conn:
+        assert conn.exec_driver_sql("PRAGMA query_only").fetchone() == (0,)
+
+
+async def _readers_are_free(db):
+    shared = db._file.here().read_conn is not None      # by the short reads of this loop
+    assert db._reader.pool.checkedout() == shared
+    with db._reader.connect() as conn:
+        assert not conn.connection.dbapi_connection.in_transaction
+    now = await db.count(id__neq=None)
+    async with db.transaction(read_only=True) as conn:
+        assert (await conn.execute(COUNT)).scalar_one() == now == len(await db.fetch_all())
+
+
+@pytest.mark.parametrize("name", ["commit", "rollback"])
+async def test_a_read_only_block_is_not_ended_by_a_method(names, name):
+    """The next read saw a newer file."""
+    async with _snapshot(names) as conn:
+        for _ in range(2):
+            with pytest.raises(sa_exc.InvalidRequestError, match=rf"conn\.{name}\(\).*read_only=True"):
+                getattr(conn, name)()
+
+
+HOW = {
+    "execute()": lambda conn, sql: conn.execute(text(sql)),
+    "exec_driver_sql()": lambda conn, sql: conn.exec_driver_sql(sql),
+    "scalar()": lambda conn, sql: conn.scalar(text(sql)),
+    "run_sync()": lambda conn, sql: conn.run_sync(lambda sync: sync.execute(text(sql))),
+}
+
+
+@pytest.mark.parametrize("how", HOW)
+@pytest.mark.parametrize("sql", ["COMMIT", "END", "ROLLBACK", " ; commit transaction", "/* a */ rollback"])
+async def test_nor_by_sql(names, how, sql):
+    async with _snapshot(names) as conn:
+        with pytest.raises(sa_exc.InvalidRequestError, match="read_only=True"):
+            if inspect.isawaitable(accepted := HOW[how](conn, sql)):
+                await accepted
+
+
+async def test_nor_with_a_transaction_of_ones_own(names):
+    """The first is the block's, and after its end there is no newer file."""
+    async with names.transaction(read_only=True) as conn:
+        with conn.begin():
+            assert (await conn.execute(COUNT)).scalar_one() == 1
+            await names.save(_Name("since"))
+            assert (await conn.execute(COUNT)).scalar_one() == 1
+        for _ in range(2):
+            with pytest.raises(sa_exc.InvalidRequestError, match="has ended"):
+                await conn.execute(COUNT)
+    async with names.transaction(read_only=True) as conn:
+        await conn.execute(COUNT)
+        with pytest.raises(sa_exc.InvalidRequestError):
+            conn.begin()
+    await _readers_are_free(names)
+
+
+async def test_nor_with_autocommit(names):
+    async with names.transaction(read_only=True) as conn:
+        conn.execution_options(isolation_level="AUTOCOMMIT")
+        assert (await conn.execute(COUNT)).scalar_one() == 1
+        await names.save(_Name("since"))
+        assert (await conn.execute(COUNT)).scalar_one() == 1
+    await _readers_are_free(names)
+
+
+@pytest.mark.parametrize("end", [
+    lambda conn: conn.get_transaction().commit(), lambda conn: conn.get_transaction().rollback(),
+    lambda conn: conn._conn.commit(), lambda conn: conn._conn.rollback()],
+    ids=["commit", "rollback", "run_sync commit", "run_sync rollback"])
+async def test_nor_under_the_block(names, end):
+    """With what is SQLAlchemy's own it can be ended, and then it reads no more."""
+    async with names.transaction(read_only=True) as conn:
+        await conn.execute(COUNT)
+        await names.save(_Name("since"))
+        await conn.run_sync(lambda _: end(conn))
+        for sql in ("SELECT count(*) FROM t", "BEGIN", "SAVEPOINT s"):
+            with pytest.raises(sa_exc.InvalidRequestError, match="has ended"):
+                await conn.execute(text(sql))
+    await _readers_are_free(names)
+
+
+@pytest.mark.parametrize("read_before", [False, True])
+async def test_a_savepoint_in_a_read_only_block(names, read_before):
+    """Released or undone, by the method or in SQL, the block goes on in the same moment."""
+    async with names.transaction(read_only=True) as conn:
+        if read_before:
+            await conn.execute(COUNT)
+        for ends in ("commit", "rollback"):
+            point = conn.begin_nested()
+            assert (await conn.execute(COUNT)).scalar_one() == 1
+            await names.save(_Name(ends))
+            getattr(point, ends)()
+            assert (await conn.execute(COUNT)).scalar_one() == 1
+        with conn.begin_nested():
+            assert (await conn.execute(COUNT)).scalar_one() == 1
+        for sql in ("SAVEPOINT s", "ROLLBACK TO s", "RELEASE s"):
+            await conn.execute(text(sql))
+        assert (await conn.execute(COUNT)).scalar_one() == 1
+    await _readers_are_free(names)
+
+
+async def test_a_read_only_block_closed_by_hand(names):
+    """It reads no more, and the connection goes back as it was."""
+    async with names.transaction(read_only=True) as conn:
+        await conn.execute(COUNT)
+        await names.save(_Name("since"))
+        conn.close()
+        await _readers_are_free(names)
+        with pytest.raises(sa_exc.ResourceClosedError):
+            await conn.execute(COUNT)
+    await _readers_are_free(names)
+
+
+@pytest.mark.parametrize("left", ["nothing read", "a result not read to its end", "an exception", "invalidated"])
+async def test_how_a_read_only_block_gives_its_connection_back(names, left):
+    await names.save_batch([_Name(str(n)) for n in range(1, 50)])
+    with pytest.raises(ZeroDivisionError) if left == "an exception" else contextlib.nullcontext():
+        async with names.transaction(read_only=True) as conn:
+            if left == "a result not read to its end":
+                rows = await conn.execute(text("SELECT id FROM t"), execution_options={"stream_results": True})
+                assert rows.fetchone()
+            if left == "invalidated":
+                conn.invalidate()
+            if left == "an exception":
+                await conn.execute(COUNT)
+                1 / 0
+    await _readers_are_free(names)
+
+
+async def test_a_write_in_a_read_only_block_is_refused_as_before(names):
+    async with _snapshot(names) as conn:
+        for write in (conn.execute(text("DELETE FROM t")), names.save(_Name("x"), conn=conn),
+                      names.save_batch([_Name("x")], conn=conn), names.delete("0", conn=conn)):
+            with pytest.raises(sa_exc.OperationalError, match="readonly"):
+                await write
+
+
+async def test_a_read_only_block_entered_twice(names):
+    """One after the other, each its own moment."""
+    block = names.transaction(read_only=True)
+    for seen in (1, 2):
+        async with block as conn:
+            assert (await conn.execute(COUNT)).scalar_one() == seen
+        await names.save(_Name(str(seen)))
+
+
+async def test_a_read_only_block_keeps_nothing_after_its_end(names):
+    gc.collect()
+    gc.disable()
+    try:
+        async with names.transaction(read_only=True) as conn:
+            await conn.execute(COUNT)
+        left = weakref.ref(conn._conn)
+        del conn
+        assert left() is None
+    finally:
+        gc.enable()
