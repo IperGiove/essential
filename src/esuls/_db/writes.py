@@ -259,6 +259,15 @@ def _still_awaited(batch: list[_Queued]) -> list[_Queued]:
     return [item for item in batch if not item.fut.done()]
 
 
+def _in_time(batch: list[_Queued], now: float) -> list[_Queued]:
+    """Those still awaited, and those whose deadline has come fail: if the loop has stood
+    still, the lock may come before the timer that tells them."""
+    for item in batch:
+        if item.deadline <= now and not item.fut.done():
+            item.fut.set_exception(_locked_out())
+    return _still_awaited(batch)
+
+
 def _to_run_again(batch: list[_Queued], outcomes: list[_Outcome]) -> list[_Queued]:
     return [item for item, (_, error) in zip(batch, outcomes) if error is _UNDONE]
 
@@ -273,7 +282,7 @@ def _fail_group(batch: list[_Queued], error: Exception, now: float) -> None:
 
 async def _write_with_the_lock(lock: _WriteLock, group: _Group) -> None:
     file, loop = lock.file, asyncio.get_running_loop()
-    while batch := _still_awaited(group.items):
+    while batch := _in_time(group.items, loop.time()):
         try:
             # Until the first deadline: with the last, the oldest write waited up to
             # twice its 30 s.

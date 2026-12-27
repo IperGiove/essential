@@ -5,6 +5,7 @@ import contextvars
 import gc
 import sqlite3
 import threading
+import time
 from dataclasses import dataclass
 
 import pytest
@@ -96,6 +97,23 @@ async def test_a_wait_for_the_lock_fails_only_those_whose_time_has_come(rows):
     assert gone.fut.cancelled() and not a.fut.done()
     assert group.timer.when() == a.deadline
     group.stop_timer()
+
+
+async def test_a_loop_that_stood_still_does_not_write_what_has_waited_too_long(rows, monkeypatch):
+    """"After the 30 s it is `OperationalError`, and nothing has been written": the lock came
+    before the timer that says so."""
+    async with rows.transaction():
+        monkeypatch.setattr(db_cli, "_WRITE_LOCK_TIMEOUT", 0.02)
+        late = _save(rows, "late")
+        await asyncio.sleep(0)
+        monkeypatch.setattr(db_cli, "_WRITE_LOCK_TIMEOUT", 30.0)
+        in_time = _save(rows, "in time")
+        await asyncio.sleep(0)
+        time.sleep(0.05)
+    with pytest.raises(sa_exc.OperationalError, match="database is locked"):
+        await late
+    assert await in_time
+    assert [row.id for row in await rows.find()] == ["in time"]
 
 
 async def test_a_locked_file_fails_only_those_whose_time_has_come(rows):
