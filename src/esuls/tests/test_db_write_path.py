@@ -354,8 +354,8 @@ async def test_point_writes_raise_sqlalchemy_exceptions(db):
     with pytest.raises(sa_exc.IntegrityError):
         await db.update_fields("b", email="a@x")
 
-    # skip_errors still swallows DB errors, and only those.
-    assert await db.save(_Row(name="c", email="a@x")) is False
+    # skip_errors swallows DB errors, and only those.
+    assert await db.save(_Row(name="c", email="a@x"), skip_errors=True) is False
 
 
 async def test_a_value_its_type_rejects_is_a_statement_error(tmp_path):
@@ -367,7 +367,7 @@ async def test_a_value_its_type_rejects_is_a_statement_error(tmp_path):
     try:
         with pytest.raises(sa_exc.StatementError):
             await db.save(_Money(amount="not a number"), skip_errors=False)
-        assert await db.save(_Money(amount="not a number")) is False
+        assert await db.save(_Money(amount="not a number"), skip_errors=True) is False
         assert await db.count() == 0
     finally:
         await db.close()
@@ -641,7 +641,7 @@ async def test_a_failed_fsync_reaches_the_caller(tmp_path, fsyncs):
         with pytest.raises(sa_exc.OperationalError, match="fsync"):
             async with db.transaction() as conn:
                 await db.save(_Durable(v=2), skip_errors=False, conn=conn)
-        assert await db.save(_Durable(v=3)) is False         # skip_errors
+        assert await db.save(_Durable(v=3), skip_errors=True) is False
     finally:
         box["error"] = None
         await db.close()

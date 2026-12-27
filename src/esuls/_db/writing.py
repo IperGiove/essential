@@ -227,7 +227,7 @@ class _Writing(_Reading[SchemaType]):
     async def save(
         self,
         item: SchemaType,
-        skip_errors: bool | None = None,
+        skip_errors: bool = False,
         *,
         on_conflict: str | tuple[str, ...] | list[str] | None = None,
         max_retries: int = 3,
@@ -244,20 +244,16 @@ class _Writing(_Reading[SchemaType]):
         waiting; one that breaks a constraint fails alone. After 30 s:
         "database is locked".
 
-        `skip_errors=True`, the default without `conn=`, logs the errors of the
+        An error is raised, with and without `conn=`. `skip_errors=True` logs those of the
         database and returns False, and so for an object of another class. Other mistakes
-        of the caller (`ValueError`) are always raised.
+        of the caller (`ValueError`) are always raised; without `conn=`, those of preparing
+        the table too.
 
         `conn=`: write inside the caller's `transaction()`, also that of another
-        AsyncDB on the same file. Errors are then raised by default, so that the
-        block rolls back instead of committing without this write.
+        AsyncDB on the same file.
 
         `max_retries` is accepted for compatibility: the wait is bounded by time.
         """
-        if skip_errors is None:
-            skip_errors = conn is None
-        # Type check first — wrong type is a programming error path. When
-        # skip_errors=True we degrade to a warning + False; otherwise raise.
         if not isinstance(item, self.schema_class):
             if skip_errors:
                 logger.warning(

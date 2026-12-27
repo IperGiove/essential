@@ -680,7 +680,11 @@ async def test_a_wal_that_cannot_be_written_again_is_not_moved_into_the_file(
     db = await _save(path, 1, synchronous=synchronous)
     await db.checkpoint("TRUNCATE")
     disk.fails, before = 1000, path.read_bytes()
-    await db.save(_Row(name="2", n=2))
+    if synchronous == "FULL":
+        with pytest.raises(sa_exc.OperationalError, match="fsync"):
+            await db.save(_Row(name="2", n=2))
+    else:
+        await db.save(_Row(name="2", n=2))
     with contextlib.suppress(OSError):
         db_cli._fsync_wal(db._file.opened, False)
     for mode in "PASSIVE", "TRUNCATE":

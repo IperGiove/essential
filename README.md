@@ -75,7 +75,7 @@ class User(BaseModel):                          # id, created_at, updated_at
 async def main():
     async with AsyncDB("app.db", "users", User) as db:
         alice = User(name="Alice", email="alice@example.com", age=30)
-        await db.save(alice, on_conflict="email")       # False if it cannot, with a warning
+        await db.save(alice, on_conflict="email")       # replaces the row with that email
         print(await db.find(age__gte=18, order_by="-age", limit=10))
 
         async with db.transaction() as conn:            # all of it, or nothing

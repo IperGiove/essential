@@ -12,6 +12,7 @@ from decimal import Decimal as D
 from typing import Annotated, Dict, List, NewType, Optional
 
 import pytest
+import sqlalchemy.exc as sa_exc
 
 import esuls.db_cli as db_cli
 from esuls.db_cli import AsyncDB, IdModel, TimestampedModel
@@ -636,8 +637,9 @@ async def test_what_an_existing_table_lacks(tmp_path):
          "CREATE UNIQUE INDEX some ON t (a) WHERE a > 'm'")
     db = AsyncDB(path, "t", _U)
     assert await db.save(_U(a="1", b="1"), skip_errors=False)
-    assert not await db.save(_U(a="1", b="2"))
-    assert not await db.save(_U(a="2", b="1"))
+    for twice in "a", "b":
+        with pytest.raises(sa_exc.IntegrityError, match=f"UNIQUE constraint failed: t.{twice}"):
+            await db.save(_U(**{"a": "2", "b": "2", twice: "1"}))
     await db.close()
     _sql(path, "CREATE TABLE T2 (id TEXT, a TEXT)")
     db = AsyncDB(path, "t2", _U, strict_schema=True)

@@ -2,6 +2,7 @@
 Statements of docs/db.md that its examples do not show, in the order of the guide.
 
 Proved elsewhere:
+- `save` that raises for each kind of error, and what `skip_errors=True` does: test_db_save_errors.py;
 - one connection for all the AsyncDB of a file: test_db_files.py,
   test_every_asyncdb_of_a_file_meets_at_one_object;
 - a full disk is no error of one item for `save_each`: test_db_audit.py,
@@ -227,8 +228,9 @@ async def test_what_is_unique_of_a_decimal(path):
         assert await db.save(Price("3", Decimal("9.500"), "b"), on_conflict="amount")
         assert await db.count(amount=Decimal("9.5")) == 3
         cents = Decimal("0.01")
-        assert not await db.save(Price("4", Decimal("9.5").quantize(cents)))
-        assert not await db.save(Price("4", None, "a", Decimal("9.500").quantize(cents)))
+        for same in Price("4", Decimal("9.5").quantize(cents)), Price("4", None, "a", Decimal("9.500").quantize(cents)):
+            with pytest.raises(sa_exc.IntegrityError, match="UNIQUE"):
+                await db.save(same)
 
 
 async def test_the_other_table_of_a_foreign_key(path):
@@ -238,12 +240,13 @@ async def test_the_other_table_of_a_foreign_key(path):
     with contextlib.closing(sqlite3.connect(path)) as other:
         other.execute("CREATE TABLE rows (id TEXT PRIMARY KEY NOT NULL, n INTEGER, name TEXT, email TEXT)")
     async with AsyncDB(path, "children", Child) as children:
-        for call in (children.count, lambda: children.save(Child())):
+        for call in (children.count, lambda: children.save(Child(), skip_errors=True)):
             with pytest.raises(sa_exc.NoReferencedTableError):
                 await call()
         rows = AsyncDB(path, "rows", _Row)                      # made is enough
         assert await children.count() == 0
-        assert not await children.save(Child(parent="1"))
+        with pytest.raises(sa_exc.IntegrityError, match="FOREIGN KEY"):
+            await children.save(Child(parent="1"))
         await rows.save(_Row("1"))
         assert await children.save(Child(parent="1"))
 
@@ -382,9 +385,9 @@ async def test_what_a_type_refuses(path, type_, value, error):
             await db.save(Typed("1", value), skip_errors=False)
         if error is ValueError:
             with pytest.raises(ValueError):
-                await db.save(Typed("1", value))
+                await db.save(Typed("1", value), skip_errors=True)
         else:
-            assert await db.save(Typed("1", value)) is False
+            assert await db.save(Typed("1", value), skip_errors=True) is False
         assert await db.count() == 0
 
 
@@ -393,7 +396,7 @@ async def test_a_memoryview_is_a_type_error(path, type_):
     Typed = _of(type_)
     async with AsyncDB(path, "typed", Typed) as db:
         with pytest.raises(TypeError):
-            await db.save(Typed("1", memoryview(b"5")))
+            await db.save(Typed("1", memoryview(b"5")), skip_errors=True)
 
 
 @pytest.mark.parametrize("type_, value", [(str, 2**63), (int, 2**63), (int, -2**70)])
@@ -410,7 +413,8 @@ async def test_a_bool_takes_a_float_that_is_1_or_0(path):
     async with AsyncDB(path, "typed", Typed) as db:
         await db.save_batch([Typed("1", 1.0), Typed("2", 0.0)])
         assert [row.v for row in await db.find(order_by="id")] == [True, False]
-        assert await db.save(Typed("3", 1.5)) is False
+        with pytest.raises(sa_exc.StatementError):
+            await db.save(Typed("3", 1.5))
 
 
 VALUES = [Decimal("1.5"), [1], {"a": 1}, uuid.UUID(int=1), time(1), date(2026, 1, 1), datetime(2026, 1, 1), 2**70,
@@ -894,9 +898,9 @@ async def test_what_an_error_leaves(path, log):
         assert await db.save_batch([Parent("1", 1), Parent("2", 5)]) == 2
         await children.save(Child(parent="2"))
 
-        assert await db.save(Parent("3", 10)) is False
+        assert await db.save(Parent("3", 10), skip_errors=True) is False
         assert len(_logged(log, "WARNING")) == 1
-        for wrong in (db.save(Parent("3", 10), skip_errors=False), db.save_batch([Parent("3"), Parent("4", 10)]),
+        for wrong in (db.save(Parent("3", 10)), db.save_batch([Parent("3"), Parent("4", 10)]),
                       db.update_fields("1", n=10), db.update_many({"n": db.col("n") + 6}, id__neq=None),
                       db.delete("2"), db.delete_many(id__neq=None)):
             with pytest.raises(sa_exc.IntegrityError):
@@ -947,7 +951,8 @@ async def test_a_unique_of_the_constraints_is_no_on_conflict(path):
                          namespace={"__table_constraints__": ["UNIQUE (name)"]})
     async with AsyncDB(path, "tags", Tag) as db:
         await db.save(Tag("1", "a"))
-        assert not await db.save(Tag("2", "a"))
+        with pytest.raises(sa_exc.IntegrityError, match="UNIQUE"):
+            await db.save(Tag("2", "a"))
         with pytest.raises(ValueError, match="on_conflict"):
             await db.save(Tag("2", "a"), on_conflict="name")
 
@@ -1043,26 +1048,27 @@ async def test_the_kinds_of_errors(db):
 
 async def test_an_object_of_another_class(db):
     other = _Point()
-    assert await db.save(other) is False
+    assert await db.save(other, skip_errors=True) is False
     assert await db.save_each([other, _Row("1")]) == 1
     with pytest.raises(TypeError):
         await db.save_batch([_Row("2"), other])
     with pytest.raises(TypeError):
-        await db.save(other, skip_errors=False)
+        await db.save(other)
     assert await _ids(db) == ["1"]
 
 
 async def test_save_raises_if_the_table_cannot_be_prepared(tmp_path, path, monkeypatch):
+    """With `skip_errors=True` too."""
     with contextlib.closing(sqlite3.connect(path)) as other:
         other.execute("CREATE TABLE rows (id TEXT PRIMARY KEY, n TEXT, name TEXT, email TEXT)")
     async with AsyncDB(path, "rows", _Row, strict_schema=True) as db:
         with pytest.raises(RuntimeError, match="strict_schema"):
-            await db.save(_Row())
+            await db.save(_Row(), skip_errors=True)
 
     with monkeypatch.context() as patched, _locked(path):
         patched.setattr(db_cli, "_WRITE_LOCK_TIMEOUT", 0.1)
         async with AsyncDB(path, "new", _Row) as db:
-            for call in (db.save(_Row()), db.count()):          # a read too
+            for call in (db.save(_Row(), skip_errors=True), db.count()):        # a read too
                 with pytest.raises(sa_exc.OperationalError, match="database is locked"):
                     await call
 
@@ -1070,7 +1076,24 @@ async def test_save_raises_if_the_table_cannot_be_prepared(tmp_path, path, monke
     async with AsyncDB(path, "rows", _Row) as db:
         for _ in range(2):                                      # every time
             with pytest.raises(sa_exc.OperationalError, match="syntax error"):
-                await db.save(_Row())
+                await db.save(_Row(), skip_errors=True)
+
+
+async def test_a_table_that_cannot_be_prepared_in_a_block(db, path):
+    """There an error of the database is one like another."""
+    Child = make_dataclass("Child", [("parent", str | None, field(default=None, metadata={
+        "foreign_key": "nowhere.id"}))], bases=(IdModel,))
+    with contextlib.closing(sqlite3.connect(path)) as other:
+        other.execute("CREATE TABLE strict (id TEXT PRIMARY KEY, n TEXT, name TEXT, email TEXT)")
+    async with (AsyncDB(path, "children", Child) as children,
+                AsyncDB(path, "strict", _Row, strict_schema=True) as strict, db.transaction() as conn):
+        with pytest.raises(sa_exc.NoReferencedTableError):
+            await children.save(Child(), conn=conn)
+        assert await children.save(Child(), conn=conn, skip_errors=True) is False
+        with pytest.raises(RuntimeError, match="strict_schema"):
+            await strict.save(_Row(), conn=conn, skip_errors=True)
+        await db.save(_Row("1"), conn=conn)
+    assert await _ids(db) == ["1"]
 
 
 # ─── Transactions ────────────────────────────────────────────────────────
@@ -1316,7 +1339,7 @@ async def test_a_write_waits_for_another_program_so_long(db, path, monkeypatch, 
         assert await _ids(db) == ["0"]                          # a read does not wait
         with pytest.raises(sa_exc.OperationalError, match="database is locked"):
             await WRITES[name](db)
-        assert await db.save(_Row("w")) is False
+        assert await db.save(_Row("w"), skip_errors=True) is False
         with pytest.raises(sa_exc.OperationalError, match="database is locked"):
             await db.checkpoint()
     assert await db.fetch_all() == [_Row("0")]
@@ -1828,13 +1851,15 @@ async def test_a_new_index_or_unique(path, log):
     unique = ("n", int, field(default=0, metadata={"unique": True}))
     db, Row = await _changed(path, ([n], {}), ([unique], {}), [("1", 1), ("2", 2)])
     async with db:
-        assert not await db.save(Row("3", 1))
+        with pytest.raises(sa_exc.IntegrityError, match="UNIQUE"):
+            await db.save(Row("3", 1))
     db, Row = await _changed(path.with_name("b.db"), ([n], {}), ([unique], {}), [("1", 1), ("2", 1)])
     async with db:
         log.clear()
         assert await db.save(Row("3", 1))
         assert len(_logged(log, "ERROR")) == 1
-        assert not await db.save(Row("4", 9), on_conflict="n")
+        with pytest.raises(sa_exc.OperationalError, match="ON CONFLICT"):
+            await db.save(Row("4", 9), on_conflict="n")
     async with AsyncDB(path.with_name("b.db"), "t", Row, strict_schema=True) as db:
         with pytest.raises(RuntimeError, match="strict_schema"):
             await db.count()
@@ -1852,7 +1877,7 @@ async def test_a_new_check(path, log, monkeypatch, version):
     db, Row = await _changed(path, (n, {}), (n, check), [("1", 1)])
     async with db:
         log.clear()
-        assert await db.save(Row("2", 0)) is not added
+        assert await db.save(Row("2", 0), skip_errors=True) is not added
         assert [line for line in _logged(log, "WARNING") if "not enforced" in line] != [] or added
     db, Row = await _changed(path.with_name("b.db"), (n, {}), (n, check), [("1", 0)])
     async with db:
@@ -1945,8 +1970,10 @@ async def test_what_is_removed_from_the_class_stays_in_silence(path, log):
     async with db:
         log.clear()
         assert await db.count() == 1 and log == []
-        assert not await db.save(Row("2", 1)) and not await db.save(Row("3", 10))
-        assert not await db.save(Row("4", 4, 1, 1)) and await db.save(Row("5", 5, 1, 2))
+        for refused, by in (Row("2", 1), "UNIQUE"), (Row("3", 10), "CHECK"), (Row("4", 4, 1, 1), "UNIQUE"):
+            with pytest.raises(sa_exc.IntegrityError, match=by):
+                await db.save(refused)
+        assert await db.save(Row("5", 5, 1, 2))
 
 
 async def test_strict_schema_and_a_new_field_without_a_default(path):

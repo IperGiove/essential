@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 import pytest
+import sqlalchemy.exc as sa_exc
 from sqlalchemy import text
 
 import esuls.db_cli as db_cli
@@ -457,7 +458,8 @@ async def test_a_failed_fsync_is_remembered_until_the_wal_is_emptied(tmp_path):
     try:
         await db.close()
         assert file.fsync_failed is not None
-        assert not await db.save(_Row(id="c"))
+        with pytest.raises(sa_exc.StatementError, match="Input/output error"):
+            await db.save(_Row(id="c"))
         reader.close()
         await db.close()
         assert file.fsync_failed is None

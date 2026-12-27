@@ -94,6 +94,7 @@ import enum
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
+from sqlalchemy.exc import IntegrityError
 from esuls import AsyncDB, BaseModel, IntIdModel
 
 class State(enum.Enum):
@@ -125,12 +126,17 @@ async def main():
     row = await work.find_one(user_id=alice.id)
     assert (row.id, row.hours, row.state, row.tags) == (1, Decimal("7.50"), State.OPEN, ["night"])
 
-    assert not await work.save(Work(user_id="nobody"))                            # foreign key
-    assert not await work.save(Work(user_id=alice.id, day=date(2026, 1, 2)))      # not unique
-    assert not await work.save(Work(hours=Decimal(0)))                            # the CHECK
+    for wrong in (Work(user_id="nobody"),                               # the foreign key
+                  Work(user_id=alice.id, day=date(2026, 1, 2)),         # not unique
+                  Work(hours=Decimal(0))):                              # the CHECK
+        try:
+            await work.save(wrong)
+        except IntegrityError as error:
+            print(error)
+    assert await work.count() == 1                                      # none of the three
 
     await users.delete(alice.id)
-    assert await work.count() == 0                                                # CASCADE
+    assert await work.count() == 0                                      # CASCADE
     await work.close()
     await users.close()
 
@@ -381,7 +387,7 @@ calls, `for x in items: await db.save(x)`, lets the other tasks run every 10 ms 
 
 | Method | Gives | An error of the database |
 |---|---|---|
-| `save(item, skip_errors=None, *, on_conflict=None, max_retries=3, conn=None)` | `True`, saved | **`False`, and a warning in the log.** With `skip_errors=False`, or with `conn=`, it raises |
+| `save(item, skip_errors=False, *, on_conflict=None, max_retries=3, conn=None)` | `True`, saved | Raises. With `skip_errors=True` it gives `False`, and a warning in the log |
 | `save_batch(items, *, on_conflict=None, max_retries=3, conn=None, **deprecated_kwargs)` | How many | Raises, and saves none |
 | `save_each(items, *, on_conflict=None, max_retries=3, conn=None)` | How many it saved | Skips that item, with a warning, and saves the others. What is not of one item, a locked file or a full disk, raises |
 | `update_fields(record_id, /, *, max_retries=…, conn=…, **values)` | Whether the row is there | Raises |
@@ -428,11 +434,11 @@ async def main():
 
         # Same email, another id
         again = User(email="alice@example.com", name="Alice B.")
-        assert await db.save(again) is False
         try:
-            await db.save(again, skip_errors=False)
+            await db.save(again)
         except IntegrityError as error:
             assert "UNIQUE constraint failed: users.email" in str(error)
+        assert await db.save(again, skip_errors=True) is False
         assert await db.save(again, on_conflict="email")
         row = await db.find_one(email="alice@example.com")
         assert (row.id, row.name, row.visits) == (first.id, "Alice B.", 0)
@@ -462,16 +468,17 @@ They are those of `sqlalchemy.exc`:
 | `OperationalError` | `database is locked`: the wait [was too long](#how-long-a-call-can-wait). A full disk. SQL that is wrong |
 | `StatementError` | A value that its column [cannot store](#types). The two above are ones too, and the `ProgrammingError` of a `Decimal` or a list in a `str` or an `int` field. An `int` beyond 64 bits in those fields is the `OverflowError` of Python in `save_batch` and `update_many`, and in a filter on them |
 
-What `save` does not turn into `False`:
+An object of another class is a `TypeError` in `save` and `save_batch`; `save_each` skips it.
+
+`save(item, skip_errors=True)` gives `False` for all of these, with a warning in the log. It still
+raises for:
 
 - a mistake in the call: a name that is not there, an `on_conflict` that is not unique,
-  a value that the `Enum` or the `UUID` does not take (`ValueError`);
+  a value that the `Enum` or the `UUID` does not take (`ValueError`), a `memoryview` (`TypeError`);
 - a `save` without `conn=` inside a [block](#transactions) on the same file (`RuntimeError`);
 - a table that cannot be prepared at its first use: a migration that fails,
-  `strict_schema`, a file locked for too long.
-
-An object of another class is one it does: `save` gives `False`, `save_each` skips it,
-`save_batch` raises `TypeError`.
+  `strict_schema`, a file locked for too long, a [foreign key](#declaring-a-table) to a table without
+  its `AsyncDB`. With `conn=` that foreign key too gives `False`.
 
 ## Transactions
 
@@ -522,9 +529,9 @@ asyncio.run(main())
 
 In the block:
 
-- `save(conn=conn)` raises on an error. With `skip_errors=True` it gives `False` and the
-  block goes on, without that row. An exception of any write that you catch inside the
-  block leaves the others in place, `save_batch` undoes itself only. But a full disk undoes the
+- An exception of a write that you catch inside the block leaves the others in place;
+  `save_batch` undoes itself only. `save` with `skip_errors=True` gives `False` in place of the
+  exception, and the block goes on without that row. But a full disk undoes the
   whole block, and what follows raises (`save` with `skip_errors=True` gives `False`), its end too.
 - `find` and the other reads do not see what the block has written: they take no `conn=`.
   `conn.execute()` sees it. Of a table whose first use is in the block they do see it.
@@ -584,7 +591,7 @@ class Hit(IntIdModel):
 hits = AsyncDB("app.db", "hits", Hit)
 
 async def record(page):
-    await asyncio.gather(*[hits.save(Hit(page=page), skip_errors=False) for _ in range(100)])
+    await asyncio.gather(*[hits.save(Hit(page=page)) for _ in range(100)])
 
 threads = [threading.Thread(target=lambda page=page: asyncio.run(record(page))) for page in "abc"]
 for thread in threads:
@@ -612,8 +619,8 @@ asyncio.run(hits.close())
 | | Those in progress of the other event loops | 30 s, then a warning: the file is still open |
 
 After the 30 s it is `OperationalError`, `database is locked`, and nothing has been written.
-`save` gives `False`, but at the first use of its table it raises too. The event loop is free
-meanwhile. For a shorter limit use `asyncio.timeout()`.
+`save` with `skip_errors=True` gives `False`, but at the first use of its table it raises too. The
+event loop is free meanwhile. For a shorter limit use `asyncio.timeout()`.
 
 ## What a cancellation, a crash or a power cut leaves
 
@@ -641,8 +648,9 @@ its fsync at the end of the block; if that raises, with a later write.
 `synchronous` belongs to the file: give the same to all its `AsyncDB`, or to the first and
 leave it out in the others. Two different values raise `ValueError`.
 
-If an fsync fails, with `"FULL"` the writes that waited for it raise, or `save` gives `False`, and
-so do all the later ones until the file is closed and opened again. They may be in the file.
+If an fsync fails, with `"FULL"` the writes that waited for it raise, and so do all the later ones
+until the file is closed and opened again; `save` with `skip_errors=True` gives `False`. They may be
+in the file.
 
 ## Files, `close()` and checkpoints
 
@@ -702,7 +710,7 @@ rebuilding the table is done; most of the rest is a warning in the log, and ever
 | In the dataclass | In the table |
 |---|---|
 | A new field | The column is added. The rows there get the default when it is a value, or a `default_factory` that is `list`, `dict`, `set`, `frozenset` or `tuple`; `None` when it is another function or a `float` infinity, there is none, or the field is `unique`. A `foreign_key` on it is a warning: it is not enforced |
-| A new index, `unique` or `__unique_together__` | Made. But a unique one not if there are duplicates: an error in the log, and `save` with that `on_conflict` gives `False`. Take them away and start again |
+| A new index, `unique` or `__unique_together__` | Made. But a unique one not if there are duplicates: an error in the log, and `save` with that `on_conflict` raises `OperationalError`. Take them away and start again |
 | A new CHECK | Added, if no row breaks it and SQLite is 3.53 or later (`sqlite3.sqlite_version`): otherwise a warning, and it is not enforced |
 | A field removed | The column stays, with a warning. If it is NOT NULL without a default every `save` fails, also of a row that is there; `update_fields` works |
 | A field renamed | It is one removed and one new, without the values. If only capitals change it is the same column |
@@ -760,7 +768,7 @@ asyncio.run(main())
 
 - They run at the first use of the file, before the table is compared, each once, all in one
   transaction: if one fails nothing of any is left, and every call on the file raises its
-  error, `save` too. One added while the file is in use waits for the next first use of a table,
+  error. One added while the file is in use waits for the next first use of a table,
   outside a `transaction()`; the tables in use go on without it, also if it fails.
 - A new file starts from the dataclasses: it takes them all as done, and runs none.
 - A migration may not commit, roll back or begin a transaction. Foreign keys are off while it
@@ -798,7 +806,7 @@ The methods that are not in the tables of [Reading](#reading) and [Writing](#wri
 | `group_by`, `count`, `count_distinct`, `sum`, `avg`, `min`, `max`, `having` | `aggregate` | See [Sums and groups](#sums-and-groups) |
 | `item`, `items` | `save`; `save_batch`, `save_each` | An object of the dataclass; any iterable of them |
 | `on_conflict` | `save`, `save_batch`, `save_each` | The unique column, or tuple of them, that says which row to replace. By default the primary key, if it is one column |
-| `skip_errors` | `save` | `True`: an [error](#errors) gives `False`. `False`: it raises. By default `True` without `conn=`, `False` with it |
+| `skip_errors` | `save` | `False`: an [error](#errors) raises. `True`: it gives `False`, and a warning in the log |
 | `conn` | Writing | The connection of the `transaction()` to write in |
 | `values` | `update_fields`, by name; `update_many`, a dict | The columns to change. Not an `updated_at` that is a `datetime` in `update_fields`: it is always now |
 | `max_retries` | Writing | For old callers. The wait has [its limits](#how-long-a-call-can-wait) whatever you give |
@@ -853,13 +861,35 @@ either: a set or a tuple comes back as a list, a `Decimal | float` as text.
 
 ## Upgrading
 
+### From 0.34.2
+
+| Before | Now | For the old behaviour |
+|---|---|---|
+| `save(item)`, on an error of the database or for an object of another class: a warning in the log, and `False` | It raises the [error](#errors), as `save(item, conn=conn)` did already | `save(item, skip_errors=True)` |
+
+Look at each `save` of your program that has neither `conn=` nor `skip_errors=`:
+
+- **Nothing looks at what it gives.** Where it failed, what you saved was lost and only the log said so.
+  Now it raises. The log of the old version says what was lost: search it for
+  `save(): DB error (skipped)` and `save(): expected`.
+- **`if not await db.save(x)`**, or a count of the `True`: an error does not get there any more. Catch
+  it, or write `skip_errors=True`.
+- **A loop that went on after a bad row** ends there, and a `gather` raises the first error. Use
+  `save_each`, or `skip_errors=True`.
+- **A duplicate you expect**: with `skip_errors=True` the row in the file stays as it is, as before.
+  With `on_conflict="email"` the new one replaces it.
+- **A task that nobody awaits**, `asyncio.create_task(db.save(x))`: the error comes as `Task exception was
+  never retrieved`, in the log of `asyncio`.
+
 ### From 0.34.0 or 0.34.1
+
+Those above, and these.
 
 | Before | Now | For the old behaviour |
 |---|---|---|
 | A field declared `bool`, `int` or `float` whose column in the file is TEXT (it was a `str`, or an alias up to 0.28) came back as text; a `bool` always `True` | It is what the class declares, also in filters and order. The `true` and `false` in a `bool` have become 1 and 0 in the file, once and for all | Declare it `str`: they stay `"1"` and `"0"` |
 | On a table with a column named `conn`, `conn=None` was left out: `delete_many(conn=None, n=1)` deleted every row with `n=1`, `update_fields(id, conn=None)` changed nothing | A filter, or a value, as the others | Leave it out |
-| A `datetime` or a `date` in a `time` field, and a `time` in a `datetime` field, were saved, and every read of the table raised `ValueError`. In a filter, `clock__lt=datetime(…)`, they were compared as text | StatementError, in a filter too; `save` logs it and gives False. A row already there still raises: `update_fields(id, …)` or `delete(id)` | Nothing |
+| A `datetime` or a `date` in a `time` field, and a `time` in a `datetime` field, were saved, and every read of the table raised `ValueError`. In a filter, `clock__lt=datetime(…)`, they were compared as text | StatementError, in a filter too. A row already there still raises: `update_fields(id, …)` or `delete(id)` | Nothing |
 | `on_conflict` with two columns each unique by itself, or with half of a primary key of two: `save` gave False and `save_each` 0, with warnings in the log; `save_batch` raised OperationalError | `ValueError` | Nothing |
 | `update_fields(id, n=db.col("n") + 1, updated_at=…)` kept the `updated_at` given; without an expression it never did | It is always now | `update_many({…}, id=id)` |
 | In the SQL of a block, `COMMIT`, `END` or `ROLLBACK` after a `;` or a U+FEFF, and `ROLLBACK TRANSACTION TO$`, were run: the block was saved, or undone, and then raised | `InvalidRequestError`, as without the `;`, and the block goes on. In a migration, `BEGIN` too, `RuntimeError`: it was `DatabaseError` | `conn.commit()`, `conn.rollback()` |

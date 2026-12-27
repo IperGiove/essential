@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Breaks programs: `AsyncDB.save()` raises on an error
+
+`save(item)`, without `conn=`, logged a warning and gave False on an error of the database (a
+UNIQUE, a CHECK, a foreign key, a value that the column cannot hold, `database is locked`) and for
+an object of another class. An `await db.save(x)` whose result nobody looked at lost the data in
+silence, where `save_batch`, `update_*`, `delete*` and `save(conn=)` raised. Now it raises too:
+`skip_errors` is False by default, with and without `conn=`. `skip_errors=True` does all that the
+old default did. What to look for in a program:
+[From 0.34.2](https://github.com/IperGiove/essential/blob/main/docs/db.md#from-0342).
+
 ## 0.34.2 — 2026-12-27
 
 ### A plain `bool`, `int` or `float` in a TEXT column

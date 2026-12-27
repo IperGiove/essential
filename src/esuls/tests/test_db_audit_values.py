@@ -351,7 +351,9 @@ async def test_b4_both_writes_or_neither(tmp_path):
         await company.save(_Company(name="ACME"), conn=conn)
         assert await cache.save(_Vat(vat="IT1"), conn=conn, skip_errors=True) is False
     assert await company.count() == 1
-    assert await cache.save(_Vat(vat="IT1")) is False                # outside: as before
+    with pytest.raises(sa_exc.IntegrityError):                       # outside: the same
+        await cache.save(_Vat(vat="IT1"))
+    assert await cache.save(_Vat(vat="IT1"), skip_errors=True) is False
     await company.close()
     await cache.close()
 

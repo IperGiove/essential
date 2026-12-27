@@ -11,6 +11,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
+import pytest
+import sqlalchemy.exc as sa_exc
+
 from esuls.db_cli import AsyncDB, IdModel
 
 
@@ -57,16 +60,15 @@ async def test_declared_indexes_are_created_on_an_existing_table(temp_db: Path):
 
 
 async def test_unique_is_actually_enforced_after_the_retrofit(temp_db: Path):
-    """The point of the whole change: the declaration must bind. `save()`
-    swallows the IntegrityError and skips the row (its documented behaviour), so
-    enforcement is observed by the duplicate NOT landing — before this fix it
-    was inserted happily."""
+    """The point of the whole change: the declaration must bind. Before this fix the
+    duplicate was inserted happily."""
     await _make_v1(temp_db, rows=[("a", "x@y.z")])
 
     db = AsyncDB(temp_db, "t", Indexed)
     await db.get_by_id("a")
     try:
-        await db.save(Indexed(id="b", email="x@y.z"))
+        with pytest.raises(sa_exc.IntegrityError, match="UNIQUE"):
+            await db.save(Indexed(id="b", email="x@y.z"))
         assert await db.get_by_id("b") is None
         assert len(await db.find(email="x@y.z")) == 1
     finally:
@@ -132,7 +134,8 @@ async def test_unique_together_is_retrofitted_onto_an_existing_table(temp_db: Pa
     db2 = AsyncDB(temp_db, "t", PairUnique)
     await db2.get_by_id("x")  # must not raise
     try:
-        assert await db2.save(PairUnique(id="y", a="same", b="same")) is False
+        with pytest.raises(sa_exc.IntegrityError, match="UNIQUE"):
+            await db2.save(PairUnique(id="y", a="same", b="same"))
         assert await db2.save(PairUnique(id="z", a="same", b="other"))
         assert sorted(r.id for r in await db2.find()) == ["x", "z"]
     finally:

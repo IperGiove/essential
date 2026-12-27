@@ -366,7 +366,7 @@ async def _use(path, checks, *rows, strict=False):
     try:
         await db.count()
         for row in rows:
-            out.append(await db.save(_Checked(**row)))
+            out.append(await db.save(_Checked(**row), skip_errors=True))
     finally:
         await db.close()
     return out

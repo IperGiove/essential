@@ -2,13 +2,14 @@
 "Upgrading" of docs/db.md: what each row says there is now, and that what its last column
 says gives the old behaviour does.
 
-What there was before has been seen by running it on the old source: the rows of "From
-0.34.0" on 0.34.0; those of "From 0.32" on 0.32.0, and the wait without end of two
+What there was before has been seen by running it on the old source: "From 0.34.2" on
+0.34.2; the rows of "From 0.34.0" on 0.34.0; those of "From 0.32" on 0.32.0, and the wait without end of two
 transactions and the 30 s of `checkpoint("TRUNCATE")` on 0.28.4 too; those of "From 0.28"
 on 0.28.4, and the CHECK, the UUID, the primary key and the rows a block adds on 0.30.0
 too.
 
 Rows proved elsewhere:
+- `save` that raises, and `skip_errors=True`: test_db_save_errors.py;
 - a `bool`, an `int` and a `float` in a TEXT column: test_db_after_split.py,
   test_a_plain_bool_in_a_text_column_reads_as_it_was_saved and
   test_plain_numbers_in_a_text_column_are_numbers;
@@ -39,6 +40,7 @@ Rows proved elsewhere:
 import asyncio
 import contextlib
 import enum
+import gc
 import importlib.metadata
 import re
 import sqlite3
@@ -51,6 +53,7 @@ from typing import NewType
 from unittest import mock
 
 import pytest
+import sqlalchemy.exc as sa_exc
 from loguru import logger
 from sqlalchemy import text
 
@@ -80,6 +83,32 @@ def _column(path, name):
 async def _all(path, Row, name, **options):
     async with AsyncDB(path, "t", Row, **options) as db:
         return [getattr(row, name) for row in await db.find(order_by="id")]
+
+
+# ─── From 0.34.2 ─────────────────────────────────────────────────────────
+
+async def test_where_save_gave_false(path, caplog):
+    Row = _class(("email", str, field(default="", metadata={"unique": True})), ("n", int, 0))
+    old, twice = Row("1", "a", 1), Row("2", "a", 2)
+    async with AsyncDB(path, "t", Row) as db:
+        await db.save(old)
+        # A loop that goes on, and a gather.
+        assert await db.save_each([Row("3", "b"), twice, Row("4", "c")]) == 2
+        with pytest.raises(sa_exc.IntegrityError):
+            await asyncio.gather(db.save(Row("5", "d")), db.save(twice))
+        # A duplicate.
+        assert await db.save(twice, skip_errors=True) is False
+        assert await db.find(email="a") == [old]
+        assert await db.save(twice, on_conflict="email")
+        assert await db.find(email="a") == [Row("1", "a", 2)]
+        # A task that nobody awaits.
+        task = asyncio.create_task(db.save(twice), name="nobody awaits it")
+        await asyncio.wait([task])
+        del task
+        gc.collect()
+    said, = [record for record in caplog.records if "nobody awaits it" in record.message]
+    assert said.name == "asyncio" and said.message.startswith("Task exception was never retrieved")
+    assert isinstance(said.exc_info[1], sa_exc.IntegrityError)
 
 
 # ─── From 0.34.0 ─────────────────────────────────────────────────────────
@@ -113,7 +142,7 @@ async def test_where_the_log_lines_come_from(path):
     sinks = [logger.add(kept.append, filter=name, level="WARNING") for name, kept in lines.items()]
     async with AsyncDB(path, "t", Row) as db:
         await db.save(Row("1", 1))
-        assert await db.save(Row("2", 1)) is False
+        assert await db.save(Row("2", 1), skip_errors=True) is False
     for sink in sinks:
         logger.remove(sink)
     assert lines["esuls.db_cli"] == [] and len(lines["esuls"]) == 1
@@ -204,7 +233,7 @@ async def test_a_check_added_to_the_class(path, tmp_path):
     for file, Row, saved in ((path, checked, ignored), (tmp_path / "b.db", plain, True)):
         await _all(file, plain, "n")
         async with AsyncDB(file, "t", Row) as db:
-            assert await db.save(Row("1", 0)) is saved
+            assert await db.save(Row("1", 0), skip_errors=True) is saved
 
 
 async def test_text_that_is_not_a_uuid(path):

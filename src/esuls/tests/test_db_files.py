@@ -4,6 +4,8 @@ import gc
 import threading
 from dataclasses import dataclass
 
+import pytest
+import sqlalchemy.exc as sa_exc
 from sqlalchemy import text
 
 import esuls.db_cli as db_cli
@@ -79,7 +81,8 @@ async def test_a_file_to_distrust_is_remembered_without_an_asyncdb(tmp_path):
     del db
     gc.collect()
     again = AsyncDB(path, "rows", _Row)
-    assert not await again.save(_Row(id="1"))
+    with pytest.raises(sa_exc.StatementError, match="Input/output error"):
+        await again.save(_Row(id="1"))
     await again.close()                                 # empties the WAL
     assert await again.save(_Row(id="1"), skip_errors=False)
     await again.close()
