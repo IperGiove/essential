@@ -134,6 +134,42 @@ async def test_the_dates_of_the_header(server, waits, form):
     assert 30 < waits[0] <= 60
 
 
+@pytest.mark.parametrize("client", [make_request, make_request_cffi])
+@pytest.mark.parametrize("ahead", [3600, -3600, 0])
+async def test_a_server_with_another_clock(server, waits, client, ahead):
+    """The date is of its clock, and so is the one in `Date`."""
+    now = time.time() + ahead
+    lines = [f"Retry-After: {formatdate(now + 5, usegmt=True)}", f"Date: {formatdate(now, usegmt=True)}"]
+    server.reply = lambda _: ([429, 200][len(server.requests) - 1], lines, b"{}")
+    assert (await client(server.url)).status_code == 200
+    assert waits == [5]
+
+
+@pytest.mark.parametrize("date", ["", "now", "0", "Wed, 41 Oct 2065 07:28:00 GMT"])
+async def test_a_server_with_a_clock_that_is_not_valid(server, waits, date):
+    lines = [f"Retry-After: {formatdate(time.time() + 60, usegmt=True)}", f"Date: {date}"]
+    server.reply = lambda _: ([429, 200][len(server.requests) - 1], lines, b"{}")
+    assert (await make_request(server.url)).status_code == 200
+    assert 30 < waits[0] <= 60
+
+
+@pytest.mark.parametrize("header", ["Retry-After", "Date"])
+async def test_a_date_too_large_for_python(server, waits, monkeypatch, header):
+    """Python 3.14.0 lets this error out; 3.14.7 makes it a `ValueError`."""
+    large, parse = "Wed, 21 Oct 99999999999999999999 07:28:00 GMT", _retry.parsedate_to_datetime
+
+    def old(value):
+        if value == large:
+            raise OverflowError("Python int too large to convert to C int")
+        return parse(value)
+
+    monkeypatch.setattr(_retry, "parsedate_to_datetime", old)
+    dates = {"Retry-After": formatdate(time.time() + 60, usegmt=True), "Date": formatdate(usegmt=True), header: large}
+    server.reply = lambda _: ([429, 200][len(server.requests) - 1], [f"{k}: {v}" for k, v in dates.items()], b"{}")
+    assert (await make_request(server.url)).status_code == 200
+    assert waits == [2] if header == "Retry-After" else 30 < waits[0] <= 60
+
+
 async def test_the_wait_is_not_shorter_than_asked(server):
     """For real: the jitter only adds to it."""
     server.reply = lambda _: ([429, 200][len(server.requests) - 1], ["Retry-After: 1"], b"{}")

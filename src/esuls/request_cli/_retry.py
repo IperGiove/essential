@@ -59,19 +59,26 @@ def _apply_jitter(delay: float, jitter: float) -> float:
     return delay + random.uniform(0, delay * jitter)
 
 
+def _seconds(date: str) -> Optional[float]:
+    """The time of a date of HTTP; None if it is not valid."""
+    try:
+        parsed = parsedate_to_datetime(date)
+    except (ValueError, OverflowError):
+        return None
+    return parsed.replace(tzinfo=parsed.tzinfo or timezone.utc).timestamp()
+
+
 def _retry_after(response: Response) -> float:
     """The seconds the server asks to wait, with a number or a date; 0 if it does
-    not, or if that is not valid or is past."""
+    not, or if that is not valid or is past. The date is of its clock, that can be
+    far from ours: the time there is in `Date`."""
     value = response.headers.get("retry-after", "")
     try:
-        seconds = float(value)
+        wait = float(value)
     except ValueError:
-        try:
-            date = parsedate_to_datetime(value)
-            seconds = date.replace(tzinfo=date.tzinfo or timezone.utc).timestamp() - time.time()
-        except ValueError:
-            return 0
-    return seconds if 0 < seconds < math.inf else 0
+        until, now = _seconds(value), _seconds(response.headers.get("date", ""))
+        wait = 0 if until is None else until - (time.time() if now is None else now)
+    return wait if 0 < wait < math.inf else 0
 
 
 async def _pause(owner: _Owner, seconds: float) -> None:
