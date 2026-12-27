@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+What to look for in a program:
+[From 0.35.0](https://github.com/IperGiove/essential/blob/main/docs/db.md#from-0350).
+
 ### Wrong values: a write that went in before one called earlier
 
 A `save`, a `delete` or an `update_fields` that found the file busy joined the ones that waited, and
@@ -24,6 +27,28 @@ A write now lets the other tasks run after it, no longer before. So a `save`, a 
 or an `update_many` or `delete_many` of one row, that is cancelled there, as when an `asyncio.timeout()`
 ends a loop of them, is in the file although it raises `CancelledError`.
 
+### With `strict_schema=True` a program may not start: what is no longer in the class is told
+
+An index, a `unique`, a `__unique_together__` or a CHECK taken out of the class stays in the table,
+where the last three go on refusing rows, and nothing said so. Now the first use of the table logs a
+warning for each, that names it and says how to drop it in a migration, and with
+`strict_schema=True` it raises RuntimeError, as for the other differences. Declare it, or drop it.
+
+A UNIQUE or a CHECK of a table made by hand is told too, as a foreign key and a NOT NULL already
+were: it is enforced, nothing in the file says who wrote it, and the class can declare it. An index
+of your own is not: one named in a file of `migrations`, or that has not a name of esuls's,
+`idx_<table>_<column>`, `idx_…_unique`, `uq_…`.
+
+Each class is compared by itself: with two on one table, what only the first declares is told for the
+second, which with `strict_schema=True` raises. Declare it in both, or give `strict_schema=True` to the
+first only.
+
+A class that has not changed gives no new line on a table made by any version from 0.4.0 on, but for
+one case: a CHECK given as text with a `:word` in it, as `CHECK (tag <> ':x')`; not with a letter, a
+digit, a `_` or a `:` before it, nor a `:` after. From 0.26.0 to 0.30.0 the table got
+`CHECK (tag <> 'NULL')` in its place, which since refuses that word, and is told now. For a `\:x` it got
+`':x'`: take the `\` out of the class.
+
 ### A loop of calls that all fail lets the other tasks run
 
 Every 10 ms or so, as one of calls that succeed. Not so before with an object of another class, a value that is
@@ -32,8 +57,28 @@ bad rows with `skip_errors=True` held the program to its end, and no `asyncio.ti
 A cancellation that comes there takes the place of the error, or of the False; with `conn=` the call tells
 its own, and the cancellation comes at the next write, at the end of the block or where the task waits.
 
-What has no order, and what changes for a program:
-[From 0.35.0](https://github.com/IperGiove/essential/blob/main/docs/db.md#from-0350).
+### Fixed
+
+- **A False that read back True, and numbers compared as text, when two classes take turns on a
+  table** that has a `bool`, an `int` or a `float` in a TEXT column: an `AsyncDB` of class A, one of
+  B, then one of A again, as in a program that makes one for each request. The last did not know that
+  the column is TEXT: `delete_many(n__gt=9)` compared text. Each class has now one description of the
+  table for as long as the program runs, and the table is not checked again when they take turns, nor
+  described: such a request takes as long as with one class, 0.25 ms against 0.53 with 5 columns, 0.52
+  against 1.6 with 40.
+- **`synchronous="FULL"`: what `conn.commit()` saved in a block that then raised could be lost in a
+  power cut**: it had no fsync until a later write of the file. Now a block has ended when what it
+  saved is on the disk, however it ends: a cancellation too goes on after that fsync. If the fsync
+  fails, the exception of the block is still the one that is raised, with a note that says so, and
+  there is an error in the log.
+- **A `transaction(read_only=True)` block could read two moments of the file.** It accepted
+  `conn.commit()`, `conn.rollback()` and a `COMMIT`, an `END` or a `ROLLBACK` in SQL, and the next
+  read saw what was written since. They raise InvalidRequestError now, as in the other blocks for
+  those in SQL, and the block goes on with what it was reading. After a `with conn.begin():`, whose
+  end is one of them, the next read raises it. The time of a block goes from 12 to 31 µs with
+  nothing in it, from about 65 to 85 with one SELECT, and 3 µs more for each other statement.
+- A table made by hand could not be used, OperationalError, if one of its indexes had a `"` in its
+  name.
 
 ## 0.35.0 — 2026-12-27
 

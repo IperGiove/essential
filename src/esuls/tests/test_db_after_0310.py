@@ -396,9 +396,9 @@ async def test_a_check_declared_later(tmp_path, logs):
 def test_the_checks_of_a_table():
     ddl = """CREATE TABLE "check" (id TEXT, n INT CHECK(n>0), s TEXT DEFAULT 'check (x)', -- check (y)
         CONSTRAINT c CHECK ((s IN ('a','B') AND length("S") > 1)), CHECK (n <> ')' /* ) */))"""
-    assert db_cli._checks_in(ddl) == [
-        db_cli._sql_tokens("N > 0"), db_cli._sql_tokens("s in ('a', 'B') and length(s) > 1"),
-        db_cli._sql_tokens("n <> ')'")]
+    assert db_cli._checks_in(ddl) == {
+        db_cli._sql_tokens("N > 0"): "", db_cli._sql_tokens("s in ('a', 'B') and length(s) > 1"): "c",
+        db_cli._sql_tokens("n <> ')'"): ""}
     assert db_cli._sql_tokens("(a) or (b)") == ("(", "a", ")", "or", "(", "b", ")")
     assert db_cli._sql_tokens("s = 'a'") != db_cli._sql_tokens("s = 'A'")
 

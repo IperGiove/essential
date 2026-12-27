@@ -50,6 +50,23 @@ class _AwaitableConn:
         return getattr(self._conn, name)
 
 
+_ONE_MOMENT = (
+    "a transaction(read_only=True) block reads the file as it was at its first read, until "
+    "it ends; to read what was written since, open another block")
+
+
+class _SnapshotConn(_AwaitableConn):
+    """Of a `transaction(read_only=True)` block, which nothing ends before its end."""
+
+    __slots__ = ()
+
+    def commit(self) -> NoReturn:
+        raise sa_exc.InvalidRequestError(f"conn.commit(): {_ONE_MOMENT}")
+
+    def rollback(self) -> NoReturn:
+        raise sa_exc.InvalidRequestError(f"conn.rollback(): {_ONE_MOMENT}")
+
+
 def _read_at_once(result: CursorResult[Any]) -> CursorResult[Any]:
     """Where one may write, the rows of a statement are those of when it ran, as with
     SQLAlchemy's AsyncConnection: read little by little, a loop over a SELECT that updated
@@ -153,6 +170,7 @@ class _TransactionConn(_AwaitableConn):
         self.writer = writer
         self.sqlite = dbapi
         self._changes_before = dbapi.total_changes
+        dbapi.undone = False
         self._thread = thread           # free: the block holds the write lock
         # None once SQLAlchemy has taken over, or the transaction is over: a
         # late `save(conn=)` must not land in somebody else's.
@@ -183,6 +201,13 @@ class _TransactionConn(_AwaitableConn):
     def changes(self) -> int:
         """The rows the block has written."""
         return _changes(self.sqlite) - self._changes_before
+
+    @property
+    def saved_early(self) -> bool:
+        """By the caller, with `conn.commit()`."""
+        trans = self._trans
+        return (trans is not None and not trans.is_active and not self.sqlite.undone
+                and not _in_transaction(self.sqlite))       # SQLite refused it
 
     async def end(self) -> None:
         """Before the COMMIT: over for the tasks the block started too, which during a

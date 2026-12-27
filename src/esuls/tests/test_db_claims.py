@@ -41,12 +41,17 @@ Proved elsewhere:
   test_db_write_path.py, test_concurrent_durable_transactions_share_fsyncs and
   test_a_failed_fsync_reaches_the_caller, and test_db_audit_rest.py,
   test_b7_after_a_failed_fsync_nothing_is_confirmed_durable;
+- an fsync that fails as a block ends with an exception, and a cancellation that waits for one:
+  test_db_after_0350.py, test_an_fsync_that_fails_is_told_beside_the_exception and
+  test_nor_does_a_cancellation_go_before_the_fsync;
 - two values of `synchronous` on a file: test_db_write_path.py,
   test_synchronous_declarations_must_agree and
   test_synchronous_cannot_change_once_the_file_is_open;
 - a cancellation that comes as a write of a block ends: test_db_after_split.py,
   test_a_cancellation_put_off_by_a_write_in_a_block_comes_where_the_task_waits and
   test_a_cancellation_put_off_by_the_last_write_comes_before_the_commit;
+- what is no longer in the class, and how to take it out of the table; an index of the owner:
+  test_db_after_0350.py, from test_what_the_class_no_longer_declares_is_told on;
 - foreign keys during a migration: test_db_audit_schema.py,
   test_a8_rebuilding_a_parent_keeps_its_children and
   test_a8_a_migration_that_breaks_a_reference_is_rolled_back; one that commits:
@@ -74,7 +79,7 @@ from typing import Any, Literal, NewType
 import pytest
 import sqlalchemy.exc as sa_exc
 from loguru import logger
-from sqlalchemy import column, select, table, text
+from sqlalchemy import CheckConstraint, column, select, table, text
 
 import esuls
 from esuls import (
@@ -677,18 +682,32 @@ async def test_a_read_only_block_is_one_moment_of_the_file(db):
 
 
 @pytest.mark.parametrize("end", [
-    lambda conn: conn.commit(), lambda conn: conn.rollback(), lambda conn: conn.execute(text("COMMIT"))],
-    ids=["commit()", "rollback()", "COMMIT"])
-async def test_a_read_only_block_that_is_ended_early(db, end):
+    lambda conn: conn.commit(), lambda conn: conn.rollback(), *(
+        lambda conn, sql=sql: conn.execute(text(sql)) for sql in ("COMMIT", "END", "ROLLBACK"))],
+    ids=["commit()", "rollback()", "COMMIT", "END", "ROLLBACK"])
+async def test_a_read_only_block_is_not_ended_early(db, end):
     async with db.transaction(read_only=True) as conn:
         async def _count():
             return (await conn.execute(text("SELECT count(*) FROM rows"))).scalar_one()
         assert await _count() == 0
         await db.save(_Row("1"))
         assert await _count() == 0
-        if (ended := end(conn)) is not None:
-            await ended
+        with pytest.raises(sa_exc.InvalidRequestError):
+            await end(conn)
+        with conn.begin_nested():
+            assert await _count() == 0
+        assert await _count() == 0
+    async with db.transaction(read_only=True) as conn:
+        with conn.begin():
+            assert await _count() == 1
+        with pytest.raises(sa_exc.InvalidRequestError):
+            await _count()
+    async with db.transaction(read_only=True) as conn:
         assert await _count() == 1
+        await db.save(_Row("2"))
+        assert await _count() == 1
+        conn.connection.dbapi_connection.executescript("BEGIN")     # which commits first
+        assert await _count() == 2
 
 
 async def test_sql_gives_the_values_of_the_file(path):
@@ -1852,9 +1871,7 @@ async def test_when_an_early_commit_is_on_the_disk(path, after_a_power_cut):
                 await db.save(_Row("2"), conn=conn)
                 conn.commit()
                 1 / 0
-        assert after_a_power_cut() == ["0", "1"] and await _ids(db) == ["0", "1", "2"]
-        await db.save(_Row("3"))
-        assert after_a_power_cut() == ["0", "1", "2", "3"]
+        assert after_a_power_cut() == ["0", "1", "2"]
 
 
 async def test_a_power_cut_under_normal(path, after_a_power_cut, monkeypatch):
@@ -2155,19 +2172,43 @@ async def test_another_primary_key(path, log):
         assert await db.count() == 0 and _logged(log, "WARNING")
 
 
-async def test_what_is_removed_from_the_class_stays_in_silence(path, log):
+@pytest.mark.parametrize("strict", [False, True])
+async def test_what_is_removed_from_the_class_stays_with_a_warning(path, log, strict):
     unique = ("n", int, field(default=0, metadata={"unique": True}))
     others = [("a", int, None), ("b", int, None)]
     db, Row = await _changed(
         path, ([unique, *others], {"__table_constraints__": ["CHECK (n < 10)"], "__unique_together__": [("a", "b")]}),
-        ([("n", int, 0), *others], {}), [("1", 1, 1, 1)], strict_schema=True)
+        ([("n", int, 0), *others], {}), [("1", 1, 1, 1)], strict_schema=strict)
     async with db:
         log.clear()
-        assert await db.count() == 1 and log == []
+        if strict:
+            for _ in range(2):
+                with pytest.raises(RuntimeError, match="3 schema drift"):
+                    await db.count()
+            return
+        assert await db.count() == 1 and len(_logged(log, "WARNING")) == 3
         for refused, by in (Row("2", 1), "UNIQUE"), (Row("3", 10), "CHECK"), (Row("4", 4, 1, 1), "UNIQUE"):
             with pytest.raises(sa_exc.IntegrityError, match=by):
                 await db.save(refused)
         assert await db.save(Row("5", 5, 1, 2))
+
+
+async def test_two_classes_on_a_table_are_compared_each_by_itself(path, log):
+    declared = {"__table_constraints__": ["CHECK (n < 10)"]}
+    index = ("n", int, field(default=0, metadata={"index": True}))
+    Full = make_dataclass("Full", [index, ("more", str, "")], bases=(IdModel,), namespace=dict(declared))
+    Less = make_dataclass("Less", [("n", int, 0)], bases=(IdModel,))
+    Both = make_dataclass("Both", [index, ("more", str, "")], bases=(IdModel,), namespace=dict(declared))
+    async with AsyncDB(path, "t", Full, strict_schema=True) as full, AsyncDB(path, "t", Less) as less:
+        await full.save(Full("1", 1))
+        async with AsyncDB(path, "t", Less, strict_schema=True) as strict:
+            with pytest.raises(RuntimeError, match="3 schema drift"):
+                await strict.count()
+        log.clear()
+        assert await less.count() == 1 and len(_logged(log, "WARNING")) == 3
+        assert await full.count(n__lt=5) == 1 and len(_logged(log, "WARNING")) == 3
+        async with AsyncDB(path, "t", Both, strict_schema=True) as both:
+            assert await both.count() == 1
 
 
 async def test_strict_schema_and_a_new_field_without_a_default(path):
@@ -2246,6 +2287,31 @@ async def test_a_new_file_runs_no_migration(tmp_path, path):
     async with AsyncDB(path, "rows", _Row) as db:
         assert await db.count() == 0
         assert [step["applied"] for step in await db.list_migrations()] == [True]
+
+
+@pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 53), reason="ALTER TABLE ... DROP CONSTRAINT is of 3.53")
+@pytest.mark.parametrize("looks", [True, False])
+async def test_a_migration_and_the_other_files_of_its_folder(tmp_path, looks):
+    """One has the CHECK, one has not, one has another table."""
+    Checked = make_dataclass("Row", [("n", int, 0)], bases=(IdModel,),
+                             namespace={"__table_constraints__": [CheckConstraint("n < 10", name="few")]})
+    Row = make_dataclass("Row", [("n", int, 0)], bases=(IdModel,))
+    for name, table, cls in ("a", "Users", Checked), ("b", "users", Row), ("c", "others", Row):
+        async with AsyncDB(tmp_path / f"{name}.db", table, cls) as db:
+            await db.count()
+    drop = 'await conn.execute(text("ALTER TABLE users DROP CONSTRAINT few"))'
+    _migration(tmp_path, 1, drop if not looks else f"""there = (await conn.execute(text(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users' COLLATE NOCASE"))).scalar()
+    if there and "few" in there:
+        {drop}""")
+    for name, table in ("a", "Users"), ("b", "users"), ("c", "others"):
+        async with AsyncDB(tmp_path / f"{name}.db", table, Row, strict_schema=True) as db:
+            for _ in range(2):
+                if looks or name == "a":
+                    assert await db.save(Row("1", 10))
+                else:
+                    with pytest.raises(sa_exc.OperationalError):
+                        await db.count()
 
 
 def test_the_names_of_the_migrations(tmp_path):
@@ -2378,23 +2444,30 @@ async def test_a_number_that_something_else_wrote_in_a_text_column(path):
         assert await _ids(db, x__gt=9) == ["1", "2"]
 
 
-async def test_two_classes_in_turn_on_a_table_with_a_text_column(path):
-    @dataclass
-    class Flag(IdModel):
-        on: bool = False
-
-    @dataclass
-    class Name(IdModel):
-        pass
-
-    with contextlib.closing(sqlite3.connect(path)) as raw:
-        raw.executescript("CREATE TABLE t (id TEXT PRIMARY KEY, \"on\" TEXT); INSERT INTO t VALUES ('1', '0')")
-    first, other, again = (AsyncDB(path, "t", cls) for cls in (Flag, Name, Flag))
-    assert (await first.get_by_id("1")).on is False
-    await other.get_by_id("1")
-    assert (await again.get_by_id("1")).on is True              # a known limit
-    for db in (first, other, again):
-        await db.close()
+async def test_a_text_column_rebuilt_while_the_program_runs(path):
+    """The rows are right, but the index serves the comparisons after a restart only."""
+    with contextlib.closing(sqlite3.connect(path)) as other:
+        other.execute("CREATE TABLE t (id TEXT NOT NULL PRIMARY KEY, x TEXT)")
+    fields = [("x", float, field(default=0.0, metadata={"index": True}))]
+    Row = make_dataclass("Row", fields, bases=(IdModel,))
+    async with AsyncDB(path, "t", Row) as db:
+        await db.save_batch([Row(str(n), n) for n in range(9, 13)])
+    with contextlib.closing(sqlite3.connect(path)) as other:
+        other.executescript("""
+            CREATE TABLE new (id TEXT NOT NULL PRIMARY KEY, x FLOAT); INSERT INTO new SELECT * FROM t;
+            DROP TABLE t; ALTER TABLE new RENAME TO t; CREATE INDEX idx_t_x ON t (x)""")
+    in_the_next_process = make_dataclass("Row", fields, bases=(IdModel,))
+    for cls, served in (Row, False), (in_the_next_process, True):
+        ran = []
+        async with AsyncDB(path, "t", cls) as db:
+            await db.count()
+            with db._reader.connect() as conn:                  # what `find` runs its SQL on
+                conn.connection.dbapi_connection.set_trace_callback(ran.append)
+            assert [row.x for row in await db.find(x__gt=9, order_by="-x")] == [12, 11, 10]
+            assert await _ids(db, x=10) == ["10"]
+        sql, = [statement for statement in ran if "> 9" in statement]
+        plan = " ".join(row[3] for row in _sql(path, "EXPLAIN QUERY PLAN " + sql))
+        assert ("USING INDEX idx_t_x" in plan) is served, plan
 
 
 async def test_a_timeout_that_takes_a_cancellation_for_its_own(db, monkeypatch):

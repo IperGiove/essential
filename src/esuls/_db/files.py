@@ -189,8 +189,8 @@ class _File:
     """One database file, for as long as something in the process refers to it: an
     `AsyncDB`, open or closed, or the write lock of an event loop.
     """
-    __slots__ = ("path", "opened", "users", "metadata", "owners", "fsync_failed",
-                 "generation", "given_up", "disposed", "__weakref__")
+    __slots__ = ("path", "opened", "users", "metadata", "fsync_failed", "generation",
+                 "given_up", "disposed", "__weakref__")
 
     def __init__(self, path: str) -> None:
         self.path = path
@@ -203,9 +203,6 @@ class _File:
         # One for all of them: SQLAlchemy looks for the table a `ForeignKey` refers
         # to in the MetaData of the child.
         self.metadata = MetaData()
-        # Table -> the schema class that declared it, so a second AsyncDB claiming
-        # the table can be told apart from a re-import of the same one.
-        self.owners: dict[str, type] = {}
         # The error of a failed fsync of the WAL. Linux may drop the pages it was
         # writing and report success on the next fsync, with the WAL unreadable past
         # the hole. So no durable commit is confirmed on the file any more, until the

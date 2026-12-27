@@ -78,6 +78,8 @@ class _WriterConnection(sqlite3.Connection):
     # on some errors, a full disk first of all, and a statement run after that
     # would commit on its own: it is refused.
     ours = False
+    # Rolled back, since the block began.
+    undone = False
     # Of the event loop that writes with it (`_WriteLock.thread`).
     thread: _WriterThread | None = None
 
@@ -91,6 +93,7 @@ class _WriterConnection(sqlite3.Connection):
 
     def rollback(self) -> None:
         self.wait_for_thread()
+        self.undone = True
         super().rollback()
 
 

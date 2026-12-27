@@ -24,7 +24,7 @@ from .moves import _forget_moves
 from .old_json import _OLD_JSON, _aliases_of, _has_old_json_list, _list_old_json, _settle_old_json
 from .state import _db_state_guard, _migrating
 from .stored import _StoredValues
-from .tables import _unclash_index_names
+from .tables import _hold, _unclash_index_names
 from .threads import _cancel_due, _own_thread_to_the_end, _stopped_here
 
 
@@ -419,9 +419,4 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
         its own; `_ensure_indexes` adds the indexes of the others at their first use.
         """
         with _db_state_guard:
-            current = self._metadata.tables.get(self.table_name)
-            if current is not self._table:
-                if current is not None:
-                    self._metadata.remove(current)
-                self._metadata._add_table(self._table.name, self._table.schema, self._table)
-                self._file.owners[self.table_name] = self.schema_class
+            _hold(self._metadata, self._table)

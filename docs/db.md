@@ -327,9 +327,14 @@ asyncio.run(main())
 
 `transaction(read_only=True)` gives a connection that reads: each `conn.execute()` of the
 block sees the file as the first that read it found it, and a write raises `OperationalError`.
-Do not end it: after a `conn.commit()`, a `conn.rollback()` or a `COMMIT` in SQL, which here are
-accepted, the next `conn.execute()` sees a newer file. `find` and the other methods do not use it:
-they see what was written since.
+`conn.commit()`, `conn.rollback()` and a `COMMIT`, an `END` or a `ROLLBACK` in SQL raise
+`sqlalchemy.exc.InvalidRequestError`, and the block goes on with the file it was reading. Other ways
+to end it are not refused: the end of a `with conn.begin():` of yours, a
+`conn.run_sync(lambda c: c.commit())`, a `commit()` or an `executescript()` of the connection of
+`sqlite3` under it. After one of those the next `conn.execute()` raises that error. But if you also
+begin a transaction there, as with `executescript("BEGIN")`, nothing notices, and the block reads a
+newer file. To read one open another block. `conn.begin_nested()` can be used. `find` and the other
+methods do not use the connection: they see what was written since.
 `await conn.execute(...)` takes `text("...")` with `:name` parameters, or the
 statements of SQLAlchemy, and gives an SQLAlchemy result. The values are those in
 the file: a `Decimal` or a `datetime` is text.
@@ -692,7 +697,7 @@ A write, a batch or a `transaction()` is in the file whole, or not at all.
 | What happens | What is in the file |
 |---|---|
 | A cancellation or `asyncio.timeout()` while the call waits for its turn | Nothing of it |
-| The same inside a `transaction()` | Nothing of the block |
+| The same inside a `transaction()` | Nothing of the block, but what a `conn.commit()` had saved |
 | The same while a write, or the end of a block, is being saved | **Perhaps all of it**, though the call raised `CancelledError` or `TimeoutError` |
 | The same just after: a write that ends lets the other tasks run, every 10 ms or so, and it may come then | **All of it**, though the call raised the same. Nothing if the write had failed: its error, or the `False` of `skip_errors=True`, is not told. With `conn=` the call tells how it went, and the cancellation [comes later](#known-limits) |
 | Ctrl-C under `asyncio.run()` | It cancels the task: as above |
@@ -707,14 +712,15 @@ With `"NORMAL"` a power cut undoes what was written after the last fsync, and no
 it: the file is good, as it was some moments before. esuls does one in the background each
 time the log of writes has grown by 1000 pages (4 MB). With `"FULL"` each write returns after
 an fsync, and writes that wait together share one. What `conn.commit()` saves in a block has
-its fsync at the end of the block; if that raises, with a later write.
+its fsync when the block ends, also by an exception or a cancellation, which go on after it.
 
 `synchronous` belongs to the file: give the same to all its `AsyncDB`, or to the first and
 leave it out in the others. Two different values raise `ValueError`.
 
 If an fsync fails, with `"FULL"` the writes that waited for it raise, and so do all the later ones
 until the file is closed and opened again; `save` with `skip_errors=True` gives `False`. They may be
-in the file.
+in the file. A block that ends with an exception after a `conn.commit()` raises that exception: a
+note of it, in its `__notes__`, says that the fsync has failed, and so does an error in the log.
 
 ## Files, `close()` and checkpoints
 
@@ -780,11 +786,16 @@ rebuilding the table is done; most of the rest is a warning in the log, and ever
 | A field renamed | It is one removed and one new, without the values. If only capitals change it is the same column |
 | Another type, foreign key, primary key, NOT NULL | A warning. The rows stay as they are |
 | Another type with the same column in the [table above](#types): `str` to `datetime`, `Decimal` or `list`; `datetime` to `str`. Also `int` to `bool` and back | **Nothing says so**, and the old rows may not be read: rewrite them in a migration |
-| An index, `unique`, `__unique_together__` or CHECK removed | **It stays, and nothing says so**: drop it in a migration |
+| An index, `unique`, `__unique_together__` or CHECK removed | It stays, and goes on refusing what it refused, with a warning that says how to drop it in a [migration](#migrations). So does a UNIQUE or a CHECK of a table that you have made, until the class declares it. An index of your own [has no warning](#migrations) |
 
 `strict_schema=True` raises `RuntimeError` in place of the warnings, and of the error for the
 duplicates, at each use of the table, and then nothing of the above is done. Where nothing says so,
 it says nothing either.
+
+Each class is compared by itself. With two on one table, a field, an index, a `unique` or a CHECK that
+only the first declares is for the second one no longer declared: it has the warnings, and with
+`strict_schema=True` it raises. Declare them in both, or give `strict_schema=True` only to the
+`AsyncDB` of the class that declares them all.
 
 ### Migrations
 
@@ -838,6 +849,18 @@ asyncio.run(main())
 - A migration may not commit, roll back or begin a transaction. Foreign keys are off while it
   runs, so that a table can be rebuilt, and are checked at the end.
 - A `.py` file in the folder that begins with a digit and is not named so raises `ValueError`.
+- An index whose name is written in one of these files, not only to drop it, is yours, and no warning
+  asks to drop it. One made elsewhere is taken for one of esuls if it has the name that esuls gives:
+  `idx_<table>_<column>`, or, if it is UNIQUE, any `idx_…_unique` or `uq_…`.
+- To take away a UNIQUE or a CHECK of the table rebuild it: `CREATE TABLE new (…)` without it,
+  `INSERT INTO new SELECT … FROM users`, `DROP TABLE users`, `ALTER TABLE new RENAME TO users`. The
+  indexes that the class declares are made again. A CHECK with a name that no other
+  constraint of the table has needs only `ALTER TABLE users DROP CONSTRAINT name`, from SQLite 3.53 on.
+- The files in one folder have the same migrations, and one that fails on a file makes it unusable. For
+  an index write `DROP INDEX IF EXISTS`, as the warning does. `DROP CONSTRAINT` has nothing like it,
+  and a table that is not there cannot be rebuilt: read first
+  `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users' COLLATE NOCASE`, and do
+  nothing if it gives no row, or one without that UNIQUE or CHECK.
 - There is no way back but another migration.
 - `list_migrations()` is a use of the file as the others: if it is the first it runs them, and all
   are `"applied": True`; one added later is `False` as long as it waits. To look only,
@@ -908,10 +931,9 @@ either: a set or a tuple comes back as a list, a `Decimal | float` as text.
 - A field declared `bool`, `int` or `float` whose column in the file is TEXT (it was a `str`, or an alias
   up to 0.28; the log says so) is compared as a number, but for `=`, `neq`, `in` and `not_in`: they
   look at the text, and a `10` that something else wrote in a `float` is not found by `x=10`, which
-  looks for `10.0`. Rebuild the column.
-- On a table with such a column, an `AsyncDB` of one class, then one of another class, then one of the
-  first again, in one program: the last does not see that the column is TEXT, and a `False` comes
-  back `True`. Make one object per table and keep it, or rebuild the column.
+  looks for `10.0`. Rebuild the column. A program that has used the table before that, and is still
+  running, finds the right rows, but no index serves its comparisons and its order until it starts
+  again.
 - `sum` and `avg` of a `float` column with both infinities are `None`.
 - `update_many({"n_1": ...}, n=3)` raises `CompileError`: a column with the name of another
   and `_1`. Write the filter as `n__in=[3]`.
@@ -930,8 +952,13 @@ either: a set or a tuple comes back as a list, a `Decimal | float` as text.
 | Before | Now | For the old behaviour |
 |---|---|---|
 | A `save`, a `delete` or an `update_fields` without an expression that had to wait, and about every 10 ms any write, could be written before a `save_batch`, an `update_many`, a `transaction()` or any other write called earlier, or after one called later: on the same row the older value stayed | In the [order of the calls](#loops-threads-processes). So it waits for all those before it, and they count in [its 30 s](#how-long-a-call-can-wait) | No option |
+| An index, a `unique`, a `__unique_together__` or a CHECK taken out of the class stayed in the table, and nothing said so. Nor of a UNIQUE or a CHECK of a table made by hand that the class does not declare, nor, with two classes on one table, of what only the other declares | A [warning](#when-the-dataclass-changes) at the first use, and `RuntimeError` with `strict_schema=True`: **a program that has it may not start** | Declare it, in each class of the table, or drop it in a migration as the warning says; or leave `strict_schema` out |
 | A `save`, a `delete`, an `update_fields`, or an `update_many` or `delete_many` of one row, that waited for nobody and raised `CancelledError`, was not in the file: as when an `asyncio.timeout()` ends a loop of them | [It is](#what-a-cancellation-a-crash-or-a-power-cut-leaves), as a `save_batch` or a `save_each` nearly always was | No option: look, or make it one that can be repeated |
 | A loop of calls that all fail, for an object of another class, an unknown column, an empty list, or, with `conn=`, for any error, held the program to its end: no other task ran, and no `asyncio.timeout()` could end it | It [lets them run](#what-holds-the-event-loop) every 10 ms or so, as one of calls that succeed: they may change what your loop looks at, and a timeout or a cancellation may end it halfway | No option |
+| `transaction(read_only=True)` accepted `conn.commit()`, `conn.rollback()` and a `COMMIT`, an `END` or a `ROLLBACK` in SQL, and read a newer file after them, and after a `with conn.begin():` | `sqlalchemy.exc.InvalidRequestError`: from them, and from the first `conn.execute()` after a `with conn.begin():`. [See above](#sql-of-your-own) | Take them out; to read what was written since, end the block and open another |
+| On a table with a `bool`, `int` or `float` in a [TEXT column](#known-limits), an `AsyncDB` of one class, then one of another, then one of the first again: the last read a `False` as `True`, and compared numbers as text, in the filters of a `delete_many` too | What the class declares, whichever class had the table before | Nothing |
+| With `synchronous="FULL"`, what `conn.commit()` had saved in a block that then raised, or was cancelled, had no fsync until a later write: a power cut could undo it | The block ends after that fsync, a cancelled one too | No option |
+| A CHECK given as text with a `:word` in it, as `CHECK (tag <> ':x')` (not with a letter, a digit, a `_` or a `:` before it, nor a `:` after), on a table made by 0.26 to 0.30, which wrote `CHECK (tag <> 'NULL')`: with SQLite 3.53 or later the right one was added beside it, and only an info line said so | The wrong one is told, or raises, as a CHECK taken out of the class, though the class has not changed. So for a `\:x`, that they wrote `':x'` | Rebuild the table without it, for a `\:x` take the `\` out of the class; or leave `strict_schema` out |
 
 ### From 0.34.2
 

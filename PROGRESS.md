@@ -26,17 +26,11 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
   one, without its later fixes, until the text is read in another way.
 - db, known and not fixed: the writes called while a table is made ready (first use) have no order, as docs/db.md says.
   To order them, open the file under `init_lock` too, and nobody goes past those who wait there (`_opened`).
-- db, known and not fixed: class A, then B, then A again on one table in a process: the last one does not see that a
-  column of numbers is TEXT (False reads True). The fix tried checks the table again each time two classes alternate.
 - db, found writing its guide and described there as it is, each to fix or to keep:
   - an `int` past 64 bits raises Python's OverflowError in `save_batch`, `update_many` and filters, StatementError in `save`;
   - `strict_schema=True`: a new field without a default passes at the first start and raises at the next one;
-  - an index, `unique` or CHECK removed from the class stays in the table, not reported, by `strict_schema` neither;
   - `update_fields` overwrites an `updated_at` given to it, `update_many` keeps it; a `date` field is equal to no
     `datetime`; an Enum of floats is compared as text; `checkpoint("FULL")` in its own block waits 10 s;
-  - `"FULL"`: what `conn.commit()` saved in a block that then raises has no fsync until the next write
-    (`_WriteBlock.__aexit__` in `_db/transactions.py`);
-  - `transaction(read_only=True)` accepts `conn.commit()`, `conn.rollback()` and `COMMIT`, and then reads a newer file;
   - a new field on a table that is there: its `foreign_key` is not enforced, a `float` infinity is no default for the
     old rows (`_default_sql` in `_db/drift.py`);
   - `update_fields` with an expression waits for its own loop without a limit, without one 30 s;
@@ -44,6 +38,10 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
   - a foreign key that only the COMMIT checks (`DEFERRED`) fails all the writes of its group: run them again one by one,
     in the same turn (`_run_group` and `_to_run_again` in `_db/writes.py`);
   - as a block ends, a `save` of another task that waits behind the running statement may still go in, with the block.
+- db, found in the reviews of 0.36.0, already so in 0.35.0: `text(…).columns(v=db.col("v").type)` for the JSON columns of
+  two classes shares one compiled statement, and the second reads with the types of the first.
+- Tests: with pytest 9.2.0, pytest-asyncio 1.5.0 and loguru 0.8.0 `test_db_after_0350.py` and `test_db_claims.py` break in
+  their helpers (`_Everywhere`); with the locked versions they pass. To look at before the lock is updated.
 - Guides for pdf and probe, each the next time that part is modified.
 - Projects that move to 0.34: `profilazione` first (6 POST calls to check), `avascan` last (40). Both need anyio 4.16.0.
 

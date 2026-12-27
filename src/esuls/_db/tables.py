@@ -7,7 +7,9 @@ import itertools
 import re
 import sqlite3
 import uuid
-from collections.abc import Sequence
+import weakref
+from collections import Counter
+from collections.abc import Iterator, Sequence
 from dataclasses import fields, is_dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -70,27 +72,57 @@ def _literal_type(tp: Any) -> type | None:
 def _shared_table(file: _File, table_name: str, schema_class: type) -> tuple[MetaData, Table]:
     """The MetaData of the file and this schema's Table inside it.
 
-    The same class again gives the Table already there. A different one on the same
-    table, as when a dataclass has gained a column, replaces it: the newest
-    declaration says what the caller wants, and the live table is brought to it.
+    The same class again gives the same Table (`_tables_of`), for as long as the file is known:
+    what the check of the table finds is written there (`_read_numbers_from_text`), and is not
+    looked for again (`_Opened.ready`). A different one on the same table, as when a dataclass has
+    gained a column, takes its place in the MetaData: the newest declaration says what the
+    caller wants, and the live table is brought to it. Even with the same columns: `index`
+    and `unique` are in the Table's indexes.
     """
     with _db_state_guard:
-        metadata = file.metadata
-        existing = metadata.tables.get(table_name)
-        if existing is not None:
-            if file.owners.get(table_name) is schema_class:
-                return metadata, existing
-            # Even with the same columns: `index` and `unique` are in the Table's
-            # indexes, and with the old Table a new one would never be created.
-            logger.debug(
-                f"table {table_name!r} on {file.path} re-declared by "
-                f"{schema_class.__name__}; the previous declaration is replaced"
-            )
-            metadata.remove(existing)
-
-        table = _table_from_schema(metadata, table_name, schema_class)
-        file.owners[table_name] = schema_class
+        metadata, of_class = file.metadata, _tables_of(schema_class).setdefault(file, {})
+        table = of_class.get(table_name)
+        if table is None:
+            existing = metadata.tables.get(table_name)
+            if existing is not None:
+                logger.debug(
+                    f"table {table_name!r} on {file.path} re-declared by "
+                    f"{schema_class.__name__}; the previous declaration is replaced"
+                )
+                metadata.remove(existing)
+            table = of_class[table_name] = _table_from_schema(metadata, table_name, schema_class)
+        else:
+            _hold(metadata, table)
         return metadata, table
+
+
+class _Tables(weakref.WeakKeyDictionary):
+    """The Tables of a class, by file and by name. On the class: a Table refers to it when a
+    field does (`_WithTheCallers`), and a file that had them would keep it for good."""
+
+    def __init__(self, cls: type) -> None:
+        super().__init__()
+        # A class made with the names of another has got these too.
+        self.of = weakref.ref(cls)
+
+    def __reduce__(self) -> tuple[type[_Tables], tuple[type]]:
+        return _Tables, (object,)       # of no class: `cloudpickle` of one for another process
+
+
+def _tables_of(cls: Any) -> _Tables:
+    tables = cls.__dict__.get("_esuls_tables")
+    if tables is None or tables.of() is not cls:
+        tables = cls._esuls_tables = _Tables(cls)
+    return tables
+
+
+def _hold(metadata: MetaData, table: Table) -> None:
+    """Have the MetaData hold this Table, in place of another of the same name."""
+    current = metadata.tables.get(table.name)
+    if current is not table:
+        if current is not None:
+            metadata.remove(current)
+        metadata._add_table(table.name, table.schema, table)
 
 
 def _was_json_until_0_28(ftype: Any, sa_type: TypeEngine[Any]) -> str | None:
@@ -189,21 +221,27 @@ _CHECK_TEXT = re.compile(r"^\s*CHECK\s*\((.*)\)\s*$", re.IGNORECASE | re.DOTALL)
 
 _UNIQUE_TEXT = re.compile(r"^\s*UNIQUE\s*\((.*)\)\s*$", re.IGNORECASE | re.DOTALL)
 
+# A name may have in it a `$`, and any character past ASCII but U+FEFF.
 _SQL_TOKEN = re.compile(
-    r"--[^\n]*|/\*.*?\*/|('(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|`[^`]*`|\[[^\]]*\]"
-    r"|[\w.]+|[<>=!|]+|\S)", re.DOTALL)
+    r"--[^\n]*|/\*.*?\*/|('(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|`(?:[^`]|``)*`|\[[^\]]*\]"
+    r"|[\w.$\x80-\ufefe\uff00-\U0010ffff]+|[<>=!|]+|\S)", re.DOTALL)
+
+
+def _sql_words(sql: str) -> Iterator[tuple[str, str]]:
+    """Each token of the SQL but the comments: to compare, without the case and the quotes of
+    names, and as it is written."""
+    for written in _SQL_TOKEN.findall(sql):         # "" for a comment
+        token = written
+        if token[:1] in ('"', "`", "[") and token[1:-1].lower() != "check":
+            token = token[1:-1]
+        if token:
+            yield token if token[:1] == "'" else token.lower(), written
 
 
 def _sql_tokens(sql: str) -> tuple[str, ...]:
     """SQL as its tokens, to compare: without comments, spaces, the case and the
     quotes of names, and the parentheses around it all."""
-    out = []
-    for token in _SQL_TOKEN.findall(sql):           # "" for a comment
-        if token[:1] in ('"', "`", "[") and token[1:-1].lower() != "check":
-            token = token[1:-1]
-        if token:
-            out.append(token if token[:1] == "'" else token.lower())
-    return _bare(out)
+    return _bare([token for token, _ in _sql_words(sql)])
 
 
 def _bare(tokens: Sequence[str]) -> tuple[str, ...]:
@@ -222,13 +260,30 @@ def _closes(tokens: Sequence[str], at: int) -> int:
     return len(tokens)
 
 
-def _checks_in(ddl: str) -> list[tuple[str, ...]]:
-    """The CHECKs of a CREATE TABLE."""
-    tokens = _sql_tokens(ddl)
+def _checks_in(ddl: str) -> dict[tuple[str, ...], str]:
+    """The CHECKs of a CREATE TABLE, each with its name, or "": none too if another constraint
+    has the same name, as DROP CONSTRAINT takes away the first."""
+    tokens, written = zip(*_sql_words(ddl), strict=True)
+    names = {i: _name_in(written[i]) for i in range(1, len(tokens))
+             if written[i - 1].lower() == "constraint"}
+    given = Counter(name.lower() for name in names.values())
+
+    def _name(i: int) -> str:
+        name = names.get(i, "")
+        return name if given[name.lower()] == 1 else ""
+
     # The tokens as they are, to be compared: joined and read again, one like
     # `"in progress"` would be two.
-    return [_bare(tokens[i + 1:_closes(tokens, i + 1) + 1])
-            for i in range(len(tokens) - 1) if tokens[i] == "check" and tokens[i + 1] == "("]
+    return {_bare(tokens[i + 1:_closes(tokens, i + 1) + 1]): _name(i - 1)
+            for i in range(len(tokens) - 1) if tokens[i] == "check" and tokens[i + 1] == "("}
+
+
+def _name_in(written: str) -> str:
+    """A name without the quotes it is written with."""
+    quote = written[0]
+    if quote == "[":
+        return written[1:-1]
+    return written[1:-1].replace(quote * 2, quote) if quote in "\"'`" else written
 
 
 def _sql_literal(stored: Any) -> str:

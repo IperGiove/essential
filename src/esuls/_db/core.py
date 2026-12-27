@@ -119,10 +119,9 @@ class _Core(Generic[SchemaType]):
         """
         `strict_schema=True` raises `RuntimeError` where a difference between the table
         and the dataclass would be a warning or an error in the log: a type, a NOT NULL that
-        could not be added, a column no longer declared, duplicates where it is now unique.
-        Not every difference is: an index, a UNIQUE or a CHECK no longer declared stays in
-        silence, and so does the text of a `str` that is now a `datetime`. See "When the
-        dataclass changes" in docs/db.md.
+        could not be added, duplicates where it is now unique, a column, an index, a UNIQUE or
+        a CHECK no longer declared. Not every difference is: nothing says that the text of a
+        `str` is now a `datetime`. See "When the dataclass changes" in docs/db.md.
 
         `synchronous` sets SQLite's `PRAGMA synchronous` for the FILE. Both modes
         keep the database consistent. In a power cut or a crash of the system
