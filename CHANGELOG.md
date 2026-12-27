@@ -112,6 +112,72 @@ its own, and the cancellation comes at the next write, at the end of the block o
   `db.col("n").like("1%")` on such a field has that warning from SQLAlchemy: write
   `sa.type_coerce(db.col("n"), sa.Text).like("1%")`.
 
+## 0.36.0 — 2026-12-27
+
+### Faster
+
+- A large body, with every client but Playwright: `text` is made when it is first
+  read, not for each response. A PDF of 50 MB takes 0.2 s instead of 1.8, the
+  event loop does not stop, it did for 1.6 s, and the memory needed is that of the
+  body, not five times as much.
+- With `json_response=True` the JSON is parsed once, not twice: the first
+  `response.json()` gives what was checked.
+- `import esuls` and `from esuls import make_request` load SQLAlchemy only when a
+  name of the database is used. If you write `esuls.AsyncDB` in a coroutine, the
+  first time stops the event loop for the 0.4 s that the import took: write
+  `from esuls import AsyncDB` at the top.
+- `download_icon` stops reading a body at its limit of 10 MB: it downloaded up to
+  100 first.
+- `esuls-probe full`: the headers, exposed, cors, methods and paths checks share
+  their connections, 21 in place of 34 in a run of 497 requests.
+
+### Fixed
+
+- With an `exception_sleep` that is not a whole number, a call that got more than
+  1024 times a 429 raised `OverflowError`.
+- `esuls-probe`: a request ends after 3 times `--timeout`. An answer sent a byte at
+  a time held the run for ever.
+- `esuls-probe auth` stops after 3 attempts that time out, if the base URL sends no
+  status and headers either. It sent them all.
+- `esuls-probe`: a compressed body is inflated only as far as it is kept: 100 MB of
+  zeros in a small answer took 149 MB of memory.
+
+### Changed
+
+- Before it repeats a request, a call waits what the server asks with
+  `Retry-After`. Without it, 2 s, then 4, 8, and 10 from there on: it was 10 s
+  each time, or 5, and more after a 429. A call that fails three times waits 6 s,
+  not 20. An `exception_sleep` that you pass does what it did, after a 429 too,
+  unless `Retry-After` asks for more.
+- A `Retry-After` that does not fit in what is left of `total_timeout` ends the
+  call at once, with the answer it had.
+- `download_icon` has these waits too, and no parameter for them: 2 and 4 s
+  between its 3 attempts, or what `Retry-After` asks, up to 300 s in all. It was
+  10 and 10, or 10 and 20 after a 429.
+- `add_user_agent=True` sends the `User-Agent` of a recent Chrome on Windows, the
+  same with every extra. It was one at random from a list of April 2025, that is
+  no longer updated: phones two times in three, and Chrome 39 on an iPhone.
+  Without `esuls[scraping]` each call logged a warning.
+- `esuls[scraping]` no longer installs fake-useragent.
+- `esuls-probe` asks for `gzip` and `deflate` only, also with a `client=` of yours,
+  and decodes one layer of them. A body in `br` or `zstd`, or compressed twice, is
+  kept as it arrives: what a check looks for in it is not found.
+- `esuls-probe full`: a server that limits the requests of one connection can
+  answer 429 to a check that it let through.
+
+"Upgrading from 0.35" says what a caller can notice, of
+[the requests](https://github.com/IperGiove/essential/blob/main/docs/requests.md#upgrading-from-035)
+and of [the probe](https://github.com/IperGiove/essential/blob/main/docs/probe.md#upgrading-from-035).
+
+### Docs
+
+- [docs/probe.md](https://github.com/IperGiove/essential/blob/main/docs/probe.md)
+  says how `esuls-probe` works.
+
+### Tests
+
+- Once a week the CI runs on the newest libraries, that a new install gets.
+
 ## 0.35.0 — 2026-12-27
 
 ### Breaks programs: `AsyncDB.save()` raises on an error

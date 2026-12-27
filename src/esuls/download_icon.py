@@ -69,15 +69,13 @@ async def download_icon(url: str, filename: Optional[str] = None) -> Optional[Ic
         return None
         
     # Fetch image data
-    response = await make_request(url, max_attempt=3, add_user_agent=True)
+    # An oversized body is refused while it arrives, before PIL sees it.
+    response = await make_request(url, max_attempt=3, add_user_agent=True,
+                                  max_body_bytes=MAX_ICON_BYTES)
     if not response:
         return None
 
     file_buffer = response.content
-    if len(file_buffer) > MAX_ICON_BYTES:
-        # Reject oversized payloads before PIL sees them: a small
-        # compressed stream can still declare gigantic dimensions.
-        return None
 
     mime_type = _detect_mime_type(file_buffer)
 

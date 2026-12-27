@@ -1,12 +1,13 @@
 """
 esuls - Utility library for async database operations, HTTP requests, and parallel execution.
 
-The public API is a LAZY facade (PEP 562): the lightweight core — async helpers,
-config loader, and the SQLAlchemy-backed DB layer — is imported eagerly, while
-the heavier OPTIONAL surfaces (HTTP/scraping via httpx/curl_cffi/playwright, PDF
-tooling, icon download) load only on first access. So ``import esuls`` (or
-``from esuls import AsyncDB``) never drags in the ~170 MB scraping stack, and a
-consumer installs only the features it uses::
+The public API is a LAZY facade (PEP 562): only the async helpers and the config
+loader are imported eagerly. The rest loads on first access: the DB layer, as
+SQLAlchemy is more than half of the time that ``from esuls import make_request``
+would take, and the OPTIONAL surfaces (HTTP/scraping via httpx/curl_cffi/
+playwright, PDF tooling, icon download). So ``from esuls import AsyncDB`` never
+drags in the ~170 MB scraping stack, and a consumer installs only the features it
+uses::
 
     pip install esuls              # core: DB + async utils
     pip install 'esuls[config]'    # + OmegaConf config loader
@@ -21,8 +22,10 @@ consumer installs only the features it uses::
 Accessing a feature whose extra isn't installed raises a clear ImportError that
 names the extra to install.
 """
+import sys
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version as _pkg_version
+from typing import TYPE_CHECKING
 
 try:
     __version__ = _pkg_version("esuls")
@@ -31,18 +34,30 @@ except PackageNotFoundError:
     # a clone before `pip install -e .`). Keep imports working.
     __version__ = "0.0.0+unknown"
 
-# ── eager core (no heavy third-party deps: stdlib + sqlalchemy/loguru) ────────
+# ── eager core (stdlib only) ──────────────────────────────────────────────────
 from .utils import run_parallel, load_config, generate_example_files
-from .db_cli import (
-    AsyncDB, BaseModel, IdModel, IntIdModel, TimestampedIntModel,
-    TimestampedModel, discover_migrations, utcnow,
-)
+
+if TYPE_CHECKING:
+    from .db_cli import (
+        AsyncDB, BaseModel, IdModel, IntIdModel, TimestampedIntModel,
+        TimestampedModel, discover_migrations, utcnow,
+    )
 
 # ── lazy surfaces: public name -> (submodule, extra that provides it) ─────────
 # __getattr__ imports the submodule on first access; if its optional dependency
 # is missing, the ModuleNotFoundError is rewritten to name the extra to install.
 # Adding a feature = one row here + one extra in pyproject.toml.
 _LAZY = {
+    # Database: always installed. `db_cli` is the module itself.
+    "AsyncDB":             ("db_cli", None),
+    "BaseModel":           ("db_cli", None),
+    "IdModel":             ("db_cli", None),
+    "IntIdModel":          ("db_cli", None),
+    "TimestampedIntModel": ("db_cli", None),
+    "TimestampedModel":    ("db_cli", None),
+    "discover_migrations": ("db_cli", None),
+    "utcnow":              ("db_cli", None),
+    "db_cli":              ("db_cli", None),
     # HTTP client (httpx transport)
     "AsyncRequest":            ("request_cli", "http"),
     "make_request":            ("request_cli", "http"),
@@ -101,22 +116,32 @@ _LAZY = {
 }
 
 
+def _database():
+    """Its module, by a statement that Nuitka sees: it puts in a program the
+    modules it finds in those, and nobody names this one for it. Not by its name in
+    the package: it is not there if this was imported again, and would come here."""
+    import esuls.db_cli  # noqa: F401
+    return sys.modules["esuls.db_cli"]
+
+
 def __getattr__(name: str):
-    """PEP 562 lazy loader for the optional-feature surfaces."""
+    """PEP 562 lazy loader for the database and the optional-feature surfaces."""
     try:
         module, extra = _LAZY[name]
     except KeyError:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from None
     try:
-        mod = import_module(f".{module}", __name__)
+        mod = _database() if extra is None else import_module(f".{module}", __name__)
     except ModuleNotFoundError as e:
+        if extra is None:
+            raise
         # The submodule imports fine unless its optional dependency is absent —
         # turn the cryptic 'No module named X' into an actionable hint.
         raise ModuleNotFoundError(
             f"esuls.{name} requires the optional '{extra}' feature — install it "
             f"with `pip install 'esuls[{extra}]'`."
         ) from e
-    value = getattr(mod, name)
+    value = mod if name == "db_cli" else getattr(mod, name)
     globals()[name] = value          # cache: subsequent access skips __getattr__
     return value
 

@@ -6,8 +6,10 @@ functions, so no per-function decorators are needed. Function-scoped
 event loops match the per-loop registry semantics relied upon by
 `test_cross_loop.py` and the cross-loop assertions in `test_db_advanced.py`.
 """
+import asyncio
 import types
 from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
@@ -60,6 +62,39 @@ async def server():
     yield instance
     await close_shared_client()
     instance.close()
+
+
+@pytest_asyncio.fixture
+async def browser(monkeypatch):
+    """A fake Chromium. Its pages load with `answers`, one each, a status or an
+    exception, and with `headers`; without any, they never do."""
+    from esuls.request_cli import close_shared_client
+
+    fake = types.SimpleNamespace(answers=[], headers={}, loaded=[])
+
+    async def new_page():
+        page = MagicMock(url="https://example.com", close=AsyncMock(), content=AsyncMock(return_value=""))
+        page.context.cookies = AsyncMock(return_value=[])
+        answer = fake.answers.pop(0) if fake.answers else None
+
+        async def goto(*_, **__):
+            fake.loaded.append(page)
+            if answer is None:
+                await asyncio.Event().wait()
+            if isinstance(answer, Exception):
+                raise answer
+            return MagicMock(status=answer, headers=fake.headers)
+
+        page.goto = goto
+        return page
+
+    driver = MagicMock(stop=AsyncMock())
+    driver.chromium.launch = AsyncMock(return_value=MagicMock(new_page=new_page, close=AsyncMock()))
+    monkeypatch.setattr("playwright.async_api.async_playwright",
+                        lambda: MagicMock(start=AsyncMock(return_value=driver)))
+    monkeypatch.setattr("esuls.request_cli._playwright._hide_headless", AsyncMock())
+    yield fake
+    await close_shared_client()
 
 
 @pytest.fixture

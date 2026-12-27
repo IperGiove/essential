@@ -12,7 +12,8 @@ Rows proved elsewhere:
 - AsyncRequest and `proxy`: test_request_cookies.py,
   test_async_request_keeps_its_cookies_with_a_proxy_too (they are shared) and
   test_cookies_kept_by_a_proxied_call (make_request shares none by default);
-- the growing wait of Playwright after a 429: test_request_playwright_timing.py;
+- the growing wait of Playwright after a 429: test_request_waits.py,
+  test_what_the_caller_says;
 - redirect loops, URLs that cannot be requested, mistakes in the call and what
   `json_response_check` accepts: test_request_failures.py.
 """

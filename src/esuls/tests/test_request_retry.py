@@ -89,14 +89,6 @@ async def test_a_status_not_to_retry_wins(server, ask):
     assert len(server.seen) == 1
 
 
-async def test_the_wait_doubles_only_on_429(server, ask):
-    server.answers = [429, 429, 500, 429, 200]
-    waits = []
-    with patch("esuls.request_cli._retry._apply_jitter", side_effect=lambda delay, _: waits.append(delay) or 0):
-        await ask(server.url, max_attempt=5, exception_sleep=20)
-    assert waits == [20, 40, 20, 120]
-
-
 @pytest.mark.parametrize("client", [make_request, _async_request])
 async def test_a_redirect_not_followed_is_asked_once(server, client):
     server.answers = [301]

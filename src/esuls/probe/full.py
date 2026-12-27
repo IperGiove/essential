@@ -7,7 +7,7 @@ from typing import Iterable, Optional, Sequence
 
 import httpx
 
-from ._http import ProbeOptions, normalize_target
+from ._http import ProbeOptions, new_client, normalize_target
 from .auth import check_auth
 from .email import check_email
 from .ports import check_ports
@@ -26,6 +26,9 @@ ALL_CHECKS = ("headers", "exposed", "cors", "methods", "paths", "ratelimit", "po
 
 
 HTTP_CHECKS = ("headers", "exposed", "cors", "methods", "paths", "ratelimit", "auth")
+# Consecutive checks of these use one client, so its connections are not opened
+# again. ratelimit and auth measure the defenses: each starts on its own.
+_POOLED_CHECKS = ("headers", "exposed", "cors", "methods", "paths")
 _XFF_BASE = "203.0.113"          # TEST-NET-3 documentation range
 _XFF_FIRST_HOST = 11
 
@@ -93,12 +96,24 @@ async def run_full_probe(
     """A check that raises is recorded as an error; the others still run."""
     options = options or ProbeOptions()
     report = ProbeReport(target=normalize_target(target))
+    pooled: Optional[httpx.AsyncClient] = None
+
+    def web() -> httpx.AsyncClient:
+        """The caller's client, or the shared one with no cookies of earlier checks."""
+        nonlocal pooled
+        if client is not None:
+            return client
+        if pooled is None:
+            pooled = new_client(options)
+        pooled.cookies.clear()
+        return pooled
+
     runners = {
-        "headers": lambda o: check_headers(target, o, client=client),
-        "exposed": lambda o: check_exposed(target, o, client=client),
-        "cors": lambda o: check_cors(target, o, client=client),
-        "methods": lambda o: check_methods(target, o, client=client),
-        "paths": lambda o: check_paths(target, o, client=client, wordlist=wordlist,
+        "headers": lambda o: check_headers(target, o, client=web()),
+        "exposed": lambda o: check_exposed(target, o, client=web()),
+        "cors": lambda o: check_cors(target, o, client=web()),
+        "methods": lambda o: check_methods(target, o, client=web()),
+        "paths": lambda o: check_paths(target, o, client=web(), wordlist=wordlist,
                                      extensions=extensions, recursive=recursive, depth=depth),
         "ratelimit": lambda o: check_ratelimit(target, o, client=client, path=ratelimit_path,
                                              method=ratelimit_method, data=ratelimit_data,
@@ -115,10 +130,18 @@ async def run_full_probe(
                                    max_attempts=auth_max_attempts),
     }
     xffs = _xff_for_checks(options, checks)
-    for name in checks:
-        try:
-            res = runners[name](_with_xff(options, xffs[name]) if name in xffs else options)
-            report.merge(await res if hasattr(res, "__await__") else res)
-        except Exception as e:  # noqa: BLE001 - isolate each check
-            report.errors.append(f"{name}: {type(e).__name__}: {e}")
+    try:
+        for name in checks:
+            try:
+                # Closed first: its idle connections must not count against a limit.
+                if pooled is not None and name not in _POOLED_CHECKS:
+                    await pooled.aclose()
+                    pooled = None
+                res = runners[name](_with_xff(options, xffs[name]) if name in xffs else options)
+                report.merge(await res if hasattr(res, "__await__") else res)
+            except Exception as e:  # noqa: BLE001 - isolate each check
+                report.errors.append(f"{name}: {type(e).__name__}: {e}")
+    finally:
+        if pooled is not None:
+            await pooled.aclose()
     return report

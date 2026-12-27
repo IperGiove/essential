@@ -1,0 +1,18 @@
+# The suite on the newest libraries that pyproject.toml allows: what a new
+# install gets, while ci.yml runs on the versions of uv.lock.
+name: latest
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv lock --upgrade
+      - run: uv run --all-extras --group dev playwright install --with-deps chromium
+      - run: uv run --all-extras --group dev pytest -q

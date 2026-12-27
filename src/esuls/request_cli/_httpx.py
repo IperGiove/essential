@@ -6,13 +6,13 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache, partial
 from http.cookiejar import Cookie, CookieJar
-from typing import TYPE_CHECKING, Union, Optional, Dict, Any, AsyncContextManager
+from typing import Union, Optional, Dict, Any, AsyncContextManager
 from urllib.parse import unquote
 import asyncio
 import copy
+import io
 import json
 import ssl
-import threading
 import time
 from loguru import logger
 import httpx
@@ -27,14 +27,10 @@ from ._response import (
     JsonType,
     Response,
     _check_size,
-    _decode,
 )
 from ._retry import _DEFAULT_TOTAL_TIMEOUT, Retry, _or_none, _with_retry
 from ._state import _Owner, _req_loop_state
 from ._url import _check_url, _extract_domain, _split_proxy, _with_params
-
-if TYPE_CHECKING:
-    from fake_useragent import UserAgent
 
 # Errors that no new attempt can solve: a redirect to "ftp://" or in a loop, a
 # URL that `_check_url` lets through and httpx does not, a redirect to
@@ -56,37 +52,13 @@ _MAX_LOST_CONNECTIONS = 10
 # Clients kept for the domains used last; those of the attempts in progress can be more.
 _MAX_DOMAIN_CLIENTS = 100
 
-_FALLBACK_USER_AGENT = (
+# That of the most used browser, for `add_user_agent`. The connection still is the
+# one of Python: where it matters, `make_request_cffi` has Chrome's. A test asks
+# for a new version here when curl_cffi has one.
+_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-    " (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    " (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
 )
-
-
-# fake_useragent.UserAgent is a sync object with no event-loop binding,
-# so its cache stays global and is guarded by a plain threading.Lock.
-_user_agent_cache: Dict[str, Optional[UserAgent]] = {"instance": None}
-_user_agent_lock = threading.Lock()
-
-
-async def _get_user_agent() -> str:
-    """Get or create cached UserAgent instance to avoid file descriptor leaks."""
-    with _user_agent_lock:
-        if _user_agent_cache["instance"] is None:
-            try:
-                from fake_useragent import UserAgent
-                _user_agent_cache["instance"] = UserAgent()
-            except (OSError, IOError, ImportError) as e:
-                # fake_useragent is optional (part of the `scraping` extra); with
-                # it absent we simply fall back to a static UA — httpx-only
-                # callers on `esuls[http]` keep working.
-                logger.warning(f"Failed to initialize UserAgent, using fallback: {e}")
-                return _FALLBACK_USER_AGENT
-
-        try:
-            return _user_agent_cache["instance"].random
-        except (AttributeError, IndexError) as e:
-            logger.warning(f"Failed to get random user agent, using fallback: {e}")
-            return _FALLBACK_USER_AGENT
 
 
 @lru_cache(maxsize=1)
@@ -349,23 +321,13 @@ async def _stream_with_body_cap(
             declared = 0
         _check_size(declared, max_body_bytes, url)
 
-        body = bytearray()
+        body = io.BytesIO()  # that gives its bytes without a copy
         async for chunk in resp.aiter_bytes():
-            body.extend(chunk)
-            _check_size(len(body), max_body_bytes, url)
+            body.write(chunk)
+            _check_size(body.tell(), max_body_bytes, url)
 
-        body_bytes = bytes(body)
-        # httpx normally decodes lazily through `.text` against
-        # `resp.encoding`; we replicate that here because we own the body.
-        text = _decode(body_bytes, resp.encoding or "utf-8")
-
-        return Response(
-            status_code=resp.status_code,
-            headers=dict(resp.headers),
-            _content=body_bytes,
-            text=text,
-            url=str(resp.url),
-        )
+        return Response._received(
+            resp.status_code, dict(resp.headers), body.getvalue(), resp.encoding or "utf-8", str(resp.url))
 
 
 async def _request_httpx(
@@ -408,7 +370,7 @@ async def _request_httpx(
         jar = owner.cookies.setdefault(("httpx", verify_ssl), jar)
     sent = httpx.Headers(headers or None)  # any mapping, or pairs: a dict would keep one of two with the same name
     if add_user_agent:
-        sent["User-Agent"] = await _get_user_agent()
+        sent["User-Agent"] = _USER_AGENT
     request_kwargs = {
         "json": json_data,
         "files": {name: (filename, content, content_type)
@@ -472,6 +434,7 @@ async def _response_or_none(
             data = response.json()
         except json.JSONDecodeError:
             return False
+        response.__dict__["_parsed"] = data  # for the first `json()` of the caller
         return not json_response_check or (isinstance(data, dict) and json_response_check in data)
 
     async with _through(proxy, owner) as owner:
@@ -531,7 +494,7 @@ class AsyncRequest(AsyncContextManager['AsyncRequest']):
         json_response: bool = False,
         json_response_check: Optional[str] = None,
         skip_response: Optional[Union[str, list[str]]] = None,
-        exception_sleep: float = 10,
+        exception_sleep: Optional[float] = None,
         add_user_agent: bool = False,
         follow_redirects: bool = True,
         no_retry_status_codes: Optional[list[int]] = None,
@@ -560,6 +523,10 @@ class AsyncRequest(AsyncContextManager['AsyncRequest']):
         `total_timeout` is how many seconds the whole call can last, the waits
         between attempts included; `timeout_request` is for each connection, read
         or write. Raise it, or pass None, for a long download or many attempts.
+
+        `exception_sleep` is how many seconds pass between attempts, doubled each
+        time after a 429, or what the server asks with `Retry-After` if it is
+        more; None for what it asks, or 2, 4, 8, then 10.
 
         `max_body_bytes` caps the response body to protect against
         accidentally OOM-ing on a multi-GB download; pass None to
@@ -627,7 +594,7 @@ async def make_request(
     json_response: bool = False,
     json_response_check: Optional[str] = None,
     skip_response: Optional[Union[str, list[str]]] = None,
-    exception_sleep: float = 10,
+    exception_sleep: Optional[float] = None,
     add_user_agent: bool = False,
     follow_redirects: bool = True,
     verify_ssl: bool = True,
@@ -659,6 +626,10 @@ async def make_request(
     `total_timeout` is how many seconds the whole call can last, the waits
     between attempts included; `timeout_request` is for each connection, read
     or write. Raise it, or pass None, for a long download or many attempts.
+
+    `exception_sleep` is how many seconds pass between attempts, doubled each
+    time after a 429, or what the server asks with `Retry-After` if it is
+    more; None for what it asks, or 2, 4, 8, then 10.
 
     The cookies received are sent again within the call, after a redirect or a
     retry, and then forgotten: calls for different users do not mix. With

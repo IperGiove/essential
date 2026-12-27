@@ -12,6 +12,7 @@ response. All take `http://` and `https://` URLs.
 - [Cookies and sessions](#cookies-and-sessions)
 - [Limits](#limits)
 - [Parameters](#parameters)
+- [Upgrading from 0.35](#upgrading-from-035)
 - [Upgrading from 0.34](#upgrading-from-034)
 - [Upgrading from 0.33](#upgrading-from-033)
 
@@ -42,7 +43,14 @@ asyncio.run(main())
 ```
 
 A `Response` has `status_code`, `text`, `content` (bytes), `json()`, `headers`
-(names in lowercase) and `url` (after redirects).
+(names in lowercase) and `url` (after redirects). `text` is made from `content`
+when you first read it: for an image or a PDF, read only `content`.
+
+`make_request` and `AsyncRequest` tell the site they are `python-httpx`. With
+`add_user_agent=True` they say Chrome, which is enough for a site that reads only
+the `User-Agent`. The connection and the other headers stay those of Python: a
+site that compares them sees that it is not Chrome. Then use `make_request_cffi`,
+where all of them are Chrome's.
 
 `AsyncRequest` is used with `async with`; `.request()` takes the URL and the
 parameters of each call:
@@ -168,7 +176,7 @@ win over those of the client.
 | `total_timeout` | 300 | x | Seconds for the whole request, or `None` |
 | `max_body_bytes` | 100 MB | x | Or `None`. `"playwright"` checks it when the page is ready |
 
-`Retry` has `attempts` (3), `exception_sleep` (10 for every kind), `jitter`,
+`Retry` has `attempts` (3), `exception_sleep` (`None`), `jitter`,
 `retry_status_codes`, `no_retry_status_codes`, `retry_post` and `skip_response`.
 They mean what they do in the functions, where `attempts` is `max_attempt`: see
 [When a request is repeated](#when-a-request-is-repeated).
@@ -244,10 +252,19 @@ A client works in one event loop: do not use it in two `asyncio.run`.
 connection nobody knows whether the server did it, and a second one could do it
 twice. When repeating is harmless (a search, a query), pass `retry_post=True`.
 
-Between attempts it waits `exception_sleep` seconds: 10 for `make_request` and
-`AsyncRequest`, 5 for the other two. After a 429 the wait grows,
-`exception_sleep` × 1, 2, 4 ... by attempt, up to 120 s. `jitter` (0.1) adds up
-to 10% at random. The `Retry-After` header is not read.
+Between attempts it waits the time the server asks with `Retry-After`, seconds or
+a date. If it does not, 2 s, then 4, 8, and 10 from there on. With
+`exception_sleep=5` it waits 5 s, and after a 429 5 × 1, 2, 4 ... by attempt, up
+to 120 s; or what `Retry-After` asks, if that is more. `jitter` (0.1) adds up to
+10% at random.
+
+A wait that does not fit in what is left of `total_timeout` is not started: the
+call ends at once, with the last answer it had. With `total_timeout=None` it
+waits what the server asks, hours too.
+
+`download_icon` makes 3 attempts with these waits, and has no parameter for them:
+if a site asks for it, one call can last the 300 s of `total_timeout`. To wait
+less, put it in an `async with asyncio.timeout(30)`, that raises `TimeoutError`.
 
 ```python
 import asyncio
@@ -430,7 +447,8 @@ has, for itself alone, the limits of `make_request`, `make_request_cffi` or
 `make_request_playwright`, by its kind.
 
 - `make_request`: 20 connections for each domain. A call that waits longer than
-  `timeout_request` for one fails that attempt.
+  `timeout_request` for one fails that attempt. With `https://`, `http2=True` and
+  no proxy, the wait begins again each time one is free.
 - `AsyncRequest`: 20 connections in all.
 - `make_request_cffi`: 10 requests with `verify_ssl=True`, and 10 more with
   `False`.
@@ -479,7 +497,7 @@ Pass `url` first and everything else by name. **R** `make_request`,
 | `data` | | x | x | x | | Raw body, `str` or `bytes` |
 | `form_data` | | x | x | | | Form fields. Wins over `data` |
 | `files` | | x | x | | | `{field: (filename, content, content_type)}` |
-| `add_user_agent` | `False` | x | x | | | A random browser `User-Agent`; a fixed one without `esuls[scraping]` |
+| `add_user_agent` | `False` | x | x | | | The `User-Agent` of a recent Chrome on Windows, always the same. It replaces yours |
 | `follow_redirects` | `True` | x | x | | | The other two always follow |
 | `proxy` | | x | x | | | Proxy URL. The user and the password can be written as they are: only a `%` followed by two hexadecimal digits has to be `%25` |
 | `verify_ssl` | `True` | x | | x | | `False`: no certificate check, never with secrets. `AsyncRequest(verify_ssl=)` |
@@ -488,7 +506,7 @@ Pass `url` first and everything else by name. **R** `make_request`,
 | `timeout_request` | 60, 60, 30, 15 | x | x | x | x | Seconds, see [Limits](#limits) |
 | `total_timeout` | 300 | x | x | x | x | Seconds, or `None` |
 | `max_attempt` | 3 | x | x | x | x | |
-| `exception_sleep` | 10, 10, 5, 5 | x | x | x | x | Seconds between attempts |
+| `exception_sleep` | `None` | x | x | x | x | Seconds between attempts, more after a 429. `None`: 2, 4, 8, then 10. See [When a request is repeated](#when-a-request-is-repeated) |
 | `jitter` | 0.1 | x | x | x | x | |
 | `retry_status_codes` | | x | x | x | x | More statuses to repeat |
 | `no_retry_status_codes` | | x | x | x | x | Statuses not to repeat |
@@ -534,6 +552,22 @@ async def main():
 
 asyncio.run(main())
 ```
+
+## Upgrading from 0.35
+
+From 0.34.1 too: up to 0.35 the requests did not change.
+
+`esuls[scraping]` no longer installs fake-useragent. Uninstall it if nothing else
+of yours uses it.
+
+| Before | Now | For the old behaviour |
+|---|---|---|
+| Without `exception_sleep` it waited 10 s between attempts, 5 in `make_request_cffi` and `make_request_playwright`; after a 429 more, up to 120 | 2 s, then 4, 8, and 10 from there on, after a 429 too. A call that fails three times waits 6 s in all | `exception_sleep=10`, or 5: as before, after a 429 too |
+| `Retry-After` was ignored | It waits what the server asks, also with an `exception_sleep` that is less. If that does not fit in `total_timeout` (300 s), the call ends at once | No option |
+| `download_icon` waited 10 s and 10 s between its 3 attempts, or 10 and 20 after a 429 | 2 and 4 s, or what `Retry-After` asks: up to 300 s in all | No option. `asyncio.timeout` for a limit |
+| `add_user_agent=True` sent a `User-Agent` at random at each call, two times in three of a phone or a tablet: a site could answer with its mobile page. `download_icon` did too | One, of Chrome on Windows | Without `add_user_agent`, `headers={"User-Agent": UserAgent().random}`, with fake-useragent installed |
+| `text` was ready with the `Response` | It is made when it is first read, and kept; to compare, copy or pickle the response reads it. It takes 3 ms a MB, 30 if the body is not text | Read `response.text` as soon as you have it |
+| `vars(response)` had the fields | It has no `text` until it is read, and has private names: `Response(**vars(response))` raises `TypeError`. Not with `make_request_playwright`, where nothing changes | `dataclasses.asdict(response)`, or `dataclasses.replace(response)` for another one |
 
 ## Upgrading from 0.34
 
