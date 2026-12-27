@@ -22,6 +22,7 @@ uses::
 Accessing a feature whose extra isn't installed raises a clear ImportError that
 names the extra to install.
 """
+import sys
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version as _pkg_version
 from typing import TYPE_CHECKING
@@ -117,9 +118,10 @@ _LAZY = {
 
 def _database():
     """Its module, by a statement that Nuitka sees: it puts in a program the
-    modules it finds in those, and nobody names this one for it."""
-    import esuls.db_cli
-    return esuls.db_cli
+    modules it finds in those, and nobody names this one for it. Not by its name in
+    the package: it is not there if this was imported again, and would come here."""
+    import esuls.db_cli  # noqa: F401
+    return sys.modules["esuls.db_cli"]
 
 
 def __getattr__(name: str):

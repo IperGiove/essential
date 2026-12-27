@@ -71,13 +71,16 @@ def _seconds(date: str) -> Optional[float]:
 def _retry_after(response: Response) -> float:
     """The seconds the server asks to wait, with a number or a date; 0 if it does
     not, or if that is not valid or is past. The date is of its clock, that can be
-    far from ours: the time there is in `Date`."""
+    far from ours: the time there is in `Date`, plus the seconds in `Age` if a cache
+    had the answer."""
     value = response.headers.get("retry-after", "")
     try:
         wait = float(value)
     except ValueError:
-        until, now = _seconds(value), _seconds(response.headers.get("date", ""))
-        wait = 0 if until is None else until - (time.time() if now is None else now)
+        until, sent = _seconds(value), _seconds(response.headers.get("date", ""))
+        age = response.headers.get("age", "")
+        now = time.time() if sent is None else sent + (float(age) if age.isdecimal() else 0)
+        wait = 0 if until is None else until - now
     return wait if 0 < wait < math.inf else 0
 
 

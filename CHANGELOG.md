@@ -44,8 +44,8 @@
 - A `Retry-After` that does not fit in what is left of `total_timeout` ends the
   call at once, with the answer it had.
 - `download_icon` has these waits too, and no parameter for them: 2 and 4 s
-  between its 3 attempts, it was 10 and 10, or what `Retry-After` asks, up to
-  300 s in all.
+  between its 3 attempts, or what `Retry-After` asks, up to 300 s in all. It was
+  10 and 10, or 10 and 20 after a 429.
 - `make_request` stays connected to the last 300 domains, not 100. With more than
   100 in turn each call had to connect again. It keeps 500 connections in all, or
   those that the calls in progress need if they are more: there was no such limit,

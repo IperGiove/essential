@@ -135,6 +135,21 @@ def test_a_compiler_finds_the_database():
     assert "esuls.db_cli" in imported
 
 
+def test_the_database_after_the_package_is_imported_again():
+    """A program that reloads can forget the package and not its modules."""
+    proc = _run("""
+        import sys, esuls
+        first = esuls.AsyncDB
+        del sys.modules["esuls"]
+        import esuls
+        try:
+            print(esuls.AsyncDB is first)
+        except RecursionError as e:
+            print(type(e).__name__)
+    """)
+    assert proc.stdout.split() == ["True"], proc.stderr
+
+
 def test_requests_do_not_import_the_database():
     """SQLAlchemy is more than half of the time to import both. It loads with the
     first name of the database, and `esuls.db_cli` is there as before."""

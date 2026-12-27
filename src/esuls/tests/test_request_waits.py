@@ -145,6 +145,21 @@ async def test_a_server_with_another_clock(server, waits, client, ahead):
     assert waits == [5]
 
 
+@pytest.mark.parametrize("client", [make_request, make_request_cffi])
+@pytest.mark.parametrize("age, expected", [
+    ("240", 60), ("0", 300), ("", 300), ("-240", 300), ("4 minutes", 300), ("nan", 300),
+    pytest.param("9" * 5000, 2, id="too large"),
+])
+async def test_an_answer_that_a_cache_has_kept(server, waits, client, age, expected):
+    """Its `Date` is of 240 s ago, and it says so in `Age`. Without a valid one it
+    counts as an answer of now. An `Age` with no end leaves a date that is past."""
+    sent = time.time() - 240
+    lines = [f"Retry-After: {formatdate(sent + 300, usegmt=True)}", f"Date: {formatdate(sent, usegmt=True)}", f"Age: {age}"]
+    server.reply = lambda _: ([503, 200][len(server.requests) - 1], lines, b"{}")
+    assert (await client(server.url, total_timeout=None)).status_code == 200
+    assert waits == [expected]
+
+
 @pytest.mark.parametrize("date", ["", "now", "0", "Wed, 41 Oct 2065 07:28:00 GMT"])
 async def test_a_server_with_a_clock_that_is_not_valid(server, waits, date):
     lines = [f"Retry-After: {formatdate(time.time() + 60, usegmt=True)}", f"Date: {date}"]

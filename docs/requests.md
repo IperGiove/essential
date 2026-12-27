@@ -575,7 +575,7 @@ of yours uses it.
 | `download_icon` waited 10 s and 10 s between its 3 attempts, or 10 and 20 after a 429 | 2 and 4 s, or what `Retry-After` asks: up to 300 s in all | No option. `asyncio.timeout` for a limit |
 | `add_user_agent=True` sent a `User-Agent` at random at each call, two times in three of a phone or a tablet: a site could answer with its mobile page. `download_icon` did too | One, of Chrome on Windows | Without `add_user_agent`, `headers={"User-Agent": UserAgent().random}`, with fake-useragent installed |
 | `text` was ready with the `Response` | It is made when it is first read, and kept; to compare, copy or pickle the response reads it. It takes 3 ms a MB, 30 if the body is not text | Read `response.text` as soon as you have it |
-| `vars(response)` had the fields | It has no `text` until it is read, and has private names: `Response(**vars(response))` raises `TypeError` | `dataclasses.asdict(response)`, or `dataclasses.replace(response)` for another one |
+| `vars(response)` had the fields | It has no `text` until it is read, and has private names: `Response(**vars(response))` raises `TypeError`. Not with `make_request_playwright`, where nothing changes | `dataclasses.asdict(response)`, or `dataclasses.replace(response)` for another one |
 
 ## Upgrading from 0.34
 

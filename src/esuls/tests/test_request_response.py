@@ -11,7 +11,9 @@ import tracemalloc
 
 import pytest
 
-from esuls.request_cli import AsyncRequest, Response, make_request, make_request_cffi
+from esuls.request_cli import (
+    AsyncRequest, Response, make_request, make_request_cffi, make_request_playwright,
+)
 
 both = pytest.mark.parametrize("client", [make_request, make_request_cffi])
 
@@ -99,6 +101,21 @@ async def test_what_goes_in_a_pickle(client, server, options):
     for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
         read = pickle.loads(pickle.dumps(response, protocol))
         assert vars(read) == state and read == response
+
+
+async def test_vars_of_a_response(server, browser):
+    """What the guide says: only that of Playwright has all the fields at once."""
+    names = [field.name for field in dataclasses.fields(Response)]
+    browser.answers = [200]
+    response = await make_request_playwright(server.url, wait_seconds=0)
+    assert list(vars(response)) == names
+    assert Response(**vars(response)) == response
+    for client in (make_request, make_request_cffi):
+        response = await client(server.url)
+        assert "text" not in vars(response)
+        with pytest.raises(TypeError):
+            Response(**vars(response))
+        assert Response(**dataclasses.asdict(response)) == response
 
 
 def test_a_pickle_of_0_34_1():
