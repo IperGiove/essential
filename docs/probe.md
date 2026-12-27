@@ -75,7 +75,7 @@ Details that change how a result reads:
 - `auth` stops at the first defence: a 429, or, after a normal answer, a 403,
   503, 423 or a message such as "too many attempts". If 3 attempts time out and
   none was ever answered, it asks for the base URL once (not counted in the
-  report): if that is silent too, it stops.
+  report): if no status line comes from it either, it stops.
 - `ratelimit` and `auth` report "could not be assessed" when requests are
   answered but none normally: check the path, the method and the data sent. When
   none is answered there is no finding, only the error.
@@ -263,7 +263,7 @@ and `tls_port` (the `port` of `check_tls`). It does not take the `path` of
 | Before | Now | For the old behaviour |
 |---|---|---|
 | A response that kept arriving had no time limit | It ends after 3 times `--timeout` and is a failure | No switch: raise `--timeout` |
-| `auth` sent all its attempts to a target that answered none | If they time out and the base URL is silent too: 3, and one request for the base URL. Attempts refused or closed at once are all still sent | No switch. The report said "target unreachable" then too |
+| `auth` sent all its attempts to a target that answered none | If they time out and the base URL sends no status line either: 3, and one request for the base URL. Attempts refused or closed at once are all still sent | No switch. The report said "target unreachable" then too |
 | Each check of `full` opened its own connections | `headers`, `exposed`, `cors`, `methods`, `paths` share them | Run each check with its own command |
 | A body was decoded from every coding httpx knows: `gzip`, `deflate`, several one over the other, and `br` and `zstd` with their packages installed, which were then asked for | One layer of `gzip` or `deflate`; anything else is kept as it arrived, and only these two are asked for | No switch |
 | A `client` of your own chose `Accept-Encoding` | The probe sends `gzip, deflate` | `ProbeOptions(headers={"Accept-Encoding": ...})`, or `-H` |

@@ -111,6 +111,7 @@ class Session:
         self.requests = 0
         self.failures = 0
         self.timeouts = 0                    # the failures that cost the whole timeout
+        self.answered = False                # a status line has arrived
         self.errors: list[str] = []
         self._t0 = time.monotonic()
 
@@ -155,6 +156,7 @@ class Session:
                 method, url, headers=self._headers(headers), content=data,
                 timeout=self.options.timeout,
             ) as r:
+                self.answered = True
                 body = await _read_body(r, max_bytes)
                 cl = r.headers.get("content-length")
                 size = int(cl) if cl and cl.isdigit() else len(body)
@@ -168,9 +170,11 @@ class Session:
             return None
 
     async def base_answers(self) -> bool:
-        """Whether the base URL answers. Not counted among this session's requests."""
+        """Whether the base URL sends a status line, whatever becomes of the body.
+        Not counted among this session's requests."""
         async with Session(self.target, self.options, self._client) as other:
-            return await other.fetch("/", max_bytes=4096) is not None
+            await other.fetch("/", max_bytes=4096)
+            return other.answered
 
     def finalize(self, report, check: str) -> None:
         """Record per-check stats; flag a fully unreachable target as an error."""

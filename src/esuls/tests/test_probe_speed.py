@@ -169,6 +169,37 @@ async def test_auth_goes_on_after_attempts_dropped_at_once():
     assert rep.findings[0].title.startswith("No login lockout")
 
 
+def late_body(h):
+    """A status line at once, a body that outlasts the deadline."""
+    h.send_response(200)
+    h.send_header("Content-Length", "1000")
+    h.end_headers()
+    time.sleep(1.5)
+    h.close_connection = True
+
+
+def broken_gzip(h):
+    reply(h, 200, b"not gzip at all", [("Content-Encoding", "gzip")])
+
+
+@pytest.mark.parametrize("home", [late_body, broken_gzip])
+async def test_auth_takes_a_status_line_on_the_base_url_as_an_answer(home):
+    posts = []
+
+    def handle(h):
+        if h.path != "/login":
+            return home(h)
+        posts.append(1)
+        if len(posts) <= 3:
+            return say_nothing(h)
+        reply(h, 401 if len(posts) < 7 else 429, b"no")
+
+    with serving(handle) as (url, _):
+        rep = await check_auth(url, QUICK, max_attempts=10)
+    assert [f.title for f in rep.findings] == ["Login lockout fired at attempt #4 (429)"]
+    assert rep.errors == []
+
+
 # ── a response that never ends ────────────────────────────────────────────
 
 def drip(h):
