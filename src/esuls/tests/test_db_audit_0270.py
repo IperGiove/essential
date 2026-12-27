@@ -788,7 +788,8 @@ async def test_save_with_conn_gives_the_loop_a_step(tmp_path, monkeypatch):
     async with db.transaction() as conn:
         now = [time.monotonic()]
         monkeypatch.setattr(db_cli, "monotonic", lambda: now[0])
-        db_cli._yielded.t = now[0]
+        # Put back too: left ahead of the real clock, the next test got no step.
+        monkeypatch.setattr(db_cli._yielded, "t", now[0])
         before = steps[0]
         for i in range(50):
             now[0] += 0.003
