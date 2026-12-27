@@ -31,8 +31,13 @@ class _Owner:
 
     def __init__(self, proxy: Optional[str] = None) -> None:
         self.proxy = proxy
-        # The httpx clients for the next attempts, from the least recently used.
+        # The httpx clients for the next attempts; the keys of those that no attempt
+        # has, from the one unused for longest; the connections of them all; and the
+        # tasks that close some, because they were too many.
         self.domain_clients: dict[str, _PooledClient] = {}
+        self.idle: dict[str, None] = {}
+        self.connections = 0
+        self.making_room: set[asyncio.Task] = set()
         self.closings = 0  # of those clients: a call can tell if there was one meanwhile
         self.cffi_sessions: dict[bool, Any] = {}            # by verify_ssl
         self.chromium: Optional[_Chromium] = None
@@ -57,10 +62,13 @@ class _Owner:
             if not limit.expired():
                 limit.reschedule(asyncio.get_running_loop().time())
 
-    def retire(self, key: str) -> None:
+    def retire(self, key: str) -> asyncio.Task:
         """Take a client away from the attempts to come: the next one makes
-        another. It is closed when those that have it are over."""
-        self.in_background(self.domain_clients.pop(key).close(), key)
+        another. The task closes it when those that have it are over."""
+        pooled = self.domain_clients.pop(key)
+        self.idle.pop(key, None)
+        self.connections -= pooled.connections
+        return self.in_background(pooled.close(), key)
 
     def close_domain_clients(self, prefixes: tuple[str, ...]) -> list[asyncio.Task]:
         """End the attempts in progress with the clients whose key begins with

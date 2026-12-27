@@ -3,9 +3,11 @@ The clients make_request keeps, one per domain: which ones it closes, and when.
 And how more calls than their connections wait.
 """
 import asyncio
+import sys
 from functools import partial
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from esuls.request_cli import (
@@ -17,14 +19,15 @@ from esuls.tests._server import Http2Server
 
 @pytest.fixture
 def limits(monkeypatch):
-    def set_limits(*, seconds=30.0, clients=300):
+    def set_limits(*, seconds=30.0, clients=300, connections=500):
         monkeypatch.setattr(_httpx, "_KEEPALIVE_SECONDS", seconds)
         monkeypatch.setattr(_httpx, "_MAX_DOMAIN_CLIENTS", clients)
+        monkeypatch.setattr(_httpx, "_MAX_ALL_CONNECTIONS", connections, raising=False)
     return set_limits
 
 
 def pooled():
-    """The domains that have a client, from the least recently used."""
+    """The domains that have a client."""
     return [key.removesuffix(":h2:v") + "/" for key in _req_loop_state().domain_clients]
 
 
@@ -65,6 +68,87 @@ async def test_over_the_cap_the_least_recently_used_is_closed(server, limits):
         await make_request(url)
     assert pooled() == [a, d, e]
     assert await open_connections(server, 3) == 3
+
+
+async def test_over_the_connections_the_least_recently_used_are_closed(server, limits):
+    """Those of all the domains together; a domain can have many."""
+    limits(connections=4)
+    server.hold = SimpleNamespace(wait=partial(asyncio.sleep, 0.05))
+    a, b, c, d = server.url, *[await server.listen() for _ in range(3)]
+    for url, calls in ((a, 1), (b, 2), (a, 1), (c, 1)):
+        await asyncio.gather(*[make_request(url) for _ in range(calls)])
+    assert sorted(pooled()) == sorted([a, b, c])
+    await make_request(d)
+    assert sorted(pooled()) == sorted([a, c, d])
+    assert await open_connections(server, 3) == 3
+    # With more than that in progress, nothing else is kept.
+    await asyncio.gather(*[make_request(d) for _ in range(6)])
+    assert pooled() == [d]
+    assert await open_connections(server, 6) == 6
+
+
+async def test_the_connections_are_counted_again_when_the_site_closes_them(server, limits):
+    limits(connections=4)
+    server.reply = lambda request: (200, ["Connection: close"], b"")
+    urls = [server.url, *[await server.listen() for _ in range(5)]]
+    for url in urls:
+        await asyncio.gather(*[make_request(url) for _ in range(3)])
+    assert sorted(pooled()) == sorted(urls)
+
+
+async def test_a_connection_is_opened_after_those_that_make_room_are_closed(server, limits, monkeypatch):
+    limits(connections=1)
+    closed, close = asyncio.Event(), httpx.AsyncClient.aclose
+
+    async def slow_close(client):
+        await closed.wait()
+        await close(client)
+
+    await make_request(server.url)
+    monkeypatch.setattr(httpx.AsyncClient, "aclose", slow_close)
+    calls = [asyncio.create_task(make_request(await server.listen())) for _ in range(2)]
+    try:
+        await asyncio.sleep(0.2)
+        assert server.accepted == 1
+    finally:
+        closed.set()
+    assert [(await call).status_code for call in calls] == [200, 200]
+
+
+OPEN_FILES = """
+import asyncio, resource, sys
+from loguru import logger
+from esuls.request_cli import make_request
+logger.remove()
+resource.setrlimit(resource.RLIMIT_NOFILE, (1024, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
+
+async def main():
+    some = asyncio.Semaphore(30)
+    async def ask(url):
+        async with some:
+            return await asyncio.gather(*[make_request(url, max_attempt=1) for _ in range(20)])
+    answers = await asyncio.gather(*[ask(url) for url in sys.argv[1:]])
+    print(sum(answer is None for twenty in answers for answer in twenty))
+
+asyncio.run(main())
+"""
+
+
+async def test_60_domains_with_1024_open_files(server):
+    """30 at a time, each with 20 calls at once. With 20 connections kept for each
+    there was no file left for the others."""
+    resource = pytest.importorskip("resource")
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+    try:
+        server.hold = SimpleNamespace(wait=partial(asyncio.sleep, 0.05))
+        urls = [await server.listen() for _ in range(60)]
+        program = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", OPEN_FILES, *urls, stdout=asyncio.subprocess.PIPE)
+        failed, _ = await program.communicate()
+        assert int(failed) == 0
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
 
 
 async def test_an_attempt_in_progress_keeps_its_client(server, limits):

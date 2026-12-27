@@ -50,8 +50,11 @@ _LIMITS = httpx.Limits(
 )
 # A client that has lost so many of its connections, see `_watch`, is replaced.
 _MAX_LOST_CONNECTIONS = 10
-# Clients kept for the domains used last; those of the attempts in progress can be more.
+# Clients kept for the domains used last, and connections of all of them together:
+# each is an open file, and a program can often have 1024. The attempts in progress
+# can have more of both, and then those that no attempt uses are closed.
 _MAX_DOMAIN_CLIENTS = 300
+_MAX_ALL_CONNECTIONS = 500
 
 # That of the most used browser, for `add_user_agent`. The connection still is the
 # one of Python: where it matters, `make_request_cffi` has Chrome's. A test asks
@@ -117,6 +120,8 @@ class _PooledClient:
     attempts: dict[asyncio.Timeout, bool] = field(default_factory=dict)
     given_back: asyncio.Event = field(default_factory=asyncio.Event)
     lost: int = 0           # connections that httpcore counts and nobody can use
+    sockets: list[Any] = field(default_factory=list)  # of its connections, the closed ones too
+    connections: int = 0    # that it has, or its attempts can ask for: see `_count_connections`
     turns: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(_MAX_CONNECTIONS))
     turns_are_over: bool = False
 
@@ -235,10 +240,12 @@ async def _domain_client(
         await pooled.turn(timeout)
         if pool.get(key) is pooled:
             break
+    owner.idle.pop(key, None)
     waiting = asyncio.timeout_at(None)
     try:
         async with waiting:
             pooled.attempts[waiting] = False
+            _count_connections(owner, pooled)
             _close_idle_clients(owner)
             yield _with_cookies(pooled.client, jar), _watch(owner, key, pooled, waiting)
     except TimeoutError:
@@ -250,22 +257,37 @@ async def _domain_client(
         pooled.given_back.set()
         pooled.turns.release()
         if pool.get(key) is pooled:
-            pool[key] = pool.pop(key)  # last: the pool goes by last use
+            _count_connections(owner, pooled)
+            if not pooled.attempts:
+                owner.idle[key] = None
 
 
 def _close_idle_clients(owner: _Owner) -> None:
-    """Close the clients unused for `_KEEPALIVE_SECONDS`, and the least recently
-    used of the others while there are more than `_MAX_DOMAIN_CLIENTS`.
+    """Close the clients unused for `_KEEPALIVE_SECONDS`, and those unused for
+    longest while there are more than `_MAX_DOMAIN_CLIENTS`, or all have more than
+    `_MAX_ALL_CONNECTIONS`.
 
     A client looks at its idle connections only when it is used: that of a
     domain never asked again would keep them for ever, one socket each.
     """
-    pool = owner.domain_clients
-    while (key := next((k for k, p in pool.items() if not p.attempts), None)) is not None:
-        if (len(pool) <= _MAX_DOMAIN_CLIENTS
-                and time.monotonic() - pool[key].last_used < _KEEPALIVE_SECONDS):
+    while owner.idle:
+        key, too_many = next(iter(owner.idle)), owner.connections > _MAX_ALL_CONNECTIONS
+        if (not too_many and len(owner.domain_clients) <= _MAX_DOMAIN_CLIENTS
+                and time.monotonic() - owner.domain_clients[key].last_used < _KEEPALIVE_SECONDS):
             break
-        owner.retire(key)
+        closing = owner.retire(key)
+        if too_many:  # those about to be opened wait for it: see `_watch`
+            owner.making_room.add(closing)
+            closing.add_done_callback(owner.making_room.discard)
+
+
+def _count_connections(owner: _Owner, pooled: _PooledClient) -> None:
+    """Count again those of a client in the pool, when an attempt begins or ends: the
+    open ones, or one for each attempt if these are more."""
+    pooled.sockets = [socket for socket in pooled.sockets if socket.fileno() != -1][-_MAX_CONNECTIONS:]
+    connections = max(len(pooled.sockets), min(len(pooled.attempts), _MAX_CONNECTIONS))
+    owner.connections += connections - pooled.connections
+    pooled.connections = connections
 
 
 @asynccontextmanager
@@ -301,9 +323,10 @@ def _watch(
     owner: _Owner, key: str, pooled: _PooledClient, waiting: asyncio.Timeout,
 ) -> Callable[..., Coroutine[Any, Any, None]]:
     """The `trace` that httpcore calls at each step of an attempt with `pooled`,
-    the client `key`, from when it is given a connection. With HTTP/2 no other has
-    to wait for one. And it does what httpcore, up to 1.0.9, the last, does not
-    when the TLS handshake fails:
+    the client `key`, from when it is given a connection. It takes note of the
+    sockets, and opens none before those that make room for it are closed. With HTTP/2
+    no other has to wait for one. And it does what httpcore, up to 1.0.9, the last,
+    does not when the TLS handshake fails:
 
     - it closes the connection, that a cancellation leaves open;
     - through a proxy, the connection keeps its place in the client for ever, one
@@ -320,6 +343,9 @@ def _watch(
         layer, _, step = event.partition(".")
         if step == "connect_tcp.complete":
             connection = info["return_value"]
+            pooled.sockets.append(connection.get_extra_info("socket"))
+        elif step == "connect_tcp.started" and owner.making_room:
+            await asyncio.wait(owner.making_room)
         elif step == "start_tls.failed":
             pooled.lost += layer != "connection"
             if pooled.lost >= _MAX_LOST_CONNECTIONS and owner.domain_clients.get(key) is pooled:
