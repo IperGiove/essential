@@ -6,7 +6,7 @@ import contextlib
 import contextvars
 import datetime
 import enum
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from time import monotonic
 
 import pytest
@@ -195,3 +195,130 @@ async def test_a_write_done_in_a_block_is_not_told_cancelled(rows, monkeypatch, 
         await task
     assert [int(done) for done in seen] == [1]
     assert (await rows.get_by_id("k")).n == 0
+
+
+# ─── where the caller is handling an exception ───────────────────────────
+
+class _Ours(BaseException):
+    pass
+
+
+def _handling(error):
+    async def _handler(write):
+        try:
+            raise error
+        except type(error):
+            await write()
+    return _handler
+
+
+async def _closing_a_generator(write):
+    async def _rows():
+        try:
+            yield
+        finally:
+            await write()
+    rows = _rows()
+    await anext(rows)
+    await rows.aclose()
+
+
+async def _cancelled(write):
+    async def _work():
+        try:
+            await asyncio.sleep(10)
+        finally:
+            await write()
+    task = asyncio.create_task(_work())
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def _ending_a_task_group(write):
+    async def _work():
+        try:
+            await asyncio.sleep(10)
+        finally:
+            await write()
+
+    async def _fails():
+        raise ValueError
+    with pytest.raises(ExceptionGroup):
+        async with asyncio.TaskGroup() as group:
+            group.create_task(_work())
+            group.create_task(_fails())
+            await _work()
+
+
+_HANDLERS = {
+    "nothing": lambda write: write(),
+    "an error": _handling(ValueError()),
+    "a Ctrl-C": _handling(KeyboardInterrupt()),
+    "SystemExit": _handling(SystemExit()),
+    "CancelledError": _handling(asyncio.CancelledError()),
+    "GeneratorExit": _handling(GeneratorExit()),
+    "a BaseException": _handling(_Ours()),
+    "a group of them": _handling(BaseExceptionGroup("", [KeyboardInterrupt()])),
+    "the close of a generator": _closing_a_generator,
+    "a cancellation": _cancelled,
+    "the end of a TaskGroup": _ending_a_task_group,
+}
+
+
+@pytest.mark.parametrize("handler", _HANDLERS)
+@pytest.mark.parametrize("name", [*_GOOD, "save, a value refused, skip_errors"])
+@pytest.mark.parametrize("where", ["alone", "in a block of its own", "in a block"])
+async def test_a_write_in_a_handler(rows, where, name, handler):
+    """What the caller is handling is not of the write: a loop of good `save`s in the `finally` of
+    a generator that was being closed, or after a Ctrl-C, held the others to its end."""
+    write = _GOOD.get(name) or (lambda db, conn: _WRITES[name](db, conn=conn))
+    steps = []
+
+    async def _write(conn=None):
+        await rows.save(_Row("k"), conn=conn)
+        steps.append(await _gives_a_step(write, rows, conn))
+
+    async def _write_in_a_block():
+        async with rows.transaction() as conn:
+            await _write(conn)
+    if where == "alone":
+        await _HANDLERS[handler](_write)
+    elif where == "in a block of its own":
+        await _HANDLERS[handler](_write_in_a_block)
+    else:
+        async with rows.transaction() as conn:
+            await _HANDLERS[handler](lambda: _write(conn))
+    assert steps and all(steps)
+
+
+# ─── a key of two columns ────────────────────────────────────────────────
+
+@dataclass
+class _TwoKeys:
+    a: str = field(default="", metadata={"primary_key": True})
+    b: str = field(default="", metadata={"primary_key": True})
+    n: int = 0
+
+
+@pytest.mark.parametrize("name", [
+    "save", "delete", "get_by_id", "update_fields", "update_fields, an expression"])
+async def test_a_call_by_a_key_of_two_columns(tmp_path, name):
+    call = {
+        "save": lambda db, **kw: db.save(_TwoKeys("a", "b"), **kw),
+        "delete": lambda db, **kw: db.delete("a", **kw),
+        "get_by_id": lambda db: db.get_by_id("a"),
+        "update_fields": lambda db, **kw: db.update_fields("a", n=1, **kw),
+        "update_fields, an expression":
+            lambda db, **kw: db.update_fields("a", n=db.col("n") + 1, **kw),
+    }[name]
+    db = AsyncDB(tmp_path / "x.db", "rows", _TwoKeys)
+    await db.count()
+    with pytest.raises(ValueError, match="single primary key"):
+        await call(db)
+    assert await _gives_a_step(call, db)
+    if name != "get_by_id":
+        async with db.transaction() as conn:
+            assert await _gives_a_step(call, db, conn=conn)
+    await db.close()

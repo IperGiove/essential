@@ -4,7 +4,6 @@ import asyncio
 import contextlib
 import functools
 import sqlite3
-import sys
 import uuid
 import warnings
 from collections.abc import Callable, Iterable, Iterator
@@ -52,12 +51,20 @@ def _savepoint(conn: Connection) -> Iterator[None]:
     conn.exec_driver_sql("RELEASE esuls_batch")
 
 
+# What ends a write that may await nothing more: it is being closed, or a Ctrl-C has come.
+# Caught by the write itself: `sys.exception()` gives those its caller is handling too, and
+# there, as in the `finally` of a generator that is closed, a loop of writes gave no step.
+_AT_ONCE = (GeneratorExit, KeyboardInterrupt, SystemExit)
+
+# The `conn` of a write that gives no step.
+_NO_STEP: Any = object()
+
+
 async def _step_after(conn: Any) -> None:
     """The step the loop is due (`_step_if_due`) after a write, however it ended: a loop over
     rows that are all refused would hold it to the end, and no timeout could stop it."""
-    error = sys.exception()
-    if not (error is None or isinstance(error, (Exception, asyncio.CancelledError))):
-        return          # nothing may be awaited: it is being closed, or a Ctrl-C has come
+    if conn is _NO_STEP:
+        return
     if _is_connection(conn):
         await _a_step()
     else:
@@ -306,6 +313,9 @@ class _Writing(_Reading[SchemaType]):
                     logger.warning(f"save(): DB error (skipped): {e}")
                     return False
                 raise
+        except _AT_ONCE:
+            conn = _NO_STEP
+            raise
         finally:
             if monotonic() - _yielded.t > _YIELD_EVERY:
                 await _step_after(conn)
@@ -375,6 +385,9 @@ class _Writing(_Reading[SchemaType]):
 
             return await self._write(_batch, conn, max_retries=max_retries,
                                      long=conn is None or len(items) > _INLINE_LIMIT)
+        except _AT_ONCE:
+            conn = _NO_STEP
+            raise
         finally:
             if monotonic() - _yielded.t > _YIELD_EVERY:
                 await _step_after(conn)
@@ -425,6 +438,9 @@ class _Writing(_Reading[SchemaType]):
 
             return await self._write(_loop, conn, max_retries=max_retries,
                                      long=conn is None or len(items) > 10)
+        except _AT_ONCE:
+            conn = _NO_STEP
+            raise
         finally:
             if monotonic() - _yielded.t > _YIELD_EVERY:
                 await _step_after(conn)
@@ -456,6 +472,9 @@ class _Writing(_Reading[SchemaType]):
             return (await self._point_write(
                 stmt, stmt.bind({_PK_BIND: record_id}),
                 self._last_moves.deleting and self._is_long_delete(record_id))) > 0
+        except _AT_ONCE:
+            conn = _NO_STEP
+            raise
         finally:
             if monotonic() - _yielded.t > _YIELD_EVERY:
                 await _step_after(conn)
@@ -485,6 +504,9 @@ class _Writing(_Reading[SchemaType]):
             return await self._write(
                 lambda c: c.execute(stmt).rowcount, conn, max_retries=max_retries,
                 long=not self._bounded(filters, None) or self._moves().deleting)
+        except _AT_ONCE:
+            conn = _NO_STEP
+            raise
         finally:
             if monotonic() - _yielded.t > _YIELD_EVERY:
                 await _step_after(conn)
@@ -503,19 +525,8 @@ class _Writing(_Reading[SchemaType]):
         A column named `max_retries` or `conn` is updated like any other: see
         `_READ_KEYWORDS`.
         """
-        conn = self._columns_first(values, max_retries, conn)
-        for v in values.values():
-            if isinstance(v, ClauseElement):
-                # An SQL expression, `n=db.col("n") + 1`, has no value to bind for the
-                # compiled statement: `update_many` builds one, for this row. It gives the
-                # loop its step: see `_a_step` for why not again here.
-                if self._stamps_updated:
-                    values["updated_at"] = utcnow()
-                key: dict[str, Any] = {self._pk_column().name: record_id}
-                if conn is not None:        # None is a filter, if a column has the name
-                    key["conn"] = conn
-                return (await self.update_many(values, **key)) > 0
         try:
+            conn = self._columns_first(values, max_retries, conn)
             if not values:
                 return False
             for k in values:
@@ -524,6 +535,15 @@ class _Writing(_Reading[SchemaType]):
             # (an IdModel-only schema has no timestamp columns).
             if self._stamps_updated:
                 values["updated_at"] = utcnow()
+            for v in values.values():
+                if isinstance(v, ClauseElement):
+                    # An SQL expression, `n=db.col("n") + 1`, has no value to bind for the
+                    # compiled statement: `update_many` builds one, for this row.
+                    key: dict[str, Any] = {self._pk_column().name: record_id}
+                    if conn is not None:        # None is a filter, if a column has the name
+                        key["conn"] = conn
+                    conn = _NO_STEP     # it has given it: see `_a_step` for why not twice
+                    return (await self.update_many(values, **key)) > 0
             self._check_enums(values)
             params = {**values, _PK_BIND: record_id}
 
@@ -541,6 +561,9 @@ class _Writing(_Reading[SchemaType]):
             return (await self._point_write(
                 stmt, stmt.bind(params),
                 bool(self._last_moves.columns) and self._is_long_update(values))) > 0
+        except _AT_ONCE:
+            conn = _NO_STEP
+            raise
         finally:
             if monotonic() - _yielded.t > _YIELD_EVERY:
                 await _step_after(conn)
@@ -584,6 +607,9 @@ class _Writing(_Reading[SchemaType]):
             return await self._write(
                 lambda c: c.execute(stmt).rowcount, conn, max_retries=max_retries,
                 long=not self._bounded(filters, None) or self._is_long_update(values))
+        except _AT_ONCE:
+            conn = _NO_STEP
+            raise
         finally:
             if monotonic() - _yielded.t > _YIELD_EVERY:
                 await _step_after(conn)
