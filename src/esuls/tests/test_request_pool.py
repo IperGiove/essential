@@ -17,7 +17,7 @@ from esuls.tests._server import Http2Server
 
 @pytest.fixture
 def limits(monkeypatch):
-    def set_limits(*, seconds=30.0, clients=100):
+    def set_limits(*, seconds=30.0, clients=300):
         monkeypatch.setattr(_httpx, "_KEEPALIVE_SECONDS", seconds)
         monkeypatch.setattr(_httpx, "_MAX_DOMAIN_CLIENTS", clients)
     return set_limits

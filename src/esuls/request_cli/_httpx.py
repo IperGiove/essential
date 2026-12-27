@@ -51,7 +51,7 @@ _LIMITS = httpx.Limits(
 # A client that has lost so many of its connections, see `_watch`, is replaced.
 _MAX_LOST_CONNECTIONS = 10
 # Clients kept for the domains used last; those of the attempts in progress can be more.
-_MAX_DOMAIN_CLIENTS = 100
+_MAX_DOMAIN_CLIENTS = 300
 
 # That of the most used browser, for `add_user_agent`. The connection still is the
 # one of Python: where it matters, `make_request_cffi` has Chrome's. A test asks
@@ -646,7 +646,7 @@ async def make_request(
     client when `proxy` is set). Retry/backoff/skip-pattern semantics are
     the same as AsyncRequest.
     The client of a domain is closed when others are asked and it was not for
-    30 s, or when it is the oldest of more than 100.
+    30 s, or when it is the oldest of more than 300.
 
     None if it fails, also for a URL that cannot be requested (a warning says
     why); a mistake in the call, as a `json_data` that is not JSON, raises.

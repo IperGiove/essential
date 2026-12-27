@@ -30,6 +30,8 @@
   unless `Retry-After` asks for more.
 - A `Retry-After` that does not fit in what is left of `total_timeout` ends the
   call at once, with the answer it had.
+- `make_request` stays connected to the last 300 domains, not 100. With more than
+  100 in turn each call had to connect again.
 - `add_user_agent=True` sends the `User-Agent` of a recent Chrome on Windows, the
   same with every extra. It was one at random from a list of April 2025, that is
   no longer updated: phones two times in three, and Chrome 39 on an iPhone.

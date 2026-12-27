@@ -467,7 +467,7 @@ asyncio.run(main())
 ```
 
 **Closing**: `make_request` keeps a pool of clients, one for each domain, and
-closes by itself those not used for 30 s or beyond the last 100. Call
+closes by itself those not used for 30 s or beyond the last 300. Call
 `await close_shared_client()` (from `esuls.request_cli`) before your event loop
 ends: it closes the clients, the sessions and the browser of that loop, and
 forgets the cookies of `keep_cookies=True`. `AsyncRequest` closes itself.
@@ -556,6 +556,7 @@ of yours uses it.
 | Before | Now | For the old behaviour |
 |---|---|---|
 | With httpx, of the connections to a domain those beyond 10 were closed as soon as they were free | All 20 stay open for 30 s, for the next calls | No option. `close_domain_client(url)` closes them |
+| `make_request` kept the clients of the last 100 domains | Of the last 300. They have at least one socket each: if you ask that many in 30 s, look at `ulimit -n` | No option. `close_domain_client(url)` closes one, `close_shared_client()` all |
 | Without `exception_sleep` it waited 10 s between attempts, 5 in `make_request_cffi` and `make_request_playwright`; after a 429 more, up to 120 | 2 s, then 4, 8, and 10 from there on. A call that fails three times waits 6 s in all | `exception_sleep=10`, or 5 |
 | `Retry-After` was ignored | It waits what the server asks, also with an `exception_sleep` that is less. If that does not fit in `total_timeout` (300 s), the call ends at once | No option |
 | With `exception_sleep` too, the wait grew after a 429: × 1, 2, 4 ... up to 120 s | It is always the one you pass | No option |

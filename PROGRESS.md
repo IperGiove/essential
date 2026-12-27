@@ -3,7 +3,7 @@
 Open items only, at most 60 lines. Rewrite, never prepend; a closed item is deleted (git log keeps it).
 
 ## In progress
-- 0.35.0 of `request_cli/`, branch `speed-request`: still to do 300 domains.
+- 0.35.0 of `request_cli/`, branch `speed-request`: done, to review, merge and release.
 - Audit of `request_cli/`, `download_icon.py` and the HTTP part of `probe/`: bugs, speed (measured), Python quality
   (ruff and mypy, that CI runs on the database layer only). Candidates listed in `.audit/candidates-*.md` of the main
   checkout, none reproduced yet for icon and probe; the discovery on `request_cli/` is still to do.
