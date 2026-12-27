@@ -475,8 +475,9 @@ asyncio.run(main())
 **Closing**: `make_request` keeps a pool of clients, one for each domain, and
 closes by itself those not used for 30 s or beyond the last 300. Their
 connections stay open for the next calls, up to 500 in all: beyond, those of the
-domains unused for longest are closed. Each one is an open file (`ulimit -n`),
-and calls in progress can need more than 500: 20 for each domain. Call
+domains unused for longest are closed. A domain with a call in progress keeps
+its own, up to 20, so these can be more than 500: each one is an open file
+(`ulimit -n`). Call
 `await close_shared_client()` (from `esuls.request_cli`) before your event loop
 ends: it closes the clients, the sessions and the browser of that loop, and
 forgets the cookies of `keep_cookies=True`. `AsyncRequest` closes itself.

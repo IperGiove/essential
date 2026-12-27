@@ -48,8 +48,8 @@
   10 and 10, or 10 and 20 after a 429.
 - `make_request` stays connected to the last 300 domains, not 100. With more than
   100 in turn each call had to connect again. It keeps 500 connections in all, or
-  those that the calls in progress need if they are more: there was no such limit,
-  and 90 domains, 30 at a time with 20 calls each, needed more than 1024 files.
+  those of the domains with a call in progress if they are more. There was no such
+  limit: 90 domains, 30 at a time with 20 calls each, needed more than 1024 files.
 - `add_user_agent=True` sends the `User-Agent` of a recent Chrome on Windows, the
   same with every extra. It was one at random from a list of April 2025, that is
   no longer updated: phones two times in three, and Chrome 39 on an iPhone.

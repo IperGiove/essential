@@ -21,6 +21,8 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
 - httpcore 1.0.9, a call cancelled at one exact step: as its connection has been made or its answer has ended, one of the
   20 places is lost until the client is closed; as an HTTP/2 one begins, the others on it get a raw `ValueError`, or
   h2's `ProtocolError` if that connection is closing. 0.34.1 has both too.
+- httpx clients: the idle connections of a domain that still has a call in progress are not closed over the 500 (only
+  httpx's private pool could). 60 domains, 20 calls each and one of them long: over 1024 files, 0.34.1 stays at 709.
 - Audit, `download_icon.py` (no tests today): downloads up to 100 MB before its 10 MB limit; a name with `../` from the
   URL; image checks on the event loop.
 - Audit, `probe/`: no time limit for a whole response; checks one after another, each with new connections.
