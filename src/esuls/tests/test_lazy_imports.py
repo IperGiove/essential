@@ -46,6 +46,40 @@ def test_import_esuls_does_not_pull_the_heavy_stack():
     assert "OK" in proc.stdout
 
 
+def test_requests_do_not_import_the_database():
+    """SQLAlchemy is more than half of the time to import both. It loads with the
+    first name of the database, and `esuls.db_cli` is there as before."""
+    proc = _run(
+        """
+        import sys
+        from esuls import make_request
+        assert "sqlalchemy" not in sys.modules
+        import esuls
+        assert esuls.db_cli.AsyncDB is esuls.AsyncDB
+        assert "sqlalchemy" in sys.modules
+        print("OK")
+        """
+    )
+    assert "OK" in proc.stdout, proc.stderr
+
+
+def test_a_core_dependency_that_is_missing_is_named():
+    """It is not of an extra: there is none to suggest."""
+    proc = _run(
+        """
+        import sys
+        sys.modules["sqlalchemy"] = None
+        import esuls
+        try:
+            esuls.AsyncDB
+        except ModuleNotFoundError as e:
+            assert "sqlalchemy" in str(e) and "pip install" not in str(e), e
+            print("OK")
+        """
+    )
+    assert "OK" in proc.stdout, proc.stderr
+
+
 def test_pdf_package_does_not_import_pyhanko():
     """`esuls.pdf` must work with only the `pdf` extra: pyHanko (`pdf-sign`)
     loads on the first signature validation, not on import."""

@@ -16,6 +16,8 @@
   read, not for each response. A PDF of 50 MB takes 0.2 s instead of 1.8, the
   event loop does not stop, it did for 1.6 s, and the memory needed is that of the
   body, not five times as much.
+- `import esuls` and `from esuls import make_request` load SQLAlchemy only when a
+  name of the database is used.
 
 [Upgrading from 0.34.1](https://github.com/IperGiove/essential/blob/main/docs/requests.md#upgrading-from-0341)
 says what a caller can notice.
