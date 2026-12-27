@@ -4,7 +4,6 @@ import asyncio
 import functools
 import random
 from collections.abc import Awaitable, Callable
-from time import monotonic
 from typing import Any
 
 import sqlalchemy.exc as sa_exc
@@ -20,7 +19,6 @@ from .fsync import _commits_off_loop, _ticket_after_commit, _timed, _until_durab
 from .locks import _refuse_to_wait_for_itself, _transaction_here, _TransactionToTakeOver
 from .models import SchemaType
 from .statements import _FastStmt
-from .threads import _YIELD_EVERY, _a_step, _step_if_due, _yielded
 
 
 class _LockedWrites(_Core[SchemaType]):
@@ -40,19 +38,13 @@ class _LockedWrites(_Core[SchemaType]):
 
     async def _on_conn[T](
         self, conn: ConnLike, ready: Callable[[], tuple[Callable[[], T], bool]],
-        long: bool = False,
     ) -> T:
         """A `conn=` write: `ready()` gives it, and whether it is long. Then it runs in the
         writer thread, as the same write without `conn=` does. Inline, a batch of 50,000
         held the loop 959 ms, `save_each` of 20,000 5.7 s. The transaction holds the
-        lock, so the thread is free.
-
-        `long`, if known already: it gives the loop its step by itself (`_a_step`)."""
+        lock, so the thread is free."""
         if conn.__class__ is _TransactionConn:
-            result = await conn.in_turn(ready)
-            if not long and monotonic() - _yielded.t > _YIELD_EVERY:
-                await _a_step()
-            return result
+            return await conn.in_turn(ready)
         fn, _ = ready()
         return fn()
 
@@ -122,18 +114,13 @@ class _LockedWrites(_Core[SchemaType]):
                 used.append(writer)
                 return result
 
+        await lock.acquire_from_block()
         try:
-            await lock.acquire_from_block()
-            try:
-                result = await self._retried_until(deadline, _attempt, max_retries)
-                ticket = _ticket_after_commit(self._file, used[-1])
-            finally:
-                lock.release()
-        except Exception:
-            await _step_if_due()
-            raise
+            result = await self._retried_until(deadline, _attempt, max_retries)
+            ticket = _ticket_after_commit(self._file, used[-1])
+        finally:
+            lock.release()
         await _until_durable(ticket)
-        await _step_if_due()
         return result
 
     async def _write[T](
@@ -143,7 +130,7 @@ class _LockedWrites(_Core[SchemaType]):
         if `long`."""
         if conn is not None:
             return await self._on_conn(
-                conn, lambda: (functools.partial(fn, _raw_conn(conn)), long), long)
+                conn, lambda: (functools.partial(fn, _raw_conn(conn)), long))
         return await self._locked_write(fn, max_retries=max_retries, in_thread=long)
 
     def _run_on(

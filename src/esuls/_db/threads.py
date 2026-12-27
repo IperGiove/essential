@@ -52,7 +52,10 @@ async def _a_step() -> None:
     A cancellation that comes in it is put off: the write is done, and told cancelled it
     was in the file all the same. A task that ends with the write has done what it had to;
     one that goes on is stopped at its next write in a block or at the COMMIT
-    (`_stopped_here`), or where it waits (`_cancel_again`)."""
+    (`_stopped_here`), or where it waits (`_cancel_again`). Or here, the next time: what was
+    called since has written nothing, or it would have been stopped before."""
+    if _cancel_due():
+        _stopped_here()
     _yielded.t = monotonic()
     task = asyncio.current_task()
     assert task is not None

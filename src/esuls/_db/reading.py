@@ -66,7 +66,7 @@ def _ordering(order_by: str | Iterable[str] | None) -> _OrderBy:
     later call of the same shape."""
     if order_by is None or isinstance(order_by, (str, list, tuple)):
         return order_by
-    return list(order_by)
+    return list(order_by) if isinstance(order_by, Iterable) else order_by     # refused later
 
 
 def _as_list(names: str | Iterable[str] | None) -> list[str]:
@@ -256,6 +256,7 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
         types of their values, the ordering, the LIMIT. It is worked out once per
         shape, then looked up.
         """
+        reader = self._ready_reader() or await self._ensure_open()
         shape = (
             kind, tuple(filters), tuple([_value_shape(v) for v in filters.values()]),
             order_by if order_by is None or isinstance(order_by, str) else tuple(order_by),
@@ -266,7 +267,6 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
             plan = self._find_plans.get(shape, _NOT_NOW)
         except TypeError:                   # an ordering that is no name
             plan = None
-        reader = self._ready_reader() or await self._ensure_open()
         if plan is _NOT_NOW:
             plan = _remember(self._find_plans, shape, self._find_plan(
                 kind, filters, order_by, limit, offset, reader.dialect))
@@ -405,11 +405,11 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
 
         Same filters, ordering and paging as `find()`.
         """
+        await self._ensure_open()
         names = [self._validate_column(c) for c in _as_list(columns)]
         if not names:
             raise ValueError("find_columns() requires at least one column")
         order_by = _ordering(order_by)
-        await self._before_sql()
         stmt = self._selected(
             [self._table.c[c] for c in names], filters, order_by, limit, offset)
         return await self._read(
@@ -483,6 +483,7 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
                                amount__gt=0,
                                having={"count_distinct_user_id__gte": 5})
         """
+        await self._ensure_open()
         if not (count or count_distinct or sum or avg or min or max):
             raise ValueError(
                 "aggregate() requires at least one of: "
@@ -495,7 +496,6 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
         for c in (*group_cols, *(c for cols in wanted.values() for c in cols)):
             self._validate_column(c)
 
-        await self._before_sql()
         aggregates: dict[str, Any] = {"count": func.count()} if count else {}
         for kind, cols in wanted.items():
             for c in cols:
@@ -582,13 +582,12 @@ class _Reading(_Filters[SchemaType], _Transactions[SchemaType]):
     ) -> AsyncIterator[SchemaType]:
         """Yield the rows one at a time, read `batch_size` at a time, each batch in a
         thread: for a table too large for `find()`."""
+        reader = await self._ensure_open()
         if not isinstance(batch_size, int) or batch_size < 1:
             # 0 or less read nothing and ended the stream as if the table were
             # empty.
             raise ValueError(f"stream(batch_size={batch_size!r}): must be at least 1")
-        await self._before_sql()
         stmt = self._selected((self._table,), filters, order_by)
-        reader = await self._ensure_open()
         tx = None if self._schema_ready else self._pending_tx()
         if tx is not None:
             for row in tx.execute(stmt).mappings().all():

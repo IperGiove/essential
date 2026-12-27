@@ -51,7 +51,9 @@ class _Lifecycle(_Schema[SchemaType]):
     """Opening the file, closing it, and the checkpoints asked for."""
 
     async def _ensure_open(self) -> Engine:
-        """`_opened()`, for a read."""
+        """`_opened()`, for a read, which does it first, also of looking at its arguments:
+        how a column compares depends on what the file has (see `_before_sql`), and a loop
+        of calls that are refused is to give the loop its steps too."""
         await _step_if_due()
         return await self._opened()
 
@@ -275,9 +277,9 @@ class _Lifecycle(_Schema[SchemaType]):
         other modes take SQLite's write lock by themselves, and hold it while they wait for
         the readers: for the one and the others up to `_CHECKPOINT_WAIT`, then `busy` is 1.
         """
+        await self._ensure_open()               # makes the file, if it is not there
         if mode not in ("PASSIVE", "FULL", "RESTART", "TRUNCATE"):
             raise ValueError(f"Invalid checkpoint mode: {mode!r}")
-        await self._ensure_open()               # makes the file, if it is not there
         opened = self._file.opened
 
         def _run() -> tuple[int, int, int]:
@@ -315,8 +317,8 @@ class _Lifecycle(_Schema[SchemaType]):
         finally:
             lock.release()
 
-    async def _before_sql(self, conn: ConnLike | None = None) -> None:
-        """The table made ready, before a filter or an ordering is written: how a
+    async def _before_sql(self, conn: ConnLike | None) -> None:
+        """For a write: the table made ready, before a filter is written. How a
         column compares depends on what the file has (`_drift_of_types`). As the
         first use of a table with its numbers in TEXT, `delete_many(c__lt=50)`
         compared text: of 9, 10 and 100 it deleted 10 and 100."""

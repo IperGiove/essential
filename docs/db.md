@@ -387,8 +387,8 @@ a COMMIT saves count in its time, if they are not in a block; and the first back
 follows a slow one, is taken for slow as long as it lasts.
 
 An index on a `Decimal`, `unique` or not, does not count: those filters read the table. A loop of short
-calls, `for x in items: await db.save(x)`, lets the other tasks run every 10 ms or so. One of
-`await conn.execute(...)` never does: put an `await asyncio.sleep(0)` in it.
+calls, `for x in items: await db.save(x)`, lets the other tasks run every 10 ms or so, also in a
+`transaction()` and when all of them fail. One of `await conn.execute(...)` never does: put an `await asyncio.sleep(0)` in it.
 
 ## Writing
 

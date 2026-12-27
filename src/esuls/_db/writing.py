@@ -1,8 +1,10 @@
 """`AsyncDB`: `save`, `delete`, `update_fields` and the others.
 """
+import asyncio
 import contextlib
 import functools
 import sqlite3
+import sys
 import uuid
 import warnings
 from collections.abc import Callable, Iterable, Iterator
@@ -18,7 +20,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, Dialect
 from sqlalchemy.sql.elements import ClauseElement
 
-from .block import ConnLike, _raw_conn
+from .block import ConnLike, _is_connection, _raw_conn
 from .common import _UNSET, utcnow
 from .connections import _dbapi_of, _open_reader
 from .errors import _in_transaction
@@ -27,7 +29,7 @@ from .models import SchemaType
 from .moves import _Moves, _moves
 from .reading import _Reading
 from .statements import _PK_BIND, _FastStmt, _remember
-from .threads import _INLINE_LIMIT, _YIELD_EVERY, _a_step, _step_if_due, _yielded
+from .threads import _INLINE_LIMIT, _YIELD_EVERY, _a_step, _yielded
 from .values import _is_integer_type
 from .writes import _NOT_NOW, _in_a_group, _try_inline_write
 
@@ -48,6 +50,19 @@ def _savepoint(conn: Connection) -> Iterator[None]:
             conn.exec_driver_sql("RELEASE esuls_batch")
         raise
     conn.exec_driver_sql("RELEASE esuls_batch")
+
+
+async def _step_after(conn: Any) -> None:
+    """The step the loop is due (`_step_if_due`) after a write, however it ended: a loop over
+    rows that are all refused would hold it to the end, and no timeout could stop it."""
+    error = sys.exception()
+    if not (error is None or isinstance(error, (Exception, asyncio.CancelledError))):
+        return          # nothing may be awaited: it is being closed, or a Ctrl-C has come
+    if _is_connection(conn):
+        await _a_step()
+    else:
+        _yielded.t = monotonic()
+        await asyncio.sleep(0)
 
 
 class _Writing(_Reading[SchemaType]):
@@ -173,13 +188,8 @@ class _Writing(_Reading[SchemaType]):
         if lock.locked():
             _refuse_to_wait_for_itself(self._file, "a write")
         elif not (lock.waiting or long):
-            try:
-                result = _try_inline_write(lock, stmt, params)
-            except Exception:
-                await _step_if_due()
-                raise
+            result = _try_inline_write(lock, stmt, params)
             if result is not _NOT_NOW:
-                await _step_if_due()
                 return result
         return await _in_a_group(lock, stmt, params, long)
 
@@ -251,52 +261,54 @@ class _Writing(_Reading[SchemaType]):
 
         `max_retries` is accepted for compatibility: the wait is bounded by time.
         """
-        if not isinstance(item, self.schema_class):
-            if skip_errors:
-                logger.warning(
-                    f"save(): expected {self.schema_class.__name__}, "
-                    f"got {type(item).__name__}; skipping"
+        try:
+            if not isinstance(item, self.schema_class):
+                if skip_errors:
+                    logger.warning(
+                        f"save(): expected {self.schema_class.__name__}, "
+                        f"got {type(item).__name__}; skipping"
+                    )
+                    return False
+                raise TypeError(
+                    f"Expected {self.schema_class.__name__}, "
+                    f"got {type(item).__name__}"
                 )
-                return False
-            raise TypeError(
-                f"Expected {self.schema_class.__name__}, "
-                f"got {type(item).__name__}"
-            )
 
-        # These can raise too: mistakes of the caller, which `skip_errors` does not hide.
-        conflict_target = self._resolve_conflict_target(on_conflict)
-        row = self._item_to_row(item)
+            # These can raise too: mistakes of the caller, which `skip_errors` does not hide.
+            conflict_target = self._resolve_conflict_target(on_conflict)
+            row = self._item_to_row(item)
 
-        if conn is not None:
-            # Inline path: caller owns the transaction. Schema-init must
-            # also run on their conn so the DDL is atomic with the rest.
+            if conn is not None:
+                # Inline path: caller owns the transaction. Schema-init must
+                # also run on their conn so the DDL is atomic with the rest.
+                try:
+                    await self._ready_on(conn)
+                    self._run_on(conn, functools.partial(
+                        self._fast_upsert, conflict_target, row), row)
+                    return True
+                except (sa_exc.SQLAlchemyError, sqlite3.Error) as e:
+                    if skip_errors:
+                        logger.warning(
+                            f"save(): DB error in caller's transaction (skipped): {e}"
+                        )
+                        return False
+                    raise
+
+            # Outside the try: a failed schema init or migration is not a write error for
+            # `skip_errors` to swallow.
+            await self._opened()
             try:
-                await self._ready_on(conn)
-                self._run_on(conn, functools.partial(
-                    self._fast_upsert, conflict_target, row), row)
-                if monotonic() - _yielded.t > _YIELD_EVERY:
-                    await _a_step()
+                stmt = self._fast_upsert(conflict_target, row, self._dialect())
+                await self._point_write(stmt, stmt.bind(row))
                 return True
             except (sa_exc.SQLAlchemyError, sqlite3.Error) as e:
                 if skip_errors:
-                    logger.warning(
-                        f"save(): DB error in caller's transaction (skipped): {e}"
-                    )
+                    logger.warning(f"save(): DB error (skipped): {e}")
                     return False
                 raise
-
-        # Outside the try: a failed schema init or migration is not a write error for
-        # `skip_errors` to swallow.
-        await self._opened()
-        try:
-            stmt = self._fast_upsert(conflict_target, row, self._dialect())
-            await self._point_write(stmt, stmt.bind(row))
-            return True
-        except (sa_exc.SQLAlchemyError, sqlite3.Error) as e:
-            if skip_errors:
-                logger.warning(f"save(): DB error (skipped): {e}")
-                return False
-            raise
+        finally:
+            if monotonic() - _yielded.t > _YIELD_EVERY:
+                await _step_after(conn)
 
     async def save_batch(
         self,
@@ -313,55 +325,59 @@ class _Writing(_Reading[SchemaType]):
         `on_conflict`, `conn`: as in `save()`. `skip_errors` is deprecated: True
         calls `save_each`.
         """
-        if "skip_errors" in deprecated_kwargs:
-            skip = bool(deprecated_kwargs.pop("skip_errors"))
-            warnings.warn(
-                "save_batch(skip_errors=...) is deprecated. "
-                "Use save_each(...) for the per-item loop with skip-and-log, "
-                "or call save_batch(...) (now always fail-fast executemany).",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-            if skip:
-                return await self.save_each(
-                    items, on_conflict=on_conflict, max_retries=max_retries,
-                    conn=conn,
+        try:
+            if "skip_errors" in deprecated_kwargs:
+                skip = bool(deprecated_kwargs.pop("skip_errors"))
+                warnings.warn(
+                    "save_batch(skip_errors=...) is deprecated. "
+                    "Use save_each(...) for the per-item loop with skip-and-log, "
+                    "or call save_batch(...) (now always fail-fast executemany).",
+                    DeprecationWarning,
+                    stacklevel=2,
                 )
-            # skip_errors=False is the new default — fall through.
-        if deprecated_kwargs:
-            raise TypeError(
-                f"save_batch() got unexpected keyword arguments: "
-                f"{list(deprecated_kwargs)}"
-            )
-
-        # Read more than once, and while the caller may go on with its own list.
-        items = list(items or ())
-        if not items:
-            return 0
-        conflict_target = self._resolve_conflict_target(on_conflict)
-        # Validate all item types up-front so we never partially commit
-        # via the conn path before the type check fires.
-        for item in items:
-            if not isinstance(item, self.schema_class):
+                if skip:
+                    return await self.save_each(
+                        items, on_conflict=on_conflict, max_retries=max_retries,
+                        conn=conn,
+                    )
+                # skip_errors=False is the new default — fall through.
+            if deprecated_kwargs:
                 raise TypeError(
-                    f"Expected {self.schema_class.__name__}, "
-                    f"got {type(item).__name__}"
+                    f"save_batch() got unexpected keyword arguments: "
+                    f"{list(deprecated_kwargs)}"
                 )
 
-        await self._before_sql(conn)
-        stmt = self._build_upsert(conflict_target)
+            # Read more than once, and while the caller may go on with its own list.
+            items = list(items or ())
+            if not items:
+                return 0
+            conflict_target = self._resolve_conflict_target(on_conflict)
+            # Validate all item types up-front so we never partially commit
+            # via the conn path before the type check fires.
+            for item in items:
+                if not isinstance(item, self.schema_class):
+                    raise TypeError(
+                        f"Expected {self.schema_class.__name__}, "
+                        f"got {type(item).__name__}"
+                    )
 
-        def _batch(c: Connection) -> int:
-            # The rows made here too: in the thread, for a long batch.
-            rows = [self._item_to_row(it, null_id=True) for it in items]
-            # Failing on its 3rd row, it left the first two in the caller's
-            # transaction, committed if the caller handled the error.
-            with contextlib.nullcontext() if conn is None else _savepoint(c):
-                c.execute(stmt, rows)
-            return len(rows)
+            await self._before_sql(conn)
+            stmt = self._build_upsert(conflict_target)
 
-        return await self._write(_batch, conn, max_retries=max_retries,
-                                 long=conn is None or len(items) > _INLINE_LIMIT)
+            def _batch(c: Connection) -> int:
+                # The rows made here too: in the thread, for a long batch.
+                rows = [self._item_to_row(it, null_id=True) for it in items]
+                # Failing on its 3rd row, it left the first two in the caller's
+                # transaction, committed if the caller handled the error.
+                with contextlib.nullcontext() if conn is None else _savepoint(c):
+                    c.execute(stmt, rows)
+                return len(rows)
+
+            return await self._write(_batch, conn, max_retries=max_retries,
+                                     long=conn is None or len(items) > _INLINE_LIMIT)
+        finally:
+            if monotonic() - _yielded.t > _YIELD_EVERY:
+                await _step_after(conn)
 
     async def save_each(
         self,
@@ -377,37 +393,41 @@ class _Writing(_Reading[SchemaType]):
         For data that may hold bad rows; `save_batch` is faster, and raises.
         `on_conflict`, `conn`: as in `save()`.
         """
-        items = list(items or ())       # as in `save_batch`
-        if not items:
-            return 0
-        conflict_target = self._resolve_conflict_target(on_conflict)
-        await self._before_sql(conn)
+        try:
+            items = list(items or ())       # as in `save_batch`
+            if not items:
+                return 0
+            conflict_target = self._resolve_conflict_target(on_conflict)
+            await self._before_sql(conn)
 
-        def _loop(c: Connection) -> int:
-            saved = 0
-            for item in items:
-                try:
-                    if not isinstance(item, self.schema_class):
-                        logger.warning(
-                            f"save_each skipped non-{self.schema_class.__name__} "
-                            f"item ({type(item).__name__})"
-                        )
+            def _loop(c: Connection) -> int:
+                saved = 0
+                for item in items:
+                    try:
+                        if not isinstance(item, self.schema_class):
+                            logger.warning(
+                                f"save_each skipped non-{self.schema_class.__name__} "
+                                f"item ({type(item).__name__})"
+                            )
+                            continue
+                        row = self._item_to_row(item)
+                        stmt = self._build_upsert(conflict_target).values(**row)
+                        c.execute(stmt)
+                        saved += 1
+                    except Exception as e:
+                        # Not a bad item: SQLite ended the whole transaction (a full disk),
+                        # and the items saved so far went with it.
+                        if not _in_transaction(_dbapi_of(c)):
+                            raise
+                        logger.warning(f"save_each skipped item: {e}")
                         continue
-                    row = self._item_to_row(item)
-                    stmt = self._build_upsert(conflict_target).values(**row)
-                    c.execute(stmt)
-                    saved += 1
-                except Exception as e:
-                    # Not a bad item: SQLite ended the whole transaction (a full disk),
-                    # and the items saved so far went with it.
-                    if not _in_transaction(_dbapi_of(c)):
-                        raise
-                    logger.warning(f"save_each skipped item: {e}")
-                    continue
-            return saved
+                return saved
 
-        return await self._write(_loop, conn, max_retries=max_retries,
-                                 long=conn is None or len(items) > 10)
+            return await self._write(_loop, conn, max_retries=max_retries,
+                                     long=conn is None or len(items) > 10)
+        finally:
+            if monotonic() - _yielded.t > _YIELD_EVERY:
+                await _step_after(conn)
 
     async def delete(
         self,
@@ -421,22 +441,24 @@ class _Writing(_Reading[SchemaType]):
         A point write: it runs at once or joins the group commit, exactly like
         `save()`.
         """
-        if conn is not None:
-            await self._ready_on(conn, turn=not self._last_moves.deleting)
-            run = functools.partial(self._run_on, conn, self._fast_delete, {_PK_BIND: record_id})
-            if self._last_moves.deleting:
-                return await self._on_conn(
-                    conn, lambda: (run, self._is_long_delete(record_id, conn))) > 0
-            deleted = run() > 0
-            if monotonic() - _yielded.t > _YIELD_EVERY:
-                await _a_step()
-            return deleted
+        try:
+            if conn is not None:
+                await self._ready_on(conn, turn=not self._last_moves.deleting)
+                run = functools.partial(
+                    self._run_on, conn, self._fast_delete, {_PK_BIND: record_id})
+                if self._last_moves.deleting:
+                    return await self._on_conn(
+                        conn, lambda: (run, self._is_long_delete(record_id, conn))) > 0
+                return run() > 0
 
-        await self._opened()
-        stmt = self._fast_delete(self._dialect())
-        return (await self._point_write(
-            stmt, stmt.bind({_PK_BIND: record_id}),
-            self._last_moves.deleting and self._is_long_delete(record_id))) > 0
+            await self._opened()
+            stmt = self._fast_delete(self._dialect())
+            return (await self._point_write(
+                stmt, stmt.bind({_PK_BIND: record_id}),
+                self._last_moves.deleting and self._is_long_delete(record_id))) > 0
+        finally:
+            if monotonic() - _yielded.t > _YIELD_EVERY:
+                await _step_after(conn)
 
     async def delete_many(
         self,
@@ -449,19 +471,23 @@ class _Writing(_Reading[SchemaType]):
 
         A column named `max_retries` or `conn` is a filter like any other:
         see `_READ_KEYWORDS`."""
-        conn = self._columns_first(filters, max_retries, conn)
-        max_retries = 3 if max_retries is _UNSET else max_retries
-        if not filters:
-            raise ValueError(
-                "delete_many() requires at least one filter to prevent "
-                "accidental full table delete"
-            )
-        await self._before_sql(conn)
-        stmt = delete(self._table).where(*self._build_filter_clause(filters))
-        # As for a read: a filter the schema cannot bound may scan the table.
-        return await self._write(
-            lambda c: c.execute(stmt).rowcount, conn, max_retries=max_retries,
-            long=not self._bounded(filters, None) or self._moves().deleting)
+        try:
+            conn = self._columns_first(filters, max_retries, conn)
+            max_retries = 3 if max_retries is _UNSET else max_retries
+            if not filters:
+                raise ValueError(
+                    "delete_many() requires at least one filter to prevent "
+                    "accidental full table delete"
+                )
+            await self._before_sql(conn)
+            stmt = delete(self._table).where(*self._build_filter_clause(filters))
+            # As for a read: a filter the schema cannot bound may scan the table.
+            return await self._write(
+                lambda c: c.execute(stmt).rowcount, conn, max_retries=max_retries,
+                long=not self._bounded(filters, None) or self._moves().deleting)
+        finally:
+            if monotonic() - _yielded.t > _YIELD_EVERY:
+                await _step_after(conn)
 
     async def update_fields(
         self,
@@ -478,42 +504,46 @@ class _Writing(_Reading[SchemaType]):
         `_READ_KEYWORDS`.
         """
         conn = self._columns_first(values, max_retries, conn)
-        if not values:
-            return False
-        for k in values:
-            self._validate_column(k)
-        # Only auto-set updated_at if the schema actually declares it
-        # (an IdModel-only schema has no timestamp columns).
-        if self._stamps_updated:
-            values["updated_at"] = utcnow()
         for v in values.values():
             if isinstance(v, ClauseElement):
                 # An SQL expression, `n=db.col("n") + 1`, has no value to bind for the
-                # compiled statement: `update_many` builds one, for this row.
+                # compiled statement: `update_many` builds one, for this row. It gives the
+                # loop its step: see `_a_step` for why not again here.
+                if self._stamps_updated:
+                    values["updated_at"] = utcnow()
                 key: dict[str, Any] = {self._pk_column().name: record_id}
                 if conn is not None:        # None is a filter, if a column has the name
                     key["conn"] = conn
                 return (await self.update_many(values, **key)) > 0
-        self._check_enums(values)
-        params = {**values, _PK_BIND: record_id}
+        try:
+            if not values:
+                return False
+            for k in values:
+                self._validate_column(k)
+            # Only auto-set updated_at if the schema actually declares it
+            # (an IdModel-only schema has no timestamp columns).
+            if self._stamps_updated:
+                values["updated_at"] = utcnow()
+            self._check_enums(values)
+            params = {**values, _PK_BIND: record_id}
 
-        if conn is not None:
-            await self._ready_on(conn, turn=not self._last_moves.columns)
-            run = functools.partial(
-                self._run_on, conn, functools.partial(self._fast_update, values), params)
-            if self._last_moves.columns:
-                return await self._on_conn(
-                    conn, lambda: (run, self._is_long_update(values))) > 0
-            updated = run() > 0
+            if conn is not None:
+                await self._ready_on(conn, turn=not self._last_moves.columns)
+                run = functools.partial(
+                    self._run_on, conn, functools.partial(self._fast_update, values), params)
+                if self._last_moves.columns:
+                    return await self._on_conn(
+                        conn, lambda: (run, self._is_long_update(values))) > 0
+                return run() > 0
+
+            await self._opened()
+            stmt = self._fast_update(values, self._dialect())
+            return (await self._point_write(
+                stmt, stmt.bind(params),
+                bool(self._last_moves.columns) and self._is_long_update(values))) > 0
+        finally:
             if monotonic() - _yielded.t > _YIELD_EVERY:
-                await _a_step()
-            return updated
-
-        await self._opened()
-        stmt = self._fast_update(values, self._dialect())
-        return (await self._point_write(
-            stmt, stmt.bind(params),
-            bool(self._last_moves.columns) and self._is_long_update(values))) > 0
+                await _step_after(conn)
 
     async def update_many(
         self,
@@ -530,26 +560,30 @@ class _Writing(_Reading[SchemaType]):
         Without filters it raises `ValueError`: to update every row, use raw SQL in a
         `transaction()`. `conn=` as in `save()`.
         """
-        conn = self._columns_first(filters, max_retries, conn)
-        max_retries = 3 if max_retries is _UNSET else max_retries
-        if not values:
-            return 0
-        if not filters:
-            raise ValueError(
-                "update_many() requires at least one filter to prevent "
-                "an accidental update-every-row. Use transaction() + text() "
-                "if you really mean it."
-            )
-        for k in values:
-            self._validate_column(k)
-        values = dict(values)
-        self._check_enums(values)
-        if self._stamps_updated:
-            values.setdefault("updated_at", utcnow())
+        try:
+            conn = self._columns_first(filters, max_retries, conn)
+            max_retries = 3 if max_retries is _UNSET else max_retries
+            if not values:
+                return 0
+            if not filters:
+                raise ValueError(
+                    "update_many() requires at least one filter to prevent "
+                    "an accidental update-every-row. Use transaction() + text() "
+                    "if you really mean it."
+                )
+            for k in values:
+                self._validate_column(k)
+            values = dict(values)
+            self._check_enums(values)
+            if self._stamps_updated:
+                values.setdefault("updated_at", utcnow())
 
-        await self._before_sql(conn)
-        stmt = update(self._table).where(*self._build_filter_clause(filters)).values(**values)
-        # As for a read: a filter the schema cannot bound may scan the table.
-        return await self._write(
-            lambda c: c.execute(stmt).rowcount, conn, max_retries=max_retries,
-            long=not self._bounded(filters, None) or self._is_long_update(values))
+            await self._before_sql(conn)
+            stmt = update(self._table).where(*self._build_filter_clause(filters)).values(**values)
+            # As for a read: a filter the schema cannot bound may scan the table.
+            return await self._write(
+                lambda c: c.execute(stmt).rowcount, conn, max_retries=max_retries,
+                long=not self._bounded(filters, None) or self._is_long_update(values))
+        finally:
+            if monotonic() - _yielded.t > _YIELD_EVERY:
+                await _step_after(conn)

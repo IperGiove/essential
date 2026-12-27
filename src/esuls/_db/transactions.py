@@ -88,11 +88,15 @@ class _WriteBlock(contextlib.AbstractAsyncContextManager[_AwaitableConn]):
         self.db = db
 
     async def __aenter__(self) -> _TransactionConn:
-        await self.db._opened()
         file = self.db._file
-        here = self.here = file.here()
-        if here.lock.locked():
-            _refuse_to_wait_for_itself(file, "transaction()")
+        try:
+            await self.db._opened()
+            here = self.here = file.here()
+            if here.lock.locked():
+                _refuse_to_wait_for_itself(file, "transaction()")
+        except Exception:
+            await _step_if_due()
+            raise
         # From the call: ten transactions queued here behind another process's lock
         # each waited the whole 30 s after the one before, the tenth 300 s.
         deadline = asyncio.get_running_loop().time() + _WRITE_LOCK_TIMEOUT

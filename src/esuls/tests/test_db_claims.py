@@ -8,6 +8,7 @@ Proved elsewhere:
 - a full disk is no error of one item for `save_each`: test_db_audit.py,
   test_a6_save_each_on_a_full_disk_keeps_nothing_it_did_not_say;
 - the order of the writes, and what has none: test_db_write_order.py;
+- a loop of calls that all fail lets the other tasks run: test_db_steps.py;
 - writes that wait together are written together, and a bad one fails alone:
   test_db_write_path.py, test_writes_that_queue_share_one_commit and
   test_a_bad_write_fails_alone_inside_its_group; up to 256, with no other write in between:
