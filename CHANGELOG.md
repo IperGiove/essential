@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.35.0 — 2026-12-27
 
 ### Breaks programs: `AsyncDB.save()` raises on an error
 
