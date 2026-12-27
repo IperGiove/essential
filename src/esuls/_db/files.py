@@ -104,7 +104,9 @@ class _InLoop:
 
     def __init__(self, file: _File) -> None:
         self.lock = _WriteLock(file, self)
-        # The task inside a `transaction()`, or making a table: it holds the lock.
+        # The task inside a `transaction()`, making a table, or writing a group: it has the
+        # lock. Asyncio does not keep a task by itself, and nobody awaits that of a group:
+        # were its loop closed, what is left of it would be destroyed before `_end_halfway`.
         self.owner: asyncio.Task | None = None
         # Held, before the write lock, to make a table (`_ensure_schema_initialized`).
         self.init_lock = asyncio.Lock()
@@ -167,8 +169,9 @@ class _InLoop:
             self.lock.leave_to_the_next()
 
     def _end_halfway(self) -> None:
-        """Until the connection is closed `self` refers to the task that was writing: the
-        garbage collector would destroy it, and its clean-up roll back under the thread."""
+        """Until the connection is closed `self` refers to the task that was writing
+        (`owner`): the garbage collector would destroy it, and its clean-up roll back under
+        the thread."""
         _wait_for_threads_of(self.lock.loop)
         self.drop_read_conn()
         self.lock.close()

@@ -131,6 +131,49 @@ def test_a_batch_left_at_work_is_whole_and_apart(temp_db, monkeypatch):
     asyncio.run(db.close())
 
 
+def test_a_group_left_at_work_does_not_roll_back_as_its_connection_is_closed(
+    temp_db, monkeypatch,
+):
+    """Its task was held by the job in the thread alone: from then on the garbage collector
+    could destroy it, and its clean-up used the connection that another thread was closing."""
+    monkeypatch.setattr(db_cli, "_commits_off_loop", lambda file: True)
+    db = AsyncDB(temp_db, "items", TestItem)
+    asyncio.run(db.count())
+    at_work, go, closed, undone = threading.Event(), threading.Event(), threading.Event(), []
+    run, close, undo = db_cli._run_group, db_cli._Writer.close, db_cli._rollback_quietly
+
+    def _run_group(dbapi, batch):
+        at_work.set()
+        go.wait(10)
+        return run(dbapi, batch)
+
+    def _close(writer):
+        gc.collect()
+        close(writer)
+        closed.set()
+
+    def _rollback_quietly(dbapi):
+        undone.append(closed.is_set())
+        undo(dbapi)
+
+    async def _one_at_work():
+        asyncio.get_running_loop().create_task(db.save(TestItem(name="left")))
+        while not at_work.is_set():
+            await asyncio.sleep(0.001)
+    with monkeypatch.context() as patch:
+        patch.setattr(db_cli, "_run_group", _run_group)
+        patch.setattr(db_cli._Writer, "close", _close)
+        patch.setattr(db_cli, "_rollback_quietly", _rollback_quietly)
+        _closed_at_once(_one_at_work())
+        threading.Timer(0.1, go.set).start()
+        asyncio.run(db.save(TestItem(name="after")))        # finds the loop closed
+        assert closed.wait(10)
+        gc.collect()
+    assert undone and all(undone)
+    assert _names(temp_db) == {"left", "after"}
+    asyncio.run(db.close())
+
+
 async def _left_inside(db, name, through_sqlalchemy):
     """Ends with a task still inside its block."""
     inside = asyncio.Event()

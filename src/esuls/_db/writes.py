@@ -290,8 +290,6 @@ async def _write_with_the_lock(lock: _WriteLock, group: _Group) -> None:
             _rollback_quietly(dbapi)
             return
         outcomes, cancelled = await _commit_group(lock, writer, dbapi, batch)
-        group.items = _to_run_again(batch, outcomes)
-        _after_commit(file, writer)
         if writer.shares_fsync:
             # Committed, not yet durable: the callers hear back after the fsync, while
             # this loop already commits the next group.
@@ -300,6 +298,11 @@ async def _write_with_the_lock(lock: _WriteLock, group: _Group) -> None:
             )
         else:
             _settle(batch, outcomes)
+        # Only now: whoever has no answer yet has it from `_write_group`, if something
+        # raises. And the committed ones have theirs before what follows can: told that it
+        # failed, they would write again what is in the file.
+        group.items = _to_run_again(batch, outcomes)
+        _after_commit(file, writer)
         if cancelled:
             raise asyncio.CancelledError()
 
@@ -316,6 +319,7 @@ async def _write_group(lock: _WriteLock, group: _Group) -> None:
         if not at_once:
             _expire_at_deadline(group, asyncio.get_running_loop())
         await lock.acquire(group)
+        lock.here.owner = asyncio.current_task()        # see `_InLoop.owner`
         try:
             group.stop_timer()
             if at_once:                 # for the writes that other tasks are about to call
@@ -323,17 +327,17 @@ async def _write_group(lock: _WriteLock, group: _Group) -> None:
                 await asyncio.sleep(0)
             await _write_with_the_lock(lock, group)
         finally:
+            lock.here.owner = None
             lock.release()
     except BaseException as e:
         # Loop shutting down, or a bug: never leave a caller waiting forever.
-        for item in group.items:
-            if item.fut.done():
-                continue
+        waiting = _still_awaited(group.items)
+        for item in waiting:
             if isinstance(e, Exception):
                 item.fut.set_exception(e)
             else:
                 item.fut.cancel()
-        if not isinstance(e, Exception):
+        if not (waiting and isinstance(e, Exception)):
             raise                       # else its callers have it; nobody awaits this task
     finally:
         group.stop_timer()

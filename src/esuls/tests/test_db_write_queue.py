@@ -2,6 +2,7 @@
 and what a caller is told (`esuls._db.writes`). Their order: test_db_write_order.py."""
 import asyncio
 import contextvars
+import gc
 import sqlite3
 import threading
 from dataclasses import dataclass
@@ -10,6 +11,7 @@ import pytest
 import pytest_asyncio
 
 import esuls.db_cli as db_cli
+from esuls._db import writes
 from esuls.db_cli import AsyncDB, IdModel
 
 
@@ -146,3 +148,37 @@ async def test_a_group_cancelled_in_a_commit_tells_what_happened(rows, monkeypat
     assert all(group.cancelled() for group in groups)
     assert {r.id for r in await rows.find()} == {"first"}
     assert await rows.save(_Row(id="after"), skip_errors=False)
+
+
+@pytest.mark.parametrize("synchronous, what", [
+    ("NORMAL", "_after_commit"), ("FULL", "_after_commit"), ("FULL", "_durability_ticket")])
+async def test_an_error_after_the_commit_leaves_nobody_waiting(
+    tmp_path, monkeypatch, synchronous, what,
+):
+    """The rows are in the file: the callers are told so, not to write them again. With FULL
+    and no fsync asked for, they are told the error, as when the fsync fails."""
+    db = AsyncDB(tmp_path / "x.db", "rows", _Row, synchronous=synchronous)
+    await db.count()
+    unheard = []
+    asyncio.get_running_loop().set_exception_handler(
+        lambda loop, context: unheard.append(context["exception"]))
+    error = RuntimeError("after the commit")
+
+    def _raises(*args):
+        raise error
+    with monkeypatch.context() as patch:
+        async with db.transaction():
+            saves = [_save(db, str(i)) for i in range(3)]
+            await asyncio.sleep(0)
+            patch.setattr(writes, what, _raises)            # for the group, not for the block
+        _, waiting = await asyncio.wait(saves, timeout=5)
+    assert not waiting
+    if what == "_durability_ticket":
+        assert [save.exception() for save in saves] == [error] * 3
+    else:
+        assert [save.result() for save in saves] == [True] * 3
+    gc.collect()
+    assert unheard == ([] if what == "_durability_ticket" else [error])     # it is not lost
+    assert await db.count() == 3
+    await db.save(_Row("after"))
+    await db.close()
