@@ -8,7 +8,6 @@ from loguru import logger
 
 from ._response import (
     _check_size,
-    _decode,
     _DEFAULT_MAX_BODY_BYTES,
     Headers,
     HttpMethod,
@@ -125,13 +124,8 @@ async def _request_cffi(
 
         content = cffi_resp.content
         _check_size(len(content), max_body_bytes, url)
-        return Response(
-            status_code=cffi_resp.status_code,
-            headers=dict(cffi_resp.headers),
-            _content=content,
-            text=_decode(content, cffi_resp.encoding),
-            url=str(cffi_resp.url),
-        )
+        return Response._received(
+            cffi_resp.status_code, dict(cffi_resp.headers), content, cffi_resp.encoding, str(cffi_resp.url))
 
     def is_permanent(error: Exception) -> bool:
         # InvalidSchema is for an answer that is not HTTP too: only the text says

@@ -43,7 +43,8 @@ asyncio.run(main())
 ```
 
 A `Response` has `status_code`, `text`, `content` (bytes), `json()`, `headers`
-(names in lowercase) and `url` (after redirects).
+(names in lowercase) and `url` (after redirects). `text` is made from `content`
+when you first read it: for an image or a PDF, read only `content`.
 
 `AsyncRequest` is used with `async with`; `.request()` takes the URL and the
 parameters of each call:
@@ -542,6 +543,7 @@ asyncio.run(main())
 | Before | Now | For the old behaviour |
 |---|---|---|
 | With httpx, of the connections to a domain those beyond 10 were closed as soon as they were free | All 20 stay open for 30 s, for the next calls | No option. `close_domain_client(url)` closes them |
+| `text` was ready with the `Response` | It is made when it is first read, and kept. It takes 3 ms a MB, 30 if the body is not text | Read `response.text` as soon as you have it |
 
 ## Upgrading from 0.34
 

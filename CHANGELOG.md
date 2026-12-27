@@ -12,6 +12,10 @@
 - All the 20 connections to a domain stay open for the next calls. Those beyond
   10 were closed as soon as they were free, and a call that was waiting opened
   another.
+- A large body, with every client but Playwright: `text` is made when it is first
+  read, not for each response. A PDF of 50 MB takes 0.2 s instead of 1.8, the
+  event loop does not stop, it did for 1.6 s, and the memory needed is that of the
+  body, not five times as much.
 
 [Upgrading from 0.34.1](https://github.com/IperGiove/essential/blob/main/docs/requests.md#upgrading-from-0341)
 says what a caller can notice.

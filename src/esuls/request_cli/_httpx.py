@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Union, Optional, Dict, Any, AsyncContextManage
 from urllib.parse import unquote
 import asyncio
 import copy
+import io
 import json
 import ssl
 import threading
@@ -27,7 +28,6 @@ from ._response import (
     JsonType,
     Response,
     _check_size,
-    _decode,
 )
 from ._retry import _DEFAULT_TOTAL_TIMEOUT, Retry, _or_none, _with_retry
 from ._state import _Owner, _req_loop_state
@@ -383,23 +383,13 @@ async def _stream_with_body_cap(
             declared = 0
         _check_size(declared, max_body_bytes, url)
 
-        body = bytearray()
+        body = io.BytesIO()  # that gives its bytes without a copy
         async for chunk in resp.aiter_bytes():
-            body.extend(chunk)
-            _check_size(len(body), max_body_bytes, url)
+            body.write(chunk)
+            _check_size(body.tell(), max_body_bytes, url)
 
-        body_bytes = bytes(body)
-        # httpx normally decodes lazily through `.text` against
-        # `resp.encoding`; we replicate that here because we own the body.
-        text = _decode(body_bytes, resp.encoding or "utf-8")
-
-        return Response(
-            status_code=resp.status_code,
-            headers=dict(resp.headers),
-            _content=body_bytes,
-            text=text,
-            url=str(resp.url),
-        )
+        return Response._received(
+            resp.status_code, dict(resp.headers), body.getvalue(), resp.encoding or "utf-8", str(resp.url))
 
 
 async def _request_httpx(

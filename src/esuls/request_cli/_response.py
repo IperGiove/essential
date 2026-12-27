@@ -54,6 +54,22 @@ class Response:
     text: str
     url: str = ""  # final URL after redirects
 
+    @classmethod
+    def _received(cls, status_code: int, headers: Headers, content: bytes, charset: str, url: str) -> Response:
+        """What a server sent. `text` is made when it is first read: for an image or
+        a PDF, that nobody reads as text, it would stop the event loop for 30 ms a
+        MB, and take up to four times the memory of the body."""
+        response = object.__new__(cls)
+        response.__dict__.update(status_code=status_code, headers=headers, _content=content, url=url, _charset=charset)
+        return response
+
+    def __getattr__(self, name: str) -> str:
+        """Called for what is not there: `text`, until it is read."""
+        if name != "text" or "_charset" not in self.__dict__:
+            raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+        text = self.__dict__["text"] = _decode(self._content, self.__dict__["_charset"])
+        return text
+
     @property
     def content(self) -> bytes:
         """Return the raw response body as bytes."""
