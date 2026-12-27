@@ -36,6 +36,10 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
   - `update_fields` with an expression waits for its own loop without a limit, without one 30 s;
   - a `date` in a `str` or an `int` field is saved by an adapter of `sqlite3` that Python has deprecated;
   - as a block ends, a `save` of another task that waits behind the running statement may still go in, with the block.
+- db, found in the reviews of 0.36.0, already so in 0.35.0: `text(…).columns(v=db.col("v").type)` for the JSON columns of
+  two classes shares one compiled statement, and the second reads with the types of the first.
+- Tests: with pytest 9.2.0, pytest-asyncio 1.5.0 and loguru 0.8.0 `test_db_after_0350.py` and `test_db_claims.py` break in
+  their helpers (`_Everywhere`); with the locked versions they pass. To look at before the lock is updated.
 - Guides for pdf and probe, each the next time that part is modified.
 - Projects that move to 0.34: `profilazione` first (6 POST calls to check), `avascan` last (40). Both need anyio 4.16.0.
 
