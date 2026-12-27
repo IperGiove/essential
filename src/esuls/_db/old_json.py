@@ -33,13 +33,14 @@ _DATES_GRACE = 0.02
 
 
 class _Look:
-    """Which of some queries find a row: read in a thread, on a connection of its own.
+    """Which of some queries find a row, and for those the answer to another: read in a
+    thread, on a connection of its own.
 
     So it outlives the loop that asked, in a program with one `asyncio.run()` per
     operation, and `close()` can end it: SQLite interrupts a query.
     """
 
-    def __init__(self, path: str, queries: list[tuple[Any, str]]) -> None:
+    def __init__(self, path: str, queries: list[tuple[Any, str, str]]) -> None:
         self.path, self.queries = path, queries
         self.found: concurrent.futures.Future = concurrent.futures.Future()
         self.stopped = False
@@ -61,11 +62,11 @@ class _Look:
         try:
             dbapi.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
             out = []
-            for what, sql in self.queries:
+            for what, sql, more in self.queries:
                 if self.stopped:
                     break
                 if dbapi.execute(sql).fetchone() is not None:
-                    out.append(what)
+                    out.append((what, dbapi.execute(more).fetchone()[0]))
             return out
         finally:
             dbapi.close()

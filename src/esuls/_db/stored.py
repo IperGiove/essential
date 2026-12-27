@@ -74,10 +74,17 @@ class _StoredValues(_LockedWrites[SchemaType]):
                     return f"(typeof(\"{c}\") = 'text' AND \"{c}\" NOT GLOB '{_UTC_TEXT_GLOB}')"
                 return f"({_old_json_where(c, kind)})"
 
+            def _stale(where: str) -> str:
+                # Whether an index has values that no row has: 0.32 to 0.35 changed a
+                # default without the rows that read it. Seen if SQLite reads that index.
+                count = f'(SELECT count(*) FROM "{table}" {{}} WHERE {where})'
+                return f"SELECT {count.format('')} <> {count.format('NOT INDEXED')}"
+
             look = opened.dates_looks.get(table)
             if look is None:
                 look = opened.dates_looks[table] = _Look(self._path_str, [
-                    ((c, kind), f'SELECT 1 FROM "{table}" WHERE {_wrong(c, kind)} LIMIT 1')
+                    ((c, kind), f'SELECT 1 FROM "{table}" WHERE {_wrong(c, kind)} LIMIT 1',
+                     _stale(_wrong(c, kind)))
                     for c, kind in fixable
                 ])
             # Without a wait if it is over: in a loop about to end there is
@@ -98,11 +105,7 @@ class _StoredValues(_LockedWrites[SchemaType]):
                 dbapi = _dbapi_of(conn)
                 dbapi.create_function("esuls_utc", 1, lambda v: _in_utc_text(v) or v)
                 done = 0
-                # 0.32 to 0.35 changed a default without the rows that read it: their
-                # indexes have what it was, and there a value is found that no row has.
-                if any(len({conn.exec_driver_sql(
-                        f'SELECT count(*) FROM "{table}" {how} WHERE {_wrong(c, kind)}').scalar()
-                        for how in ("", "NOT INDEXED")}) > 1 for c, kind in found):
+                if any(stale for _, stale in found):
                     try:
                         conn.exec_driver_sql(f'REINDEX "{table}"')
                         logger.info(f"{table}: its indexes had values that no row has, after esuls "
@@ -112,7 +115,7 @@ class _StoredValues(_LockedWrites[SchemaType]):
                             f"an index is not as its table, and REINDEX fails: {e.orig}. See "
                             f"{_HOW}") from e
                 with _keys_and_triggers_off(dbapi):
-                    for c, kind in found:
+                    for (c, kind), _ in found:
                         if kind == "datetime":
                             done += conn.exec_driver_sql(
                                 f'UPDATE OR IGNORE "{table}" SET "{c}" = esuls_utc("{c}") '
@@ -121,7 +124,7 @@ class _StoredValues(_LockedWrites[SchemaType]):
                     aliases = _aliases_of(self._table)
                     done += _convert_old_json(
                         conn, {(table.lower(), c.lower()): aliases[c]
-                               for c, kind in found if kind != "datetime"})
+                               for (c, kind), _ in found if kind != "datetime"})
                 return done
 
             done = await self._locked_write(_rewrite, in_thread=True)

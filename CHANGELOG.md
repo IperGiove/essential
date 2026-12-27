@@ -38,13 +38,13 @@ alias, and for a field that esuls up to 0.28 had added with a default, when the 
 table declared it without the alias, when a UNIQUE had the value already, or, for a `str`, when less than
 half of the texts were in quotes.
 
-Now those rows are written first, in the same transaction: once, 2 to 6 s on 2 million rows, less than
-0.35.0 took where it did it right. If a CHECK on the field refuses the new
-default, that of when it was a `str` for example, the default stays as it is, and a warning says so.
+Now those rows are written first, in the same transaction: once, at the first use of the table, which on
+one of millions of rows takes seconds. If a CHECK on the field refuses the new default, that of when it
+was a `str` for example, the default stays as it is, and a warning says so.
 
 **A file already hit**: the values in the rows are right, only the index is not. This version makes the
-indexes of the table again when the check that follows its first use finds it, as for a `bool` with an
-index. How to know for the others, and what to do:
+indexes of a table again if one that it happens to read is wrong, but it does not read them all: after a
+first use run `PRAGMA integrity_check`, and `REINDEX` if it reports anything. More in
 [From 0.35.0](https://github.com/IperGiove/essential/blob/main/docs/db.md#from-0350).
 
 ### With `strict_schema=True` a program may not start: what is no longer in the class is told
