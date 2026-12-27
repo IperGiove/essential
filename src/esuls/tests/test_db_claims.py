@@ -81,6 +81,7 @@ from esuls import (
     db_cli,
     discover_migrations,
 )
+from esuls._db import checkpoints, fsync, writes
 from esuls.tests._common import as_after_a_restart
 
 
@@ -763,14 +764,28 @@ IN_A_THREAD = {
 
 @pytest.fixture
 def held(monkeypatch):
-    """Whether a call runs its SQL on the thread of the event loop."""
-    seen: list = []
+    """Whether a call runs its SQL on the thread of the event loop.
+
+    A slow disk sends the writes to a thread, and this one may be slow just now: the clock that
+    times it stands still, but for `held.later(seconds)` and for the statements in `held.lasts`,
+    seconds by their first word. And no fsync begins by itself in the background."""
+    seen, now = [], [1000.0]
     real = db_cli._register_decimal_sql
+
+    def _runs(sql):
+        seen.append((threading.get_ident(), sql))
+        _held.later(_held.lasts.get(sql.split()[0], 0))
+
+    def _later(seconds):
+        now[0] += seconds
 
     def _traced(dbapi):
         real(dbapi)
-        dbapi.set_trace_callback(lambda sql: seen.append((threading.get_ident(), sql)))
+        dbapi.set_trace_callback(_runs)
     monkeypatch.setattr(db_cli, "_register_decimal_sql", _traced)
+    for part in checkpoints, fsync, writes:
+        monkeypatch.setattr(part, "monotonic", lambda: now[0])
+    monkeypatch.setattr(db_cli, "_SYNC_FRAMES", 10**9)
 
     async def _held(call, *verbs, of=""):
         seen.clear()
@@ -779,6 +794,7 @@ def held(monkeypatch):
                 if sql.lstrip()[:6].upper() in (verbs or ("SELECT", "INSERT", "UPDATE", "DELETE")) and of in sql}
         assert len(here) == 1
         return here.pop()
+    _held.lasts, _held.later = {}, _later
     return _held
 
 
@@ -823,6 +839,116 @@ async def test_where_the_writes_run(path, held, mode):
                 assert await held(lambda write=write, most=most: write(_rows(most), conn=conn), *writes)
                 assert not await held(
                     lambda write=write, most=most: write(_rows(most + 1), conn=conn), *writes)
+
+
+async def test_on_a_slow_disk_the_writes_leave_the_loop(path, held, monkeypatch):
+    """And the end of a block, not the writes in it."""
+    assert (db_cli._YIELD_EVERY, db_cli._SLOW_DISK, db_cli._DISK_CALM) == (0.010, 0.050, 10)
+    began, go, timed = threading.Event(), threading.Event(), db_cli._timed_fsync
+
+    def _fsync(*args):
+        began.set()
+        assert go.wait(60)
+    monkeypatch.setattr(db_cli, "_fsync_wal", _fsync)
+
+    @contextlib.contextmanager
+    def _in_the_background():
+        began.clear()
+        go.clear()
+        thread = threading.Thread(target=db_cli._sync_wal, args=(db._file.opened, b"", 1))
+        thread.start()
+        try:
+            assert began.wait(60)
+            yield
+        finally:
+            go.set()
+            thread.join()
+
+    async def _block():
+        async with db.transaction() as conn:
+            await db.save(_Indexed("1"), conn=conn)
+
+    async def _on_the_loop():
+        assert await held(_block, "INSERT")
+        ran = {await held(_block, "COMMIT")}
+        for call in WRITES_OF_ONE_ROW.values():
+            ran.add(await held(lambda call=call: call(db), "INSERT", "UPDATE", "DELETE"))
+        assert len(ran) == 1
+        return ran.pop()
+
+    async def _for_10_s():
+        """Off the loop, and then on it again."""
+        for later, on_the_loop in (0, False), (9.9, False), (0.2, True):
+            held.later(later)
+            assert await _on_the_loop() is on_the_loop
+
+    async with AsyncDB(path, "indexed", _Indexed) as db:
+        assert await _on_the_loop()
+        # A COMMIT, with the point writes that it saves...
+        statement = {"INSERT": 0.011, "UPDATE": 0.011, "DELETE": 0.011}
+        for name in "save", "update_fields", "delete":
+            await db.save(_Indexed("1"))
+            held.lasts |= dict.fromkeys(statement, 0.009)
+            await WRITES_OF_ONE_ROW[name](db)
+            held.lasts.clear()
+            assert await _on_the_loop(), name
+            await db.save(_Indexed("1"))
+            held.lasts |= statement
+            await WRITES_OF_ONE_ROW[name](db)
+            held.lasts.clear()
+            await _for_10_s()
+        # ... all of those that waited together...
+        async with contextlib.AsyncExitStack() as stack:
+            await stack.enter_async_context(_held(db))
+            saves = [asyncio.create_task(db.save(_Indexed(str(n)))) for n in range(3)]
+            await asyncio.sleep(0)
+            held.lasts["INSERT"] = 0.004
+        await asyncio.gather(*saves)
+        held.lasts.clear()
+        await _for_10_s()
+        # ... and by itself of the other writes, and of a block.
+        for name, call in {"update_many": WRITES_OF_ONE_ROW["update_many"],
+                           "delete_many": WRITES_OF_ONE_ROW["delete_many"],
+                           "expression": lambda db: db.update_fields("1", rank=db.col("rank") + 1),
+                           "save_batch": lambda db: db.save_batch([_Indexed("1")]),
+                           "save_each": lambda db: db.save_each([_Indexed("1")]),
+                           "block": lambda db: _block()}.items():
+            await db.save(_Indexed("1"))
+            held.lasts |= statement
+            await call(db)
+            held.lasts.clear()
+            assert await _on_the_loop(), name
+            await db.save(_Indexed("1"))
+            held.lasts["COMMIT"] = 0.011
+            await call(db)
+            held.lasts.clear()
+            await _for_10_s()
+        # The first fsync, one after a fast one, and one after a slow one.
+        with _in_the_background():
+            assert not await _on_the_loop()
+        assert await _on_the_loop()
+        with _in_the_background():
+            assert await _on_the_loop()
+            held.later(0.049)
+            assert await _on_the_loop()
+            held.later(0.002)
+            assert not await _on_the_loop()
+        await _for_10_s()
+        with _in_the_background():
+            assert not await _on_the_loop()
+        assert await _on_the_loop()
+        # The making of a table; and of a file.
+        for lasts, on_the_loop in (0.049, True), (0.051, False):
+            async with AsyncDB(path, f"made_in_{int(lasts * 1000)}_ms", _Indexed) as other:
+                held.lasts["COMMIT"] = lasts
+                await other.count()
+                held.lasts.clear()
+                assert await _on_the_loop() is on_the_loop
+    monkeypatch.setattr(db_cli, "_timed_fsync", lambda file, fn, *args: timed(
+        file, lambda: (held.later(0.051 * (fn.__name__ == "_switch")), fn(*args))[1]))
+    async with AsyncDB(path.with_name("new.db"), "indexed", _Indexed) as db:
+        await db.count()
+        await _for_10_s()
 
 
 async def test_a_delete_that_looks_for_what_refers_to_it(path, held):

@@ -361,7 +361,7 @@ asyncio.run(main())
 
 A short read runs on the event loop, which does nothing else meanwhile; what may read
 many rows runs in a thread, and so do `aggregate` and `stream`. The library decides from the
-call, not from the data. On the loop:
+call, not from the data; for the writes of one row from the disk too, below. On the loop:
 
 - one filter, equal or `in` with a list, tuple or set of up to 1000 values, on `id` or on a
   unique column, but not `=None`, which many rows may have. Other filters may go with it;
@@ -378,6 +378,13 @@ call, not from the data. On the loop:
   read of a table whose first use is in the block;
 - **`await conn.execute(...)`, whatever it reads.** For a long one use `find`,
   `stream` or `update_many`.
+
+While the disk is slow, `save`, `update_fields`, `delete`, and `update_many` or `delete_many` of one row
+run in a thread, and so does the end of a `transaction()`, not the writes in it: when a background
+fsync, or the making of a file or of a table, has lasted more than 50 ms, and until 10 s after that or
+after a COMMIT of more than 10 ms. The `save`s, `delete`s and `update_fields` without an expression that
+a COMMIT saves count in its time, if they are not in a block; and the first background fsync, or one that
+follows a slow one, is taken for slow as long as it lasts.
 
 An index on a `Decimal`, `unique` or not, does not count: those filters read the table. A loop of short
 calls, `for x in items: await db.save(x)`, lets the other tasks run every 10 ms or so. One of
