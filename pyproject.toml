@@ -54,7 +54,8 @@ scraping = [
     "playwright>=1.58.0",
 ]
 # PDF metadata/inspection + the `esuls-pdf` console script.
-pdf = ["pypdf>=6.10.2", "click>=8.1"]
+# pypdf 6.20 has no `pypdf._font` any more, that `esuls.pdf.layout` reads the text with.
+pdf = ["pypdf>=6.10.2,<6.20", "click>=8.1"]
 # Cryptographic validation of PDF signatures (verify_pdf_signatures, and the
 # signature checks inside check_pdf / `esuls-pdf check`).
 pdf-sign = ["esuls[pdf]", "pyhanko>=0.29"]

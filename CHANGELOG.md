@@ -35,6 +35,9 @@
   random, and `HeadlessChrome` after a redirect; scripts wrote dates and numbers
   in the language of the system; and frames filled with `srcdoc` stayed empty.
 
+- `esuls[pdf]` installs a pypdf before 6.20: from that one on, 7 included, the
+  report of the covered text says `[20 glyphs]` in place of the text.
+
 `esuls[scraping]` no longer installs tf-playwright-stealth.
 [Upgrading from 0.34](https://github.com/IperGiove/essential/blob/main/docs/requests.md#upgrading-from-034)
 says what a site saw before and sees now.

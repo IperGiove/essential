@@ -21,5 +21,7 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
   `make_request_playwright` take no `proxy` (`Client` does); `--no-sandbox` always on; httpx drops the caller's
   `cookies=` after a redirect; popups and some workers say `HeadlessChrome`, workers send no `Accept-Language`.
 - CI installs no Chromium (`ci.yml`): the tests that open real pages are skipped there.
+- `pdf/layout.py` reads the text with `pypdf._font`, private and gone from pypdf 6.20 on: `esuls[pdf]` stays before that
+  one, without its later fixes, until the text is read in another way.
 - Guides for db, pdf and probe, each the next time that part is modified.
 - Projects that move to 0.34: `profilazione` first (6 POST calls to check), `avascan` last (40). Both need anyio 4.16.0.
