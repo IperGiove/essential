@@ -44,6 +44,8 @@ Proved elsewhere:
 - a cancellation that comes as a write of a block ends: test_db_after_split.py,
   test_a_cancellation_put_off_by_a_write_in_a_block_comes_where_the_task_waits and
   test_a_cancellation_put_off_by_the_last_write_comes_before_the_commit;
+- what is no longer in the class, and how to take it out of the table; an index of the owner:
+  test_db_after_0350.py, from test_what_the_class_no_longer_declares_is_told on;
 - foreign keys during a migration: test_db_audit_schema.py,
   test_a8_rebuilding_a_parent_keeps_its_children and
   test_a8_a_migration_that_breaks_a_reference_is_rolled_back; one that commits:
@@ -2171,15 +2173,21 @@ async def test_another_primary_key(path, log):
         assert await db.count() == 0 and _logged(log, "WARNING")
 
 
-async def test_what_is_removed_from_the_class_stays_in_silence(path, log):
+@pytest.mark.parametrize("strict", [False, True])
+async def test_what_is_removed_from_the_class_stays_with_a_warning(path, log, strict):
     unique = ("n", int, field(default=0, metadata={"unique": True}))
     others = [("a", int, None), ("b", int, None)]
     db, Row = await _changed(
         path, ([unique, *others], {"__table_constraints__": ["CHECK (n < 10)"], "__unique_together__": [("a", "b")]}),
-        ([("n", int, 0), *others], {}), [("1", 1, 1, 1)], strict_schema=True)
+        ([("n", int, 0), *others], {}), [("1", 1, 1, 1)], strict_schema=strict)
     async with db:
         log.clear()
-        assert await db.count() == 1 and log == []
+        if strict:
+            for _ in range(2):
+                with pytest.raises(RuntimeError, match="3 schema drift"):
+                    await db.count()
+            return
+        assert await db.count() == 1 and len(_logged(log, "WARNING")) == 3
         for refused, by in (Row("2", 1), "UNIQUE"), (Row("3", 10), "CHECK"), (Row("4", 4, 1, 1), "UNIQUE"):
             with pytest.raises(sa_exc.IntegrityError, match=by):
                 await db.save(refused)

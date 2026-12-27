@@ -29,7 +29,6 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
 - db, found writing its guide and described there as it is, each to fix or to keep:
   - an `int` past 64 bits raises Python's OverflowError in `save_batch`, `update_many` and filters, StatementError in `save`;
   - `strict_schema=True`: a new field without a default passes at the first start and raises at the next one;
-  - an index, `unique` or CHECK removed from the class stays in the table, not reported, by `strict_schema` neither;
   - `update_fields` overwrites an `updated_at` given to it, `update_many` keeps it; a `date` field is equal to no
     `datetime`; an Enum of floats is compared as text; `checkpoint("FULL")` in its own block waits 10 s;
   - `transaction(read_only=True)` accepts `conn.commit()`, `conn.rollback()` and `COMMIT`, and then reads a newer file;

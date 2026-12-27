@@ -5,6 +5,19 @@
 What to look for in a program:
 [From 0.35.0](https://github.com/IperGiove/essential/blob/main/docs/db.md#from-0350).
 
+### With `strict_schema=True` a program may not start: what is no longer in the class is told
+
+An index, a `unique`, a `__unique_together__` or a CHECK taken out of the class stays in the table,
+where the last three go on refusing rows, and nothing said so. Now the first use of the table logs a
+warning for each, that names it and says how to drop it in a migration, and with
+`strict_schema=True` it raises RuntimeError, as for the other differences. Declare it, or drop it.
+
+A UNIQUE or a CHECK of a table made by hand is told too, as a foreign key and a NOT NULL already
+were: it is enforced, nothing in the file says who wrote it, and the class can declare it. An index
+of your own is not: one named in a file of `migrations`, or that has not a name of esuls's,
+`idx_<table>_<column>`, `idx_…_unique`, `uq_…`. A class that has not changed gives no new line on a
+table made by any version from 0.4.0 on.
+
 ### Fixed
 
 - **A False that read back True, and numbers compared as text, when two classes take turns on a
@@ -18,6 +31,8 @@ What to look for in a program:
   saved is on the disk, however it ends: a cancellation too goes on after that fsync. If the fsync
   fails, the exception of the block is still the one that is raised, with a note that says so, and
   there is an error in the log.
+- A table made by hand could not be used, OperationalError, if one of its indexes had a `"` in its
+  name.
 
 ## 0.35.0 — 2026-12-27
 

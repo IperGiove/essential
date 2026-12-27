@@ -1,6 +1,7 @@
 """`AsyncDB`: an existing table that is not as its dataclass says.
 """
 import dataclasses
+import re
 import sqlite3
 from collections.abc import Iterator
 from dataclasses import fields
@@ -14,6 +15,7 @@ from sqlalchemy import (
     Float,
     Index,
     Integer,
+    PrimaryKeyConstraint,
     UniqueConstraint,
     text,
 )
@@ -98,10 +100,9 @@ class _Drift(_Core[SchemaType]):
             _change_default(dbapi, self.table_name, col.name, old, literal)
 
     async def _ensure_checks(self, conn: Connection) -> list[str]:
-        """Add the CHECKs declared since the table was made. Returns those it cannot."""
+        """Add the CHECKs declared since the table was made. Returns those it cannot, and
+        those of the table that are not declared."""
         declared = [c for c in self._table.constraints if isinstance(c, CheckConstraint)]
-        if not declared:
-            return []
         (ddl,) = conn.exec_driver_sql(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
             (self.table_name,)).one()
@@ -114,16 +115,22 @@ class _Drift(_Core[SchemaType]):
                 dialect=conn.dialect, compile_kwargs={"literal_binds": True}))
             ours.append((check, sql, f"({sql}) IS NOT FALSE"))
         written = {_sql_tokens(form) for _, *forms in ours for form in forms}
-        others = [" ".join(tokens) for tokens in live if tokens not in written]
+        for tokens, name in live.items():
+            if tokens not in written:
+                how = _REBUILD
+                if name and sqlite3.sqlite_version_info >= (3, 53):
+                    how = (f"ALTER TABLE {_quoted(self.table_name)} DROP CONSTRAINT "
+                           f"{_quoted(name)} in a migration")
+                issues.append(self._undeclared(
+                    f"table {self.table_name}: CHECK ({' '.join(tokens)})", True, how))
         for check, sql, or_null in ours:
             if _sql_tokens(sql) in live or _sql_tokens(or_null) in live:
                 continue
-            also = f" The table has CHECK ({'), CHECK ('.join(others)}) too." if others else ""
             if sqlite3.sqlite_version_info < (3, 53):
                 issues.append(
                     f"table {self.table_name}: CHECK ({sql}) declared but not in the table, so "
                     f"not enforced. SQLite before 3.53 adds it only by rebuilding the table, in "
-                    f"a migration.{also}")
+                    f"a migration.")
                 continue
             named = f"CONSTRAINT {_quoted(str(check.name))} " if check.name else ""
             add = f"ALTER TABLE {_quoted(self.table_name)} ADD {named}CHECK "
@@ -142,9 +149,9 @@ class _Drift(_Core[SchemaType]):
                     raise
                 issues.append(
                     f"table {self.table_name}: CHECK ({sql}) declared but not enforced: "
-                    f"{e.orig}. If rows of the table break it, correct them and restart.{also}")
+                    f"{e.orig}. If rows of the table break it, correct them and restart.")
             else:
-                logger.info(f"{self.table_name}: added missing CHECK ({sql}).{also}")
+                logger.info(f"{self.table_name}: added missing CHECK ({sql}).")
         return issues
 
     async def _ensure_indexes(self, conn: Connection) -> list[str]:
@@ -158,12 +165,7 @@ class _Drift(_Core[SchemaType]):
         # What the table has, by columns and uniqueness: the same index under
         # another name (one made before C9's names, by a migration, by hand)
         # is no reason for a second one.
-        present: set[tuple[tuple[str, ...], bool]] = set()
-        for row in conn.execute(text(f'PRAGMA index_list("{self.table_name}")')).fetchall():
-            if row[4]:
-                continue        # partial: it covers some of the rows
-            indexed = conn.execute(text(f'PRAGMA index_info("{row[1]}")')).fetchall()
-            present.add((tuple((r[2] or "").lower() for r in indexed), bool(row[2])))
+        present = {(cols, unique) for _, _, cols, unique in self._live_indexes(conn)}
         taken = _index_owners(conn)
 
         skipped: list[str] = []
@@ -225,6 +227,19 @@ class _Drift(_Core[SchemaType]):
             )
         return skipped
 
+    def _live_indexes(self, conn: Connection) -> Iterator[tuple[str, str, tuple[str, ...], bool]]:
+        """The indexes of the table: name, origin ("c" of a CREATE INDEX, "u" of a UNIQUE of the
+        table, "pk"), columns in lower case ("" for an expression), whether unique. Not the
+        partial ones, which cover some of the rows."""
+        columns: dict[tuple[str, str, int], list[str]] = {}
+        for *index, column in conn.exec_driver_sql(
+                'SELECT i.name, i.origin, i."unique", c.name FROM pragma_index_list(?) i, '
+                "pragma_index_info(i.name) c WHERE NOT i.partial ORDER BY i.seq, c.seqno",
+                (self.table_name,)).all():
+            columns.setdefault(tuple(index), []).append((column or "").lower())
+        for (name, origin, unique), cols in columns.items():
+            yield name, origin, tuple(cols), bool(unique)
+
     async def _check_schema_drift(
         self,
         conn: Connection,
@@ -237,7 +252,7 @@ class _Drift(_Core[SchemaType]):
           1. a column of another type (`_types_equivalent`);
           2. a `required=True` column added later: ALTER cannot enforce NOT NULL on
              the rows already there;
-          3. a column no longer declared.
+          3. a column, an index, a UNIQUE or a CHECK no longer declared.
         """
         live = {row[1].lower(): row for row in conn.execute(
             text(f'PRAGMA table_info("{self.table_name}")')).fetchall()}
@@ -248,6 +263,7 @@ class _Drift(_Core[SchemaType]):
             *self._drift_of_foreign_keys(conn),
             *self._drift_of_not_null(live, retrofit_names),
             *self._orphan_columns(live),
+            *self._orphan_indexes(conn),
         ]
         for msg in issues:
             logger.warning(f"schema drift: {msg}")
@@ -405,3 +421,46 @@ class _Drift(_Core[SchemaType]):
                     f"on {self.schema_class.__name__}. Either drop it via a "
                     f"migration or add the field to the dataclass."
                 )
+
+    def _undeclared(self, what: str, enforced: bool, how: str) -> str:
+        return (
+            f"{what}: in the table{', so enforced' if enforced else ''}, but "
+            f"{self.schema_class.__name__} does not declare it. Declare it, or drop it: {how}."
+        )
+
+    def _orphan_indexes(self, conn: Connection) -> Iterator[str]:
+        """The UNIQUEs of the table, whoever made it, as its foreign keys: they are enforced, and
+        the class can declare them. Of the indexes those that esuls has made: the others are the
+        owner's, who may want one that a class cannot declare."""
+        # A UNIQUE is the same whatever the order of its columns.
+        declared = {(frozenset(c.name.lower() for c in index.columns), bool(index.unique))
+                    for index in self._table.indexes}
+        declared |= {(frozenset(c.name.lower() for c in one.columns), True)
+                     for one in self._table.constraints
+                     if isinstance(one, (UniqueConstraint, PrimaryKeyConstraint))}
+        for name, origin, cols, unique in self._live_indexes(conn):
+            if origin == "pk" or (frozenset(cols), unique) in declared:
+                continue
+            on = f"({', '.join(cols)})"
+            if origin == "u":
+                yield self._undeclared(f"table {self.table_name}: UNIQUE {on}", True, _REBUILD)
+            elif "" not in cols and self._made_by_esuls(name, cols, unique):
+                yield self._undeclared(
+                    f"{'UNIQUE ' if unique else ''}index {name} on {self.table_name} {on}",
+                    unique, f"DROP INDEX {_quoted(name)} in a migration")
+
+    def _made_by_esuls(self, name: str, cols: tuple[str, ...], unique: bool) -> bool:
+        """By its name, unless a migration has it: `idx_users_age` is what anybody would write.
+        A UNIQUE one also with the name of a column, or of a table, renamed since."""
+        if unique:
+            ours = r"idx\d*_\w+_unique(_\d+)?|uq\d*_\w+"
+        elif len(cols) == 1:
+            ours = rf"idx\d*_{self.table_name}_{re.escape(cols[0])}(_\d+)?"
+        else:
+            return False
+        if not re.fullmatch(ours, name, re.IGNORECASE):
+            return False
+        named = re.compile(rf"(DROP\s+INDEX\s+(?:IF\s+EXISTS\s+)?\W*)?\b{re.escape(name)}\b",
+                           re.IGNORECASE)
+        return all(found[1] for file in self.migrations_dir.glob("*.py")
+                   for found in named.finditer(file.read_text("utf-8", "replace")))

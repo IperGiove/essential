@@ -13,7 +13,7 @@ import anyio
 import pytest
 import sqlalchemy.exc as sa_exc
 from loguru import logger
-from sqlalchemy import text
+from sqlalchemy import CheckConstraint, text
 
 import esuls.db_cli as db_cli
 from esuls.db_cli import AsyncDB, IdModel
@@ -378,3 +378,214 @@ async def test_a_block_destroyed_halfway_waits_for_nothing(full, disk):
     work.close()
     await full.save(_Name("2"))
     assert disk.has_all and await _ids(full) == ["0", "1", "2"]
+
+
+# ─── what is in the table and no longer in the class ─────────────────────
+
+def _table(*, options=(), **names):
+    """`email`, `day` and `n`, with the metadata given in `options`, by field."""
+    options = dict(options)
+    return make_dataclass("Row", [
+        ("email", str | None, field(default=None, metadata=options.get("email", {}))),
+        ("day", int | None, field(default=None, metadata=options.get("day", {}))),
+        ("n", int, field(default=0, metadata=options.get("n", {})))], bases=(IdModel,), namespace=names)
+
+
+Plain = _table()
+UNIQUE, INDEX = {"unique": True}, {"index": True}
+REBUILD = """
+    await conn.execute(text("CREATE TABLE new (id TEXT NOT NULL PRIMARY KEY, email TEXT, day INTEGER, n INTEGER)"))
+    await conn.execute(text("INSERT INTO new SELECT id, email, day, n FROM t"))
+    await conn.execute(text("DROP TABLE t"))
+    await conn.execute(text("ALTER TABLE new RENAME TO t"))
+"""
+
+
+def _execute(sql):
+    return f"    await conn.execute(text({sql!r}))\n"
+
+
+def _migration(path, body, version=1):
+    folder = path.parent / "migrations"
+    folder.mkdir(exist_ok=True)
+    (folder / f"{version:03}_x.py").write_text(
+        f"from sqlalchemy import text\nversion = {version}\ndescription = 'x'\nasync def upgrade(conn):\n{body}")
+
+
+async def _use(path, cls, **options):
+    async with AsyncDB(path, "t", cls, **options) as db:
+        await db.count()
+
+
+# What the class declared; what the log must name; what takes it away, in its words or in a
+# migration that rebuilds the table; two rows that it refuses.
+GONE = {
+    "index": (_table(options={"n": INDEX}), "index idx_t_n on t (n)", 'DROP INDEX "idx_t_n"', None),
+    "unique": (_table(options={"email": UNIQUE}), "UNIQUE index idx_t_email_unique on t (email)",
+               'DROP INDEX "idx_t_email_unique"', [{"email": "a"}] * 2),
+    "__unique_together__": (_table(__unique_together__=[("email", "day")]), "UNIQUE (email, day)",
+                            "rebuilding", [{"email": "a", "day": 1}] * 2),
+    "UNIQUE": (_table(__table_constraints__=["UNIQUE (day, n)"]), "UNIQUE (day, n)", "rebuilding",
+               [{"day": 1}] * 2),
+    "CHECK": (_table(__table_constraints__=["CHECK (n < 10)"]), "CHECK (n < 10)", "rebuilding", [{"n": 10}]),
+}
+
+
+@pytest.mark.parametrize("since", ["made with the table", "added later"])
+@pytest.mark.parametrize("what", GONE)
+async def test_what_the_class_no_longer_declares_is_told(path, said, what, since):
+    declared, name, remedy, refused = GONE[what]
+    if since == "added later":
+        if what == "CHECK" and sqlite3.sqlite_version_info < (3, 53):
+            pytest.skip("SQLite adds it from 3.53 on")
+        await _use(path, Plain)
+        if what in ("__unique_together__", "UNIQUE"):       # an index, then
+            columns = name[8:-1].replace(", ", "_")
+            name, remedy = f"UNIQUE index uq_t_{columns} on t {name[7:]}", f'DROP INDEX "uq_t_{columns}"'
+    await _use(path, declared, strict_schema=True)
+    assert said == []
+
+    async with AsyncDB(path, "t", Plain) as db:
+        if refused:
+            with pytest.raises(sa_exc.IntegrityError):
+                await db.save_batch([Plain(**values) for values in refused])
+        await db.count()
+        await AsyncDB(path, "t", Plain).count()
+    line, = said                                    # once, at the first use
+    assert name in line and "Row does not declare" in line and remedy in line and "migration" in line
+    assert ("enforced" in line) is bool(refused)
+    with pytest.raises(RuntimeError, match="strict_schema=True: 1 schema drift"):
+        await _use(path, Plain, strict_schema=True)
+
+    _migration(path, REBUILD if remedy == "rebuilding" else _execute(remedy))
+    said.clear()
+    async with AsyncDB(path, "t", Plain, strict_schema=True) as db:
+        assert await db.save_batch([Plain(**values) for values in refused or [{}]])
+    assert said == []
+
+
+@pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 53), reason="ALTER TABLE ... DROP CONSTRAINT is of 3.53")
+async def test_a_check_with_a_name_is_dropped_by_it(path, said):
+    await _use(path, _table(__table_constraints__=[CheckConstraint("n < 10", name="Few n"), "CHECK (day > 0)"]))
+    await _use(path, _table(__table_constraints__=["CHECK (day > 0)"]))
+    line, = said
+    remedy = 'ALTER TABLE "t" DROP CONSTRAINT "few n"'
+    assert "CHECK (n < 10)" in line and remedy in line
+    _migration(path, _execute(remedy))
+    async with AsyncDB(path, "t", _table(__table_constraints__=["CHECK (day > 0)"]), strict_schema=True) as db:
+        assert await db.save(db.schema_class(n=10, day=1))
+
+
+async def test_what_changes_is_told_too(path, said):
+    """Another CHECK in place of one: the old one stays, and refuses what the new one takes."""
+    await _use(path, _table(__table_constraints__=["CHECK (n < 10)"]))
+    await _use(path, _table(__table_constraints__=["CHECK (n < 20)"], options={"n": INDEX}))
+    gone = [line for line in said if "CHECK (n < 10)" in line]
+    assert len(gone) == 1 and "Row does not declare" in gone[0]
+    said.clear()
+    await _use(path, _table(options={"n": UNIQUE}, __table_constraints__=["CHECK (n < 10)", "CHECK (n < 20)"]))
+    line, = said
+    assert "index idx_t_n on t (n)" in line
+
+
+async def test_a_table_rebuilt_has_the_indexes_of_its_class(path, said):
+    declared = {"options": {"email": UNIQUE, "n": INDEX}}
+    await _use(path, _table(**declared, __table_constraints__=["CHECK (n < 10)"]))
+    _migration(path, REBUILD)
+    async with AsyncDB(path, "t", _table(**declared), strict_schema=True) as db:
+        assert await db.save(db.schema_class(n=10))
+    assert said == [] and {row[1] for row in _run(path, "PRAGMA index_list(t)") if row[3] == "c"} == {
+        "idx_t_email_unique", "idx_t_n"}
+
+
+async def test_nothing_is_told_of_what_the_class_declares(path, said):
+    """Whatever it is written like, or called."""
+    declared = _table(
+        options={"email": UNIQUE | INDEX, "day": INDEX, "n": UNIQUE}, __unique_together__=[("email", "day")],
+        __table_constraints__=["CHECK (n >= 0 AND day IN (1, 2))", "UNIQUE (day, n)", "CHECK (email <> 'A  b')"])
+    _run(path, """CREATE TABLE "T" (id TEXT NOT NULL PRIMARY KEY, email TEXT UNIQUE, day INTEGER, n INTEGER,
+                  CHECK(("N">=0 and [Day] in(1,2))), check (email   <>'A  b' /* not this one */),
+                  UNIQUE (n, day), CONSTRAINT x UNIQUE (day, email))""",
+         "CREATE INDEX of_day ON T(day)", "CREATE INDEX idx_t_email ON T(email)",
+         "CREATE UNIQUE INDEX uq_t_day_email ON T(day, email)", "CREATE UNIQUE INDEX idx_t_id_unique ON T(id)",
+         "CREATE UNIQUE INDEX idx1_t_n_unique ON T(n)")
+    await _use(path, declared, strict_schema=True)
+    await _use(path, declared, strict_schema=True)
+    assert said == []
+
+
+BY_HAND = [
+    "CREATE INDEX idx_t_n ON t (n)", 'CREATE INDEX IF NOT EXISTS "idx_t_n" ON "t" ("n")',
+    "CREATE UNIQUE INDEX idx_t_email_unique ON t (email)", "CREATE UNIQUE INDEX uq_t_email_day ON t (email, day)"]
+
+
+@pytest.mark.parametrize("sql", BY_HAND)
+async def test_an_index_that_a_migration_makes_is_the_owners(path, said, sql):
+    """Also with the very name, and the very words, that esuls would give it."""
+    await _use(path, Plain)
+    _migration(path, _execute(sql))
+    await _use(path, Plain, strict_schema=True)
+    assert said == [] and len(_run(path, "PRAGMA index_list(t)")) == 2
+
+
+async def test_nor_is_one_that_esuls_would_not_make(path, said):
+    await _use(path, Plain)
+    _run(path, "CREATE INDEX by_n ON t (n)", "CREATE INDEX idx_t_recent ON t (day)", "CREATE INDEX idx_t_n_day ON t (n, day)",
+         "CREATE UNIQUE INDEX one_email ON t (email)", "CREATE UNIQUE INDEX uq_t_low ON t (lower(email))",
+         "CREATE UNIQUE INDEX idx_t_email_unique ON t (email) WHERE n > 0", "CREATE INDEX idx_t_day ON t (abs(day))")
+    await _use(path, Plain, strict_schema=True)
+    assert said == [] and len(_run(path, "PRAGMA index_list(t)")) == 8
+
+
+async def test_names_that_are_no_identifiers(path, said):
+    """Of a table made by hand, and of its indexes."""
+    _run(path, 'CREATE TABLE t (id TEXT PRIMARY KEY NOT NULL, email TEXT, day INTEGER, n INTEGER, "a(b" TEXT)',
+         'CREATE INDEX "idx_t_a(b" ON t ("a(b")', 'CREATE INDEX "idx ""t"" [n:x" ON t (n)')
+    await _use(path, Plain)
+    assert len(said) == 2 and "column t.a(b" in said[0] and 'DROP INDEX "idx_t_a(b"' in said[1]
+
+
+async def test_a_migration_that_only_drops_an_index_does_not_make_it_the_owners(path, said):
+    """Declared again since, and then no longer."""
+    await _use(path, GONE["index"][0])
+    _migration(path, _execute('DROP INDEX IF EXISTS "idx_t_n"'))
+    await _use(path, GONE["index"][0])
+    await _use(path, Plain)
+    assert len(said) == 1 and "idx_t_n" in said[0]
+
+
+async def test_a_unique_index_keeps_its_name_when_the_column_does_not(path, said):
+    """A migration that renames it, as that of the guide."""
+    await _use(path, _table(options={"email": UNIQUE}))
+    _migration(path, _execute("ALTER TABLE t RENAME COLUMN email TO mail"))
+    New = make_dataclass("Row", [("mail", str | None, None), ("day", int | None, None), ("n", int, 0)], bases=(IdModel,))
+    await _use(path, New)
+    assert len(said) == 1 and "UNIQUE index idx_t_email_unique on t (mail)" in said[0]
+
+
+async def test_a_table_made_by_hand(path, said):
+    """Its UNIQUEs and its CHECKs are told, as its foreign keys and its NOT NULLs were: they are
+    enforced, nothing says who made them, and the class can declare them."""
+    _run(path, "CREATE TABLE t (id TEXT PRIMARY KEY NOT NULL, email TEXT UNIQUE, day INTEGER CHECK (day > 0), n INTEGER)")
+    await _use(path, Plain)
+    assert len(said) == 2 and "UNIQUE (email)" in said[1] and "CHECK (day > 0)" in said[0]
+    said.clear()
+    before = _run(path, "SELECT * FROM sqlite_master")
+    await _use(path, _table(options={"email": UNIQUE}, __table_constraints__=["CHECK (day > 0)"]), strict_schema=True)
+    assert said == [] and _run(path, "SELECT * FROM sqlite_master") == before
+
+
+async def test_a_file_of_the_first_versions(path, said):
+    """Up to 0.3 the SQL was written by hand, the UNIQUE of a field beside it."""
+    _run(path, """CREATE TABLE IF NOT EXISTS t (
+                    id TEXT PRIMARY KEY, email TEXT UNIQUE, day INTEGER , n INTEGER , CHECK (n < 10))""",
+         "CREATE INDEX IF NOT EXISTS idx_t_n ON t(n)")
+    await _use(path, _table(options={"email": UNIQUE, "n": INDEX}, __table_constraints__=["CHECK (n < 10)"]))
+    assert said == []
+
+
+async def test_what_a_block_finds_at_the_first_use_of_a_table(path, said):
+    await _use(path, GONE["CHECK"][0])
+    async with AsyncDB(path, "t", Plain) as db, db.transaction() as conn:
+        assert await db.save(Plain(), conn=conn)
+    assert len(said) == 1 and "CHECK (n < 10)" in said[0]

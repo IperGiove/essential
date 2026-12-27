@@ -232,13 +232,14 @@ def _closes(tokens: Sequence[str], at: int) -> int:
     return len(tokens)
 
 
-def _checks_in(ddl: str) -> list[tuple[str, ...]]:
-    """The CHECKs of a CREATE TABLE."""
+def _checks_in(ddl: str) -> dict[tuple[str, ...], str]:
+    """The CHECKs of a CREATE TABLE, each with its name, or ""."""
     tokens = _sql_tokens(ddl)
     # The tokens as they are, to be compared: joined and read again, one like
     # `"in progress"` would be two.
-    return [_bare(tokens[i + 1:_closes(tokens, i + 1) + 1])
-            for i in range(len(tokens) - 1) if tokens[i] == "check" and tokens[i + 1] == "("]
+    return {_bare(tokens[i + 1:_closes(tokens, i + 1) + 1]):
+            tokens[i - 1] if tokens[i - 2] == "constraint" else ""
+            for i in range(len(tokens) - 1) if tokens[i] == "check" and tokens[i + 1] == "("}
 
 
 def _sql_literal(stored: Any) -> str:

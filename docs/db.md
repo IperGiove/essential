@@ -768,7 +768,7 @@ rebuilding the table is done; most of the rest is a warning in the log, and ever
 | A field renamed | It is one removed and one new, without the values. If only capitals change it is the same column |
 | Another type, foreign key, primary key, NOT NULL | A warning. The rows stay as they are |
 | Another type with the same column in the [table above](#types): `str` to `datetime`, `Decimal` or `list`; `datetime` to `str`. Also `int` to `bool` and back | **Nothing says so**, and the old rows may not be read: rewrite them in a migration |
-| An index, `unique`, `__unique_together__` or CHECK removed | **It stays, and nothing says so**: drop it in a migration |
+| An index, `unique`, `__unique_together__` or CHECK removed | It stays, and goes on refusing what it refused, with a warning that says how to drop it in a [migration](#migrations). So does a UNIQUE or a CHECK of a table that you have made, until the class declares it. An index of your own [has no warning](#migrations) |
 
 `strict_schema=True` raises `RuntimeError` in place of the warnings, and of the error for the
 duplicates, at each use of the table, and then nothing of the above is done. Where nothing says so,
@@ -826,6 +826,13 @@ asyncio.run(main())
 - A migration may not commit, roll back or begin a transaction. Foreign keys are off while it
   runs, so that a table can be rebuilt, and are checked at the end.
 - A `.py` file in the folder that begins with a digit and is not named so raises `ValueError`.
+- An index whose name is written in one of these files, not only to drop it, is yours, and no warning
+  asks to drop it. One made elsewhere is taken for one of esuls if it has the name that esuls gives:
+  `idx_<table>_<column>`, or, if it is UNIQUE, any `idx_…_unique` or `uq_…`.
+- To take away a UNIQUE or a CHECK of the table rebuild it: `CREATE TABLE new (…)` without it,
+  `INSERT INTO new SELECT … FROM users`, `DROP TABLE users`, `ALTER TABLE new RENAME TO users`. The
+  indexes that the class declares are made again. A CHECK with a name of its own needs only
+  `ALTER TABLE users DROP CONSTRAINT name`, from SQLite 3.53 on.
 - There is no way back but another migration.
 - `list_migrations()` is a use of the file as the others: if it is the first it runs them, and all
   are `"applied": True`; one added later is `False` as long as it waits. To look only,
@@ -916,6 +923,7 @@ either: a set or a tuple comes back as a list, a `Decimal | float` as text.
 |---|---|---|
 | On a table with a `bool`, `int` or `float` in a [TEXT column](#known-limits), an `AsyncDB` of one class, then one of another, then one of the first again: the last read a `False` as `True`, and compared numbers as text, in the filters of a `delete_many` too | What the class declares, whichever class had the table before | Nothing |
 | With `synchronous="FULL"`, what `conn.commit()` had saved in a block that then raised, or was cancelled, had no fsync until a later write: a power cut could undo it | The block ends after that fsync, a cancelled one too | No option |
+| An index, a `unique`, a `__unique_together__` or a CHECK taken out of the class stayed in the table, and nothing said so. Nor of a UNIQUE or a CHECK of a table made by hand that the class does not declare | A [warning](#when-the-dataclass-changes) at the first use, and `RuntimeError` with `strict_schema=True`: **a program that has it may not start** | Declare it, or drop it in a migration as the warning says; or leave `strict_schema` out |
 
 ### From 0.34.2
 
