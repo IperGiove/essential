@@ -463,6 +463,9 @@ class _Failed(Exception):
     pass
 
 
+_FAIL = ("bad", "undone", "failed")     # the last after a `conn.commit()`: it is in the file
+
+
 class _Calls:
     """Writes called at random on a few rows. A trigger writes down each row as it is written:
     the order in the file, to compare with that of the calls."""
@@ -476,7 +479,8 @@ class _Calls:
         ids = rnd.sample("abcd", rnd.randint(1, 3))
         id, n, name = ids[0], rnd.randint(0, 9), rnd.choice((
             "save", "save", "save", "bad save", "update_fields", "add", "delete",
-            "save_batch", "bad batch", "update_many", "transaction", "undone transaction"))
+            "save_batch", "bad batch", "update_many", "transaction", "undone transaction",
+            "early transaction", "failed early transaction"))
 
         async def _transaction():
             async with db.transaction() as conn:
@@ -484,7 +488,11 @@ class _Calls:
                 for _ in range(rnd.randint(0, 2)):
                     await asyncio.sleep(0)
                 await db.save_batch([_Row(i, n, by) for i in ids[1:]], conn=conn)
-                if name == "undone transaction":
+                if "early" in name:
+                    conn.commit()
+                    for _ in range(rnd.randint(0, 2)):
+                        await asyncio.sleep(0)
+                if name.startswith(_FAIL):
                     raise _Failed
 
         coro = {
@@ -496,8 +504,7 @@ class _Calls:
             "save_batch": lambda: db.save_batch([_Row(i, n, by) for i in ids]),
             "bad batch": lambda: db.save_batch([_Row(id, n, by), _Row(ids[-1], -1, by)]),
             "update_many": lambda: db.update_many({"n": n, "by": by}, id__in=ids),
-            "transaction": _transaction, "undone transaction": _transaction,
-        }[name]()
+        }.get(name, _transaction)()
         task = _call(coro)
         self.calls.append((name, ids, n, by, task))
         return task
@@ -508,7 +515,7 @@ class _Calls:
         rows: dict[str, tuple[int, int]] = {}
         at = 0
         for name, ids, n, by, task in self.calls:
-            if name not in ("save_batch", "update_many", "transaction"):
+            if name not in ("save_batch", "update_many") and "transaction" not in name:
                 ids = ids[:1]
             if name in ("update_fields", "add", "update_many", "delete"):
                 ids = [i for i in ids if i in rows]
@@ -607,7 +614,7 @@ async def test_writes_at_random_go_in_the_order_of_the_calls(tmp_path, monkeypat
         await asyncio.wait([other])
     for (name, *_), result in zip(calls.calls, done):
         assert isinstance(result, asyncio.CancelledError) or isinstance(
-            result, Exception) == name.startswith(("bad", "undone")), (name, result)
+            result, Exception) == name.startswith(_FAIL), (name, result)
     written = raw.execute("SELECT what, id, n, by FROM written ORDER BY at").fetchall()
     raw.close()
     assert calls.check(written) == {r.id: (r.n, r.by) for r in await db.find()}
