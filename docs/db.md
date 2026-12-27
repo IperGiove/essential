@@ -964,10 +964,13 @@ either: a set or a tuple comes back as a list, a `Decimal | float` as text.
 **An index left wrong by 0.32 to 0.35**, in the case of the last row. The values in the rows are right, but
 that a `str` may have lost its quotes, the ones of the JSON of 0.28. In the background, after the first use
 of a table, this version makes its indexes again if one that it happens to read is wrong. It does not read
-them all, so once, after that first use, run `PRAGMA integrity_check`. If it says
-`row 1 missing from index …`, stop the programs and run `REINDEX`. If that says `UNIQUE constraint failed`,
-two rows have become the same, or were let in, and which to keep is for you to say: `DROP INDEX` that one,
+them all, so once, after that first use, run `PRAGMA integrity_check`. If it reports anything of an index,
+such as `row 3 missing from index …`, or if there is one with a `WHERE` on the field, which it may call
+good when it is not, stop the programs and run `REINDEX`. If that says `UNIQUE constraint failed`, two
+rows have become the same, or were let in, and which to keep is for you to say: `DROP INDEX` that one,
 `REINDEX`, delete the row, and make the index again; one that the class declares, the next use makes.
+`CHECK constraint failed in …` is of no index: take that CHECK, of when the field was a `str`, out of
+the table.
 
 ### From 0.34.2
 

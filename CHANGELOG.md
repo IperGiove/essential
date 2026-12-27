@@ -50,7 +50,8 @@ INSERT fails. With the CHECK out of the table, the next use puts the rows right.
 
 **A file already hit**: the values in the rows are right, only the index is not. This version makes the
 indexes of a table again if one that it happens to read is wrong, but it does not read them all: after a
-first use run `PRAGMA integrity_check`, and `REINDEX` if it reports anything. More in
+first use run `PRAGMA integrity_check`, and `REINDEX` if it reports anything of an index, or if there is
+one with a `WHERE` on the field. More in
 [From 0.35.0](https://github.com/IperGiove/essential/blob/main/docs/db.md#from-0350).
 
 ### With `strict_schema=True` a program may not start: what is no longer in the class is told
