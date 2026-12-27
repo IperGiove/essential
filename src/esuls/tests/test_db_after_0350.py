@@ -96,19 +96,70 @@ async def test_nor_is_the_table_checked_again_for_it(path, monkeypatch):
     assert checked == [_Flag, _Name]
 
 
-async def test_a_class_made_for_one_use_is_let_go(path):
-    """The file keeps a `Table` for each class, but not the class."""
+def _one_that_refers_to_itself():
+    """The reader of its JSON, which its `Table` has, holds the class."""
+    @dataclass
+    class Once(IdModel):
+        kids: list[Kid] = field(default_factory=list)
+
+    @dataclass
+    class Kid:
+        parent: Once | None = None
+    return Once
+
+
+@pytest.mark.parametrize("make", [
+    lambda: make_dataclass("Once", [("n", int, 0)], bases=(IdModel,)), _one_that_refers_to_itself],
+    ids=["a number", "itself"])
+async def test_a_class_made_for_one_use_is_let_go(path, make):
+    """There is a `Table` for each class, and it does not keep the class."""
     async with AsyncDB(path, "t", _Name) as db:
         await db.save(_Name("1"))
         made = []
-        for _ in range(3):
-            cls = make_dataclass("Once", [("n", int, 0)], bases=(IdModel,))
+        for _ in range(5):
+            cls = make()
             made.append(weakref.ref(cls))
             assert await AsyncDB(path, "t", cls).count() == 1
         del cls
         await AsyncDB(path, "t", _Name).count()
         gc.collect()
-        assert [ref() for ref in made] == [None] * 3
+        # One may stay: SQLAlchemy keeps the statements it has compiled, the last 500 different
+        # ones, with the `Table` that each was first made for. The others' are the same.
+        assert sum(ref() is not None for ref in made) <= 1
+
+
+async def test_a_class_does_not_keep_the_files_it_was_used_with(tmp_path):
+    files = []
+    for name in ("a", "b"):
+        async with AsyncDB(tmp_path / f"{name}.db", "t", _Name) as db:
+            await db.save(_Name("1"))
+        files.append(weakref.ref(db._file))
+    del db
+    # The thread that closes one may refer to it for a moment more.
+    deadline = time.monotonic() + 10
+    while any(ref() for ref in files) and time.monotonic() < deadline:
+        await asyncio.sleep(0.01)
+        gc.collect()
+    assert [ref() for ref in files] == [None, None]
+
+
+@pytest.mark.parametrize("how", ["subclass", "copy"])
+async def test_a_class_does_not_take_the_table_of_another(path, how):
+    """What esuls keeps on a class is seen from its subclasses, and goes into a copy of its
+    names, as `dataclass(slots=True)` makes one."""
+    async with AsyncDB(path, "t", _Name) as db:
+        await db.save(_Name("1"))
+    if how == "subclass":
+        Other = make_dataclass("Other", [("more", str, "x")], bases=(_Name,))
+    else:
+        kept = {name: value for name, value in vars(_Name).items() if name.startswith("_esuls")}
+        assert kept
+        Other = make_dataclass("Other", [("n", int, 0), ("more", str, "x")], bases=(IdModel,), namespace=kept)
+    async with AsyncDB(path, "t", Other) as db:
+        await db.save(Other("2", more="y"))
+        assert {(row.id, row.more) for row in await db.fetch_all()} == {("1", "x"), ("2", "y")}
+    async with AsyncDB(path, "t", _Name) as db:
+        assert await db.count() == 2
 
 
 async def test_the_table_a_foreign_key_refers_to_changes_class(path):

@@ -7,6 +7,7 @@ import itertools
 import re
 import sqlite3
 import uuid
+import weakref
 from collections.abc import Sequence
 from dataclasses import fields, is_dataclass
 from datetime import date, datetime, time
@@ -70,15 +71,15 @@ def _literal_type(tp: Any) -> type | None:
 def _shared_table(file: _File, table_name: str, schema_class: type) -> tuple[MetaData, Table]:
     """The MetaData of the file and this schema's Table inside it.
 
-    The same class again gives the same Table, for as long as the file is known: what the
-    check of the table finds is written there (`_read_numbers_from_text`), and is not looked
-    for again (`_Opened.ready`). A different one on the same table, as when a dataclass has
+    The same class again gives the same Table (`_tables_of`), for as long as the file is known:
+    what the check of the table finds is written there (`_read_numbers_from_text`), and is not
+    looked for again (`_Opened.ready`). A different one on the same table, as when a dataclass has
     gained a column, takes its place in the MetaData: the newest declaration says what the
     caller wants, and the live table is brought to it. Even with the same columns: `index`
     and `unique` are in the Table's indexes.
     """
     with _db_state_guard:
-        metadata, of_class = file.metadata, file.tables.setdefault(schema_class, {})
+        metadata, of_class = file.metadata, _tables_of(schema_class).setdefault(file, {})
         table = of_class.get(table_name)
         if table is None:
             existing = metadata.tables.get(table_name)
@@ -92,6 +93,16 @@ def _shared_table(file: _File, table_name: str, schema_class: type) -> tuple[Met
         else:
             _hold(metadata, table)
         return metadata, table
+
+
+def _tables_of(cls: Any) -> weakref.WeakKeyDictionary[_File, dict[str, Table]]:
+    """The Tables of a class, by file and by name. On the class: a Table refers to it when a
+    field does, through the reader of its JSON, and a file that had them would keep it for good.
+    With whose they are: a class made with the names of another has got these too."""
+    kept = cls.__dict__.get("_esuls_tables")
+    if kept is None or kept[0]() is not cls:
+        kept = cls._esuls_tables = weakref.ref(cls), weakref.WeakKeyDictionary()
+    return kept[1]
 
 
 def _hold(metadata: MetaData, table: Table) -> None:
