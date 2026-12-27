@@ -32,8 +32,6 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
   - an index, `unique` or CHECK removed from the class stays in the table, not reported, by `strict_schema` neither;
   - `update_fields` overwrites an `updated_at` given to it, `update_many` keeps it; a `date` field is equal to no
     `datetime`; an Enum of floats is compared as text; `checkpoint("FULL")` in its own block waits 10 s;
-  - `"FULL"`: what `conn.commit()` saved in a block that then raises has no fsync until the next write
-    (`_WriteBlock.__aexit__` in `_db/transactions.py`);
   - `transaction(read_only=True)` accepts `conn.commit()`, `conn.rollback()` and `COMMIT`, and then reads a newer file;
   - a new field on a table that is there: its `foreign_key` is not enforced, a `float` infinity is no default for the
     old rows (`_default_sql` in `_db/drift.py`);

@@ -13,6 +13,11 @@ What to look for in a program:
   the column is TEXT: `delete_many(n__gt=9)` compared text. Each class has now one description of the
   table for as long as the program runs, and the table is not checked again when they take turns, nor
   described: such a request took 1.7 ms, and takes 0.6 now, as with one class.
+- **`synchronous="FULL"`: what `conn.commit()` saved in a block that then raised could be lost in a
+  power cut**: it had no fsync until a later write of the file. Now a block has ended when what it
+  saved is on the disk, however it ends: a cancellation too goes on after that fsync. If the fsync
+  fails, the exception of the block is still the one that is raised, with a note that says so, and
+  there is an error in the log.
 
 ## 0.35.0 — 2026-12-27
 

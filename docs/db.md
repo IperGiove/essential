@@ -680,7 +680,7 @@ A write, a batch or a `transaction()` is in the file whole, or not at all.
 | What happens | What is in the file |
 |---|---|
 | A cancellation or `asyncio.timeout()` while the call waits for its turn | Nothing of it |
-| The same inside a `transaction()` | Nothing of the block |
+| The same inside a `transaction()` | Nothing of the block, but what a `conn.commit()` had saved |
 | The same while a write, or the end of a block, is being saved | **Perhaps all of it**, though the call raised `CancelledError` or `TimeoutError` |
 | Ctrl-C under `asyncio.run()` | It cancels the task: as above |
 | The process dies, also `kill -9` | Every write that had returned |
@@ -694,14 +694,15 @@ With `"NORMAL"` a power cut undoes what was written after the last fsync, and no
 it: the file is good, as it was some moments before. esuls does one in the background each
 time the log of writes has grown by 1000 pages (4 MB). With `"FULL"` each write returns after
 an fsync, and writes that wait together share one. What `conn.commit()` saves in a block has
-its fsync at the end of the block; if that raises, with a later write.
+its fsync when the block ends, also by an exception or a cancellation, which go on after it.
 
 `synchronous` belongs to the file: give the same to all its `AsyncDB`, or to the first and
 leave it out in the others. Two different values raise `ValueError`.
 
 If an fsync fails, with `"FULL"` the writes that waited for it raise, and so do all the later ones
 until the file is closed and opened again; `save` with `skip_errors=True` gives `False`. They may be
-in the file.
+in the file. A block that ends with an exception after a `conn.commit()` raises that exception: a
+note of it, in its `__notes__`, says that the fsync has failed, and so does an error in the log.
 
 ## Files, `close()` and checkpoints
 
@@ -914,6 +915,7 @@ either: a set or a tuple comes back as a list, a `Decimal | float` as text.
 | Before | Now | For the old behaviour |
 |---|---|---|
 | On a table with a `bool`, `int` or `float` in a [TEXT column](#known-limits), an `AsyncDB` of one class, then one of another, then one of the first again: the last read a `False` as `True`, and compared numbers as text, in the filters of a `delete_many` too | What the class declares, whichever class had the table before | Nothing |
+| With `synchronous="FULL"`, what `conn.commit()` had saved in a block that then raised, or was cancelled, had no fsync until a later write: a power cut could undo it | The block ends after that fsync, a cancelled one too | No option |
 
 ### From 0.34.2
 

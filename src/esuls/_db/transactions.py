@@ -7,16 +7,23 @@ import sqlite3
 from types import TracebackType
 
 import sqlalchemy.exc as sa_exc
+from loguru import logger
 
 from .block import _AwaitableConn, _TransactionConn
 from .checkpoints import _after_commit
 from .connections import _WRITE_LOCK_TIMEOUT, _dbapi_of
 from .errors import _db_closed
-from .fsync import _commits_off_loop, _ticket_after_commit, _timed, _until_durable
+from .fsync import (
+    _commits_off_loop,
+    _durability_ticket,
+    _ticket_after_commit,
+    _timed,
+    _until_durable,
+)
 from .lifecycle import _Lifecycle
 from .locks import _open_transaction, _open_write, _refuse_to_wait_for_itself
 from .models import SchemaType
-from .threads import _INLINE_LIMIT, _cancel_due, _stopped_here
+from .threads import _INLINE_LIMIT, _cancel_due, _Cancellations, _stopped_here, _wait_out
 
 
 class _Transactions(_Lifecycle[SchemaType]):
@@ -80,6 +87,21 @@ class _ReadBlock(contextlib.AbstractAsyncContextManager[_AwaitableConn]):
             self.db._forget_reader()
 
 
+def _raise_cancelled(
+    cancelled: asyncio.CancelledError | None, error: BaseException | None,
+) -> None:
+    """The cancellation that came as a block ended, if one did, unless what ends the block
+    is one already."""
+    if cancelled is None or (
+            isinstance(error, asyncio.CancelledError) and (cancelled.args or not error.args)):
+        return
+    new = asyncio.CancelledError(*cancelled.args)
+    try:
+        raise new from error
+    finally:
+        new.__context__ = None          # see `_WriterThread.run`
+
+
 class _WriteBlock(contextlib.AbstractAsyncContextManager[_AwaitableConn]):
     """The one block that writes to the file, from its BEGIN to its COMMIT. A class, not
     a generator: see `_TransactionToTakeOver`."""
@@ -114,6 +136,7 @@ class _WriteBlock(contextlib.AbstractAsyncContextManager[_AwaitableConn]):
         with contextlib.suppress(ValueError):           # left in another context
             _open_transaction.reset(self.token)
         conn, file = self.conn, self.db._file
+        early, ticket = conn.saved_early, None
         try:
             try:
                 if error is not None:
@@ -126,29 +149,48 @@ class _WriteBlock(contextlib.AbstractAsyncContextManager[_AwaitableConn]):
                     raise
             finally:
                 conn.let_go()
+                if early:                               # in the file, however the block ends
+                    ticket = _ticket_after_commit(file, conn.writer)
             _after_commit(file, conn.writer)
             for call in conn.on_commit:
                 call()
-            ticket = _ticket_after_commit(file, conn.writer)
+            ticket = ticket or _ticket_after_commit(file, conn.writer)
         except BaseException as e:
             error = e
             raise
         finally:
+            # Committed and the lock released: the next transaction runs while this
+            # one's fsync does.
             self._let_go(error)
-        # Committed and the lock released: the next transaction runs while this
-        # one's fsync does.
+            if early and ticket is not None:
+                await self._until_early_durable(ticket, error)
         await _until_durable(ticket)
 
     async def _undo(self, error: BaseException) -> None:
-        cancelled = await self.conn.undo()
-        if cancelled is None or (
-                isinstance(error, asyncio.CancelledError) and (cancelled.args or not error.args)):
-            return
-        new = asyncio.CancelledError(*cancelled.args)
-        try:
-            raise new from error
-        finally:
-            new.__context__ = None      # see `_WriterThread.run`
+        _raise_cancelled(await self.conn.undo(), error)
+
+    async def _until_early_durable(
+        self, ticket: asyncio.Future, error: BaseException | None,
+    ) -> None:
+        """What `conn.commit()` saved in the block is on the disk when the block has ended,
+        whatever ends it: a cancellation too, that goes on after the fsync. One that fails is
+        told beside `error`, not in its place."""
+        if isinstance(error, GeneratorExit):
+            return                      # a coroutine that is destroyed cannot wait
+        came = _Cancellations()
+        cancelled = await _wait_out(ticket, came)
+        while ticket.cancelled():       # with its round, by a loop that ends
+            ticket = _durability_ticket(self.db._file, self.conn.writer)
+            cancelled = await _wait_out(ticket, came)
+        failed = ticket.exception()
+        if failed is not None:
+            if error is None and cancelled is None:
+                raise failed
+            note = f"what conn.commit() saved in this transaction() block: {failed}"
+            logger.error(f"{self.db._file.path}: {note}")
+            if error is not None:
+                error.add_note(note)
+        _raise_cancelled(cancelled, error)
 
     def _let_go(self, error: BaseException | None) -> None:
         self.here.owner = None

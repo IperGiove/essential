@@ -35,6 +35,9 @@ Proved elsewhere:
   test_db_write_path.py, test_concurrent_durable_transactions_share_fsyncs and
   test_a_failed_fsync_reaches_the_caller, and test_db_audit_rest.py,
   test_b7_after_a_failed_fsync_nothing_is_confirmed_durable;
+- an fsync that fails as a block ends with an exception, and a cancellation that waits for one:
+  test_db_after_0350.py, test_an_fsync_that_fails_is_told_beside_the_exception and
+  test_nor_does_a_cancellation_go_before_the_fsync;
 - two values of `synchronous` on a file: test_db_write_path.py,
   test_synchronous_declarations_must_agree and
   test_synchronous_cannot_change_once_the_file_is_open;
@@ -1867,9 +1870,7 @@ async def test_when_an_early_commit_is_on_the_disk(path, after_a_power_cut):
                 await db.save(_Row("2"), conn=conn)
                 conn.commit()
                 1 / 0
-        assert after_a_power_cut() == ["0", "1"] and await _ids(db) == ["0", "1", "2"]
-        await db.save(_Row("3"))
-        assert after_a_power_cut() == ["0", "1", "2", "3"]
+        assert after_a_power_cut() == ["0", "1", "2"]
 
 
 async def test_a_power_cut_under_normal(path, after_a_power_cut, monkeypatch):
