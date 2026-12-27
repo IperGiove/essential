@@ -19,7 +19,8 @@ any more. What to look for in a program:
 - docs/db.md says how to write in a `transaction()`: one task, the one that opened the block; what is
   slow, and `gather`, go before it, and what was read there may have changed. The code is as it was.
 - And that while the disk is slow the writes of one row, and the end of a `transaction()`, run in a
-  thread: so they do since 0.28.
+  thread: `save`, `delete`, `update_fields` and the end of a block since 0.28.2, `update_many` and
+  `delete_many` since 0.31.0.
 
 ## 0.34.2 — 2026-12-27
 

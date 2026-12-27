@@ -381,8 +381,8 @@ call, not from the data; for the writes of one row from the disk too, below. On 
 
 While the disk is slow, `save`, `update_fields`, `delete`, and `update_many` or `delete_many` of one row
 run in a thread, and so does the end of a `transaction()`, not the writes in it: when a background
-fsync, or the making of a file or of a table, has lasted more than 50 ms, and until 10 s after that or
-after a COMMIT of more than 10 ms. The `save`s, `delete`s and `update_fields` without an expression that
+fsync, or the opening of a file, new or not, or the making of a table, has lasted more than 50 ms, and
+until 10 s after that or after a COMMIT of more than 10 ms. The `save`s, `delete`s and `update_fields` without an expression that
 a COMMIT saves count in its time, if they are not in a block; and the first background fsync, or one that
 follows a slow one, is taken for slow as long as it lasts.
 
@@ -941,7 +941,8 @@ Look at each `save` of your program that has no `conn=` and does not give `True`
   version wrote a warning for each. So with `except Exception: pass`; with
   `gather(…, return_exceptions=True)` and `asyncio.run_coroutine_threadsafe(db.save(x), loop)`, if you do not
   look at what they give; and with the errors of a `gather` after the first. Look at them, or write
-  `skip_errors=True`.
+  `skip_errors=True`. And look for an exception, no longer for `False`: `all(results)` takes one for a
+  success.
 
 ### From 0.34.0 or 0.34.1
 

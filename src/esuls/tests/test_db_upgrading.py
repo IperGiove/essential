@@ -176,7 +176,8 @@ async def test_an_error_that_nobody_looks_at(path, caplog, skip_errors):
             await save()
 
     async def _return_exceptions():
-        await asyncio.gather(save(), return_exceptions=True)
+        results = await asyncio.gather(save(), return_exceptions=True)
+        assert all(results) is not skip_errors and (False in results) is skip_errors
 
     async def _from_a_thread():
         loop = asyncio.get_running_loop()

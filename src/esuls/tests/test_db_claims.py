@@ -937,7 +937,7 @@ async def test_on_a_slow_disk_the_writes_leave_the_loop(path, held, monkeypatch)
         with _in_the_background():
             assert not await _on_the_loop()
         assert await _on_the_loop()
-        # The making of a table; and of a file.
+        # The making of a table; and the opening of a file, new and then not.
         for lasts, on_the_loop in (0.049, True), (0.051, False):
             async with AsyncDB(path, f"made_in_{int(lasts * 1000)}_ms", _Indexed) as other:
                 held.lasts["COMMIT"] = lasts
@@ -946,9 +946,10 @@ async def test_on_a_slow_disk_the_writes_leave_the_loop(path, held, monkeypatch)
                 assert await _on_the_loop() is on_the_loop
     monkeypatch.setattr(db_cli, "_timed_fsync", lambda file, fn, *args: timed(
         file, lambda: (held.later(0.051 * (fn.__name__ == "_switch")), fn(*args))[1]))
-    async with AsyncDB(path.with_name("new.db"), "indexed", _Indexed) as db:
-        await db.count()
-        await _for_10_s()
+    for _ in range(2):
+        async with AsyncDB(path.with_name("new.db"), "indexed", _Indexed) as db:
+            await db.count()
+            await _for_10_s()
 
 
 async def test_a_delete_that_looks_for_what_refers_to_it(path, held):
