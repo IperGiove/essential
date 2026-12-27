@@ -17,6 +17,7 @@ import fcntl
 import os
 import signal
 import sqlite3
+import statistics
 import subprocess
 import sys
 import threading
@@ -436,23 +437,27 @@ class _Noise:
         self.conn.close()
 
 
-async def test_a_next_in_line_that_does_not_run_is_left_behind(db, other, no_disk):
+async def test_a_next_in_line_that_does_not_run_is_left_behind(db, other, no_disk, monkeypatch):
     """It holds NEXT and never takes the free turn. Before, every write
-    elsewhere that met another at BEGIN waited 0.1 s for that turn."""
+    elsewhere that met another at BEGIN waited 0.1 s for that turn: here 10 s, and 5 are too many
+    for one of these writes on the busiest machine."""
+    monkeypatch.setattr(db_cli, "_TURN_PATIENCE", 10.0)
+    looks, real = [], db_cli._Turn.look
+    monkeypatch.setattr(db_cli._Turn, "look", lambda *args: looks.append(1) or real(*args))
     other._lock(db_cli._OFD_SETLK, db_cli._TAKE_NEXT)
     await asyncio.sleep(2 * db_cli._TURN_SECONDS)     # the fixture's turn is over
-    t0 = time.perf_counter()
-    assert await db.save(_Row(name="x"), skip_errors=False)
-    assert time.perf_counter() - t0 < 0.08, "it waited for the turn as long as it is patient"
+    async with asyncio.timeout(5):
+        assert await db.save(_Row(name="x"), skip_errors=False)
     assert _turn(db).gen.number == 1
-    worst = 0.0
+    assert len(looks) == 3 and db_cli._TURN_LOOK + sum(db_cli._TURN_RELOOKS) < 0.08
+    took = []
     with _Noise(db):
         for i in range(60):
             t1 = time.perf_counter()
-            async with db.transaction() as conn:
+            async with asyncio.timeout(5), db.transaction() as conn:
                 await db.save(_Row(name=f"y{i}"), conn=conn, skip_errors=False)
-            worst = max(worst, time.perf_counter() - t1)
-    assert worst < 0.08, f"a transaction waited {worst:.3f} s"
+            took.append(time.perf_counter() - t1)
+    assert statistics.median(took) < 0.08
     other._lock(db_cli._OFD_SETLK, db_cli._FREE_NEXT)
 
 

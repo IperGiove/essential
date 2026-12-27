@@ -384,6 +384,9 @@ def test_the_rows_of_every_loop_count_for_the_next_look(tmp_path, monkeypatch):
         looks.append(frames)
         return real(path, *frames)
     monkeypatch.setattr(db_cli, "_wal_reaches", _wal_reaches)
+    # After a write that took long, as all do on a busy machine, the next one looks however few
+    # the rows: here only those count.
+    monkeypatch.setattr(db_cli, "_BIG_WRITE", float("inf"))
     db = AsyncDB(tmp_path / "x.db", "rows", _Row)
     loops = [asyncio.new_event_loop() for _ in range(4)]
     loops[0].run_until_complete(db.save(_Row(), skip_errors=False))

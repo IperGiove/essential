@@ -194,8 +194,9 @@ async def test_with_conn_it_tells_how_it_went_and_is_cancelled_later(tmp_path, s
 
 
 @pytest.mark.parametrize("name", _WRITES)
-async def test_a_cancellation_that_comes_in_that_step(tmp_path, name):
+async def test_a_cancellation_that_comes_in_that_step(tmp_path, monkeypatch, name):
     """The write is in the file, and says that it was cancelled. A block has not begun."""
+    monkeypatch.setattr(db_cli, "_commits_off_loop", lambda file: False)    # else it comes before
     db = await _open(tmp_path)
     db_cli._yielded.t = 0.0
     task = _call(_WRITES[name](db, 2))
@@ -326,7 +327,9 @@ async def test_past_its_30_s_if_the_loop_stood_still(tmp_path, monkeypatch, name
 @pytest.mark.parametrize("when", ["first use", "close()", "a migration"])
 @pytest.mark.parametrize("count", [False, True])
 async def test_none_while_a_table_is_made_ready(tmp_path, monkeypatch, when, count):
-    monkeypatch.setattr(db_cli, "_YIELD_EVERY", 60.0)       # a step may put them in order
+    # A step may put them in order, and so does a COMMIT in a thread, as on a slow disk.
+    monkeypatch.setattr(db_cli, "_YIELD_EVERY", 60.0)
+    monkeypatch.setattr(db_cli, "_commits_off_loop", lambda file: False)
     other = AsyncDB(tmp_path / "x.db", "others", _Row)
     db = AsyncDB(tmp_path / "x.db", "rows", _Row)
     await other.count()

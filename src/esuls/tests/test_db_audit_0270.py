@@ -772,7 +772,9 @@ async def test_long_conn_writes_run_in_the_writer_thread(tmp_path, monkeypatch):
     await db.close()
 
 
-async def test_save_with_conn_gives_the_loop_a_step(tmp_path):
+async def test_save_with_conn_gives_the_loop_a_step(tmp_path, monkeypatch):
+    """Every 10 ms. By a clock of its own, 3 ms a save: the one of a busy machine
+    leaves time for few of them."""
     db = AsyncDB(tmp_path / "x.db", "rows", _Row)
     await db.count()
     steps = [0]
@@ -785,13 +787,15 @@ async def test_save_with_conn_gives_the_loop_a_step(tmp_path):
     t = asyncio.create_task(ticker())
     await asyncio.sleep(0)
     async with db.transaction() as conn:
-        start = time.monotonic()
-        i = 0
-        while time.monotonic() - start < 0.05:
+        now = [time.monotonic()]
+        monkeypatch.setattr(db_cli, "monotonic", lambda: now[0])
+        db_cli._yielded.t = now[0]
+        before = steps[0]
+        for i in range(50):
+            now[0] += 0.003
             await db.save(_Row(id=str(i)), conn=conn, skip_errors=False)
-            i += 1
+        assert steps[0] - before == 12         # at every fourth
     t.cancel()
-    assert steps[0] >= 3
     await db.close()
 
 

@@ -308,10 +308,13 @@ class _Disk:
 
     def __init__(self, path):
         self.wal, self.on_disk, self.fails, self.takes = path.with_name("a.db-wal"), 0, None, 0.05
+        self.free = threading.Event()       # cleared, an fsync lasts until it is set
+        self.free.set()
 
     def fsync(self, fd):
         size = self.wal.stat().st_size
         time.sleep(self.takes)
+        self.free.wait(30)
         if self.fails is not None:
             raise self.fails
         self.on_disk = size
@@ -334,6 +337,7 @@ async def full(path, disk):
         await db.save(_Name("0"))
         yield db
         disk.fails = None
+        disk.free.set()
 
 
 async def _ids(db):
@@ -472,7 +476,7 @@ async def test_the_other_writes_do_not_wait_for_that_fsync(full, disk):
 async def test_nor_do_those_in_the_line_which_keep_their_order(full, disk, path, ends):
     """They write in the order in which they were called while the block waits for its fsync. A
     cancellation that came as the last write of the block ended is raised after that."""
-    disk.takes = 0.5
+    disk.takes = 0
     _run(path, "CREATE TABLE log (id TEXT)",
          "CREATE TRIGGER seen AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.id); END")
     line, told = [], []
@@ -483,6 +487,7 @@ async def test_nor_do_those_in_the_line_which_keep_their_order(full, disk, path,
 
     async def _early():
         async with full.transaction() as conn:
+            disk.free.clear()
             for call in (full.save(_Name("a")), full.save_batch([_Name("b")]), full.save(_Name("c")),
                          _block(), full.save(_Name("e")), full.save_each([_Name("f")])):
                 line.append(asyncio.create_task(call, context=contextvars.Context()))
@@ -510,7 +515,7 @@ async def test_nor_do_those_in_the_line_which_keep_their_order(full, disk, path,
         while len(await _ids(full)) < 8:                # it holds neither the loop nor the file
             await asyncio.sleep(0.001)
     assert not early.done() and len(told) == 1 and disk.on_disk < told[0]
-    disk.takes = 0
+    disk.free.set()
     await asyncio.wait((early,))
     early.cancelled() or early.exception()
     saved, on_disk, *raised = told
