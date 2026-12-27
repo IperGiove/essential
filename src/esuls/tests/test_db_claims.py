@@ -73,7 +73,7 @@ from typing import Any, Literal, NewType
 import pytest
 import sqlalchemy.exc as sa_exc
 from loguru import logger
-from sqlalchemy import column, select, table, text
+from sqlalchemy import CheckConstraint, column, select, table, text
 
 import esuls
 from esuls import (
@@ -2278,6 +2278,31 @@ async def test_a_new_file_runs_no_migration(tmp_path, path):
     async with AsyncDB(path, "rows", _Row) as db:
         assert await db.count() == 0
         assert [step["applied"] for step in await db.list_migrations()] == [True]
+
+
+@pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 53), reason="ALTER TABLE ... DROP CONSTRAINT is of 3.53")
+@pytest.mark.parametrize("looks", [True, False])
+async def test_a_migration_and_the_other_files_of_its_folder(tmp_path, looks):
+    """One has the CHECK, one has not, one has another table."""
+    Checked = make_dataclass("Row", [("n", int, 0)], bases=(IdModel,),
+                             namespace={"__table_constraints__": [CheckConstraint("n < 10", name="few")]})
+    Row = make_dataclass("Row", [("n", int, 0)], bases=(IdModel,))
+    for name, table, cls in ("a", "users", Checked), ("b", "users", Row), ("c", "others", Row):
+        async with AsyncDB(tmp_path / f"{name}.db", table, cls) as db:
+            await db.count()
+    drop = 'await conn.execute(text("ALTER TABLE users DROP CONSTRAINT few"))'
+    _migration(tmp_path, 1, drop if not looks else f"""there = (await conn.execute(text(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'"))).scalar()
+    if there and "few" in there:
+        {drop}""")
+    for name, table in ("a", "users"), ("b", "users"), ("c", "others"):
+        async with AsyncDB(tmp_path / f"{name}.db", table, Row, strict_schema=True) as db:
+            for _ in range(2):
+                if looks or name == "a":
+                    assert await db.save(Row("1", 10))
+                else:
+                    with pytest.raises(sa_exc.OperationalError):
+                        await db.count()
 
 
 def test_the_names_of_the_migrations(tmp_path):

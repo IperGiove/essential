@@ -8,7 +8,7 @@ import re
 import sqlite3
 import uuid
 import weakref
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import fields, is_dataclass
 from datetime import date, datetime, time
 from decimal import Decimal
@@ -210,21 +210,27 @@ _CHECK_TEXT = re.compile(r"^\s*CHECK\s*\((.*)\)\s*$", re.IGNORECASE | re.DOTALL)
 
 _UNIQUE_TEXT = re.compile(r"^\s*UNIQUE\s*\((.*)\)\s*$", re.IGNORECASE | re.DOTALL)
 
+# A name may have in it a `$`, and any character past ASCII but U+FEFF.
 _SQL_TOKEN = re.compile(
-    r"--[^\n]*|/\*.*?\*/|('(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|`[^`]*`|\[[^\]]*\]"
-    r"|[\w.]+|[<>=!|]+|\S)", re.DOTALL)
+    r"--[^\n]*|/\*.*?\*/|('(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|`(?:[^`]|``)*`|\[[^\]]*\]"
+    r"|[\w.$\x80-\ufefe\uff00-\U0010ffff]+|[<>=!|]+|\S)", re.DOTALL)
+
+
+def _sql_words(sql: str) -> Iterator[tuple[str, str]]:
+    """Each token of the SQL but the comments: to compare, without the case and the quotes of
+    names, and as it is written."""
+    for written in _SQL_TOKEN.findall(sql):         # "" for a comment
+        token = written
+        if token[:1] in ('"', "`", "[") and token[1:-1].lower() != "check":
+            token = token[1:-1]
+        if token:
+            yield token if token[:1] == "'" else token.lower(), written
 
 
 def _sql_tokens(sql: str) -> tuple[str, ...]:
     """SQL as its tokens, to compare: without comments, spaces, the case and the
     quotes of names, and the parentheses around it all."""
-    out = []
-    for token in _SQL_TOKEN.findall(sql):           # "" for a comment
-        if token[:1] in ('"', "`", "[") and token[1:-1].lower() != "check":
-            token = token[1:-1]
-        if token:
-            out.append(token if token[:1] == "'" else token.lower())
-    return _bare(out)
+    return _bare([token for token, _ in _sql_words(sql)])
 
 
 def _bare(tokens: Sequence[str]) -> tuple[str, ...]:
@@ -245,12 +251,20 @@ def _closes(tokens: Sequence[str], at: int) -> int:
 
 def _checks_in(ddl: str) -> dict[tuple[str, ...], str]:
     """The CHECKs of a CREATE TABLE, each with its name, or ""."""
-    tokens = _sql_tokens(ddl)
+    tokens, written = zip(*_sql_words(ddl), strict=True)
     # The tokens as they are, to be compared: joined and read again, one like
     # `"in progress"` would be two.
     return {_bare(tokens[i + 1:_closes(tokens, i + 1) + 1]):
-            tokens[i - 1] if tokens[i - 2] == "constraint" else ""
+            _name_in(written[i - 1]) if written[i - 2].lower() == "constraint" else ""
             for i in range(len(tokens) - 1) if tokens[i] == "check" and tokens[i + 1] == "("}
+
+
+def _name_in(written: str) -> str:
+    """A name without the quotes it is written with."""
+    quote = written[0]
+    if quote == "[":
+        return written[1:-1]
+    return written[1:-1].replace(quote * 2, quote) if quote in "\"'`" else written
 
 
 def _sql_literal(stored: Any) -> str:

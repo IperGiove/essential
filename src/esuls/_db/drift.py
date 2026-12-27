@@ -447,7 +447,7 @@ class _Drift(_Core[SchemaType]):
             elif "" not in cols and self._made_by_esuls(name, cols, unique):
                 yield self._undeclared(
                     f"{'UNIQUE ' if unique else ''}index {name} on {self.table_name} {on}",
-                    unique, f"DROP INDEX {_quoted(name)} in a migration")
+                    unique, f"DROP INDEX IF EXISTS {_quoted(name)} in a migration")
 
     def _made_by_esuls(self, name: str, cols: tuple[str, ...], unique: bool) -> bool:
         """By its name, unless a migration has it: `idx_users_age` is what anybody would write.

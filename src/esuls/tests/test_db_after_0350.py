@@ -5,6 +5,7 @@ import contextlib
 import errno
 import gc
 import inspect
+import re
 import sqlite3
 import time
 import weakref
@@ -457,6 +458,12 @@ def _execute(sql):
     return f"    await conn.execute(text({sql!r}))\n"
 
 
+def _suggested(line):
+    """The SQL in a line of the log, as it is, for a migration."""
+    sql = re.search(r"or drop it: (.+?) in a migration", line)[1]
+    return f"    conn.exec_driver_sql({sql!r})\n"
+
+
 def _migration(path, body, version=1):
     folder = path.parent / "migrations"
     folder.mkdir(exist_ok=True)
@@ -472,9 +479,9 @@ async def _use(path, cls, **options):
 # What the class declared; what the log must name; what takes it away, in its words or in a
 # migration that rebuilds the table; two rows that it refuses.
 GONE = {
-    "index": (_table(options={"n": INDEX}), "index idx_t_n on t (n)", 'DROP INDEX "idx_t_n"', None),
+    "index": (_table(options={"n": INDEX}), "index idx_t_n on t (n)", 'DROP INDEX IF EXISTS "idx_t_n"', None),
     "unique": (_table(options={"email": UNIQUE}), "UNIQUE index idx_t_email_unique on t (email)",
-               'DROP INDEX "idx_t_email_unique"', [{"email": "a"}] * 2),
+               'DROP INDEX IF EXISTS "idx_t_email_unique"', [{"email": "a"}] * 2),
     "__unique_together__": (_table(__unique_together__=[("email", "day")]), "UNIQUE (email, day)",
                             "rebuilding", [{"email": "a", "day": 1}] * 2),
     "UNIQUE": (_table(__table_constraints__=["UNIQUE (day, n)"]), "UNIQUE (day, n)", "rebuilding",
@@ -493,7 +500,7 @@ async def test_what_the_class_no_longer_declares_is_told(path, said, what, since
         await _use(path, Plain)
         if what in ("__unique_together__", "UNIQUE"):       # an index, then
             columns = name[8:-1].replace(", ", "_")
-            name, remedy = f"UNIQUE index uq_t_{columns} on t {name[7:]}", f'DROP INDEX "uq_t_{columns}"'
+            name, remedy = f"UNIQUE index uq_t_{columns} on t {name[7:]}", f'DROP INDEX IF EXISTS "uq_t_{columns}"'
     await _use(path, declared, strict_schema=True)
     assert said == []
 
@@ -516,16 +523,61 @@ async def test_what_the_class_no_longer_declares_is_told(path, said, what, since
     assert said == []
 
 
-@pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 53), reason="ALTER TABLE ... DROP CONSTRAINT is of 3.53")
+DROPS_CONSTRAINTS = pytest.mark.skipif(
+    sqlite3.sqlite_version_info < (3, 53), reason="ALTER TABLE ... DROP CONSTRAINT is of 3.53")
+
+
+@DROPS_CONSTRAINTS
 async def test_a_check_with_a_name_is_dropped_by_it(path, said):
     await _use(path, _table(__table_constraints__=[CheckConstraint("n < 10", name="Few n"), "CHECK (day > 0)"]))
     await _use(path, _table(__table_constraints__=["CHECK (day > 0)"]))
     line, = said
-    remedy = 'ALTER TABLE "t" DROP CONSTRAINT "few n"'
+    remedy = 'ALTER TABLE "t" DROP CONSTRAINT "Few n"'
     assert "CHECK (n < 10)" in line and remedy in line
     _migration(path, _execute(remedy))
     async with AsyncDB(path, "t", _table(__table_constraints__=["CHECK (day > 0)"]), strict_schema=True) as db:
         assert await db.save(db.schema_class(n=10, day=1))
+
+
+@DROPS_CONSTRAINTS
+@pytest.mark.parametrize("name", [
+    "few", "Few", "ÀÈ", "few$n", "few\u00a0n", "few\U0001f600", "/* its name */ few -- and\n", '"few n"', '"a ""b"" c"',
+    '"a check (b)"', "'few n'", "'it''s'", "`few n`", "`a``b`", "[few n]", '[a "b"]', '"constraint"', '"check"', '"Check"',
+    '"order"', "abort", '"a.b"', '"a:b"', "x CONSTRAINT y"])
+async def test_the_sql_suggested_for_a_check_does_it(path, said, name):
+    """As it is, whatever the CHECK is called, and that one only."""
+    _run(path, f"""CREATE TABLE t (id TEXT PRIMARY KEY NOT NULL, email TEXT, day INTEGER,
+                   n INTEGER CONSTRAINT {name} CHECK (n < 10), "constraint" few CHECK (day > 0))""")
+    Row = _table(__table_constraints__=["CHECK (day > 0)"])
+    await _use(path, Row)
+    line, = [line for line in said if "CHECK (n < 10)" in line]
+    _migration(path, _suggested(line))
+    said.clear()
+    async with AsyncDB(path, "t", Row) as db:
+        assert await db.save(Row(n=10, day=1))
+        with pytest.raises(sa_exc.IntegrityError):
+            await db.save(Row(day=0))
+    assert not [line for line in said if "CHECK" in line]
+
+
+@pytest.mark.parametrize("name, columns", [
+    ("idx_t_n", "n"), ("IDX_T_N", "n"), ("idx_t_n_2", "n"), ("idx1_t_n_unique", "n"), ("uq_t_n_day", "n, day"),
+    ("idx_t_È_unique", "n"), ("uq_order", "n")])
+async def test_the_sql_suggested_for_an_index_does_it(tmp_path, said, name, columns):
+    """As it is, and on a file of the same folder that never had it: with an error there, that one
+    could not be used any more."""
+    unique = "UNIQUE" if "u" in name else ""
+    for file in ("with", "without"):
+        await _use(tmp_path / file, Plain)
+    _run(tmp_path / "with", f'CREATE {unique} INDEX "{name}" ON t ({columns})')
+    await _use(tmp_path / "with", Plain)
+    line, = said
+    _migration(tmp_path / "with", _suggested(line))
+    said.clear()
+    for file in ("with", "without"):
+        await _use(tmp_path / file, Plain, strict_schema=True)
+        assert _run(tmp_path / file, "SELECT name FROM sqlite_master WHERE type = 'index' AND sql NOTNULL") == []
+    assert said == []
 
 
 async def test_what_changes_is_told_too(path, said):
@@ -594,7 +646,14 @@ async def test_names_that_are_no_identifiers(path, said):
     _run(path, 'CREATE TABLE t (id TEXT PRIMARY KEY NOT NULL, email TEXT, day INTEGER, n INTEGER, "a(b" TEXT)',
          'CREATE INDEX "idx_t_a(b" ON t ("a(b")', 'CREATE INDEX "idx ""t"" [n:x" ON t (n)')
     await _use(path, Plain)
-    assert len(said) == 2 and "column t.a(b" in said[0] and 'DROP INDEX "idx_t_a(b"' in said[1]
+    assert len(said) == 2 and "column t.a(b" in said[0] and 'DROP INDEX IF EXISTS "idx_t_a(b"' in said[1]
+
+
+async def test_a_type_is_not_the_name_of_a_check(path, said):
+    _run(path, 'CREATE TABLE t (id TEXT PRIMARY KEY NOT NULL, email TEXT, day INTEGER, n INTEGER, "constraint" TEXT CHECK (n > 0))')
+    await _use(path, Plain)
+    line, = [line for line in said if "CHECK (n > 0)" in line]
+    assert "rebuilding" in line and "DROP CONSTRAINT" not in line
 
 
 async def test_a_migration_that_only_drops_an_index_does_not_make_it_the_owners(path, said):
