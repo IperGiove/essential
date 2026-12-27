@@ -19,7 +19,9 @@
 - With `json_response=True` the JSON is parsed once, not twice: the first
   `response.json()` gives what was checked.
 - `import esuls` and `from esuls import make_request` load SQLAlchemy only when a
-  name of the database is used.
+  name of the database is used. If you write `esuls.AsyncDB` in a coroutine, the
+  first time stops the event loop for the 0.4 s that the import took: write
+  `from esuls import AsyncDB` at the top.
 
 ### Fixed
 

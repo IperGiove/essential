@@ -115,14 +115,21 @@ _LAZY = {
 }
 
 
+def _database():
+    """Its module, by a statement that Nuitka sees: it puts in a program the
+    modules it finds in those, and nobody names this one for it."""
+    import esuls.db_cli
+    return esuls.db_cli
+
+
 def __getattr__(name: str):
-    """PEP 562 lazy loader for the optional-feature surfaces."""
+    """PEP 562 lazy loader for the database and the optional-feature surfaces."""
     try:
         module, extra = _LAZY[name]
     except KeyError:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from None
     try:
-        mod = import_module(f".{module}", __name__)
+        mod = _database() if extra is None else import_module(f".{module}", __name__)
     except ModuleNotFoundError as e:
         if extra is None:
             raise
@@ -132,7 +139,7 @@ def __getattr__(name: str):
             f"esuls.{name} requires the optional '{extra}' feature — install it "
             f"with `pip install 'esuls[{extra}]'`."
         ) from e
-    value = mod if name == module else getattr(mod, name)
+    value = mod if name == "db_cli" else getattr(mod, name)
     globals()[name] = value          # cache: subsequent access skips __getattr__
     return value
 
