@@ -42,8 +42,6 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
   - `update_fields` with an expression waits for its own loop without a limit, without one 30 s;
   - a `date` in a `str` or an `int` field is saved by an adapter of `sqlite3` that Python has deprecated;
   - as a block ends, a `save` of another task that waits behind the running statement may still go in, with the block.
-- db, a test that can fail on a busy computer: `test_exit_and_fork_do_not_keep_the_turn` (test_db_turns.py) takes the turn
-  before the forked child has let go of it (seen once, in a full suite). Let it try again for a few seconds.
 - Guides for pdf and probe, each the next time that part is modified.
 - Projects that move to 0.34: `profilazione` first (6 POST calls to check), `avascan` last (40). Both need anyio 4.16.0.
 

@@ -1717,17 +1717,29 @@ async def test_when_an_early_commit_is_on_the_disk(path, after_a_power_cut):
 
 
 async def test_a_power_cut_under_normal(path, after_a_power_cut, monkeypatch):
+    """The fsyncs are of a thread, that runs when it can: how much was written by the last one
+    is taken as it begins."""
+    saved, at_the_fsync, fsync = [], [], db_cli._fsync_wal
+
+    def _fsync(*args):
+        at_the_fsync.append(len(saved))
+        fsync(*args)
+    monkeypatch.setattr(db_cli, "_fsync_wal", _fsync)
     monkeypatch.setattr(db_cli, "_SYNC_FRAMES", 40)
     monkeypatch.setattr(db_cli, "_LOOK_EVERY", 4)
     async with AsyncDB(path, "rows", _Row) as db:
-        saved = [f"{n:04}" for n in range(100)]
-        for id in saved:
-            await db.save(_Row(id))
-        if (thread := db._file.opened.wal_sync.thread) is not None:
-            thread.join(5)
-        await db.save(_Row("last"))
+        for n in range(100):
+            await db.save(_Row(f"{n:04}"))
+            saved.append(f"{n:04}")
+        assert at_the_fsync, "none in the background"
+        db._file.opened.wal_sync.thread.join(30)
         left = after_a_power_cut()
-        assert 0 < len(left) <= 100 and left == saved[:len(left)]
+        assert 0 < at_the_fsync[-1] <= len(left) and left == saved[:len(left)]      # nothing before it
+        # From here on none begins by itself.
+        monkeypatch.setattr(db_cli, "_SYNC_FRAMES", 10**6)
+        for id in "last", "very last":
+            assert await db.save(_Row(id))
+        assert after_a_power_cut() == left                      # and what was after is not there
 
 
 # ─── Files ───────────────────────────────────────────────────────────────
