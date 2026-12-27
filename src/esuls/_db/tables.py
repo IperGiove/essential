@@ -277,14 +277,6 @@ def _checks_in(ddl: str) -> dict[tuple[str, ...], str]:
             for i in range(len(tokens) - 1) if tokens[i] == "check" and tokens[i + 1] == "("}
 
 
-def _checks_written(ddl: str) -> list[str]:
-    """The CHECKs of a CREATE TABLE as they are written, with their parentheses."""
-    words = [word for word in _SQL_TOKEN.finditer(ddl) if word[1]]
-    tokens = [word[1].lower() for word in words]
-    return [ddl[words[i + 1].start():words[_closes(tokens, i + 1)].end()]
-            for i in range(len(words) - 1) if tokens[i] == "check" and tokens[i + 1] == "("]
-
-
 def _name_in(written: str) -> str:
     """A name without the quotes it is written with."""
     quote = written[0]

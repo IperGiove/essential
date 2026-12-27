@@ -167,6 +167,8 @@ async def test_a_value_that_a_unique_holds_already(path, said, type_, value, old
     _added(path, old, "CREATE UNIQUE INDEX i ON t (k, v)", f"INSERT INTO t VALUES ('other', '0', {other})")
     async with AsyncDB(path, "t", _class(type_, value)) as db:
         assert await db.count() == 6
+        if type_ is bool:               # one is left, not all
+            assert await db.count(v=value) == 5
         await db._datetimes_fixed if db._datetimes_fixed else None
     _is_sound(path)
     assert _default(path) != f"'{old}'"
@@ -229,27 +231,48 @@ with_checks = pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 53), reason="
 
 
 @with_checks
-@each_kind
-@pytest.mark.parametrize("rows", [0, 5])
-async def test_a_check_that_refuses_the_new_default(path, said, rows, type_, value, old, now):
-    """The CHECK of when the field was another: a class without the field writes the default, and
-    could write no more."""
-    _added(path, old, "CREATE INDEX i ON t (v)", f"ALTER TABLE t ADD CHECK (k <> '' AND v IN ('{old}', 'x'))",
+@pytest.mark.parametrize("check", [
+    "v IN ('true', 'x') AND k IS NOT NULL", "k IS NULL OR v IN ('true', 'false')", "v = 'true' OR k <> '3'"])
+async def test_a_check_that_refuses_the_new_default(path, said, check):
+    """For a `bool`, on the rows there are: the CHECK of when it was a `str`. A class without the
+    field writes the default, and could write no more."""
+    _added(path, "true", "CREATE INDEX i ON t (v)", f"ALTER TABLE t ADD CONSTRAINT old CHECK ({check})")
+    Row = _class(bool, True)
+    async with AsyncDB(path, "t", Row) as db:
+        assert await db.count() == 5
+        assert _run(path, "SELECT DISTINCT v FROM t NOT INDEXED") == [("true",)]
+        await db._datetimes_fixed
+        assert all(row.v is True for row in await db.find())
+    assert _default(path) == "'true'"
+    assert "DEFAULT 'true' left as it is: CHECK constraint failed: " in said[0] and "UNIQUE index" not in " ".join(said)
+    _run(path, "INSERT INTO t (id, k) VALUES ('new', '3')")
+    _is_sound(path)
+    _run(path, "ALTER TABLE t DROP CONSTRAINT old")
+    async with AsyncDB(path, "t", Row) as db:
+        assert await db.count(v=True) == 6
+    assert _default(path) == "1"
+    _is_sound(path)
+
+
+@with_checks
+@pytest.mark.parametrize("name, rows", [("bool", 0), ("Decimal", 0), ("Decimal", 5), ("str", 5)])
+async def test_a_check_is_not_looked_at_for_the_others(path, said, name, rows):
+    type_, value, old, now = TYPES[name]
+    _added(path, old, "CREATE INDEX i ON t (v)", f"ALTER TABLE t ADD CHECK (v IN ('{old}', 'x'))",
            *([] if rows else ["DELETE FROM t"]))
     async with AsyncDB(path, "t", _class(type_, value)) as db:
         assert len(await db.find()) == rows
         if db._datetimes_fixed:
             await db._datetimes_fixed
-    assert _default(path) == f"'{old}'"
-    said = " ".join(said)
-    assert "CHECK (k <> '' AND v IN (" in said and "UNIQUE index" not in said
-    _run(path, "INSERT INTO t (id, k) VALUES ('new', 'new')")
+    assert _default(path) in ("1", "'9.50'", "'EUR'")
+    assert "UNIQUE index" not in " ".join(said)
+    assert _run(path, "SELECT DISTINCT v FROM t NOT INDEXED") == [(old,)] * bool(rows)
     _is_sound(path)
 
 
 @with_checks
 @pytest.mark.parametrize("check", [
-    "v IN (0, 1, 'true')", "v IN ('0', '1', 'true')", "t.v <> ''", "k IS NOT NULL AND v <> ''", "id <> k || 1e-5"])
+    "v IN (0, 1, 'true')", "k IS NOT NULL AND v <> ''", "rowid > 0", "json_extract(coalesce(k, 'x{'), '$') < 9"])
 async def test_a_check_that_takes_it(path, check):
     _added(path, "true", "CREATE INDEX i ON t (v)", f"ALTER TABLE t ADD CHECK ({check})")
     async with AsyncDB(path, "t", _class(bool, True)) as db:
