@@ -9,9 +9,9 @@ Lowest first: a part uses only the ones above it.
   values        column types: dates, Enum, UUID, bytes
   decimals      Decimal: stored as text, compared and computed as numbers
   json_values   lists, dicts and dataclasses, stored as JSON
-  tables        a dataclass as a table; the CHECKs and defaults of an existing one
+  tables        a dataclass as a table; the CHECKs of an existing one
   connections   the readers of a file, an event loop's writer, their PRAGMAs, BEGIN
-  old_json      values written by older versions, and their conversion
+  old_json      values and defaults written by older versions, and their conversion
   fsync         durable commits, slow disks
   turns         the queue among event loops and processes
   locks         an event loop's lock and writer, and the wait for the file

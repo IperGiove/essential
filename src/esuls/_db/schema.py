@@ -21,7 +21,14 @@ from .locks import _transaction_here, _TransactionToTakeOver, _WriteLock
 from .migrations import _apply_pending_migrations, _discover_migrations, _no_transaction_end
 from .models import SchemaType
 from .moves import _forget_moves
-from .old_json import _OLD_JSON, _aliases_of, _has_old_json_list, _list_old_json, _settle_old_json
+from .old_json import (
+    _OLD_JSON,
+    _aliases_of,
+    _change_default,
+    _has_old_json_list,
+    _list_old_json,
+    _settle_old_json,
+)
 from .state import _db_state_guard, _migrating
 from .stored import _StoredValues
 from .tables import _hold, _unclash_index_names
@@ -286,7 +293,8 @@ class _Schema(_StoredValues[SchemaType], _Drift[SchemaType]):
         with _db_state_guard:
             declared = list(self._metadata.tables.values())
         await _own_thread_to_the_end(_settle_old_json, conn, self._table, declared)
-        self._settle_json_defaults(conn, {row[1].lower(): row[4] for row in columns})
+        for change in self._json_defaults(conn, {row[1].lower(): row[4] for row in columns}):
+            await _own_thread_to_the_end(_change_default, conn, self.table_name, *change)
         retrofit_names = self._add_missing_columns(conn, existing)
         # `create_all` skips a table that exists, its new indexes included.
         left_out = await self._ensure_indexes(conn)

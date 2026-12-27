@@ -1,11 +1,10 @@
 """A dataclass as a table. Also what an existing table's definition says, read from
-its SQL: CHECKs and defaults.
+its SQL: the CHECKs.
 """
 import dataclasses
 import enum
 import itertools
 import re
-import sqlite3
 import uuid
 import weakref
 from collections import Counter
@@ -300,42 +299,6 @@ def _sql_literal(stored: Any) -> str:
     if isinstance(stored, bytes):
         return f"X'{stored.hex()}'"
     return ""
-
-
-def _change_default(dbapi: sqlite3.Connection, table: str, column: str, old: str, new: str) -> None:
-    """Change the DEFAULT of a column added by esuls, in the table's definition:
-    SQLite has no ALTER for it, and documents this way for what does not touch
-    the rows (https://sqlite.org/lang_altertable.html#otheralter). In a savepoint,
-    undone unless the table is then the same but for that default."""
-    def _columns() -> list[tuple[Any, ...]]:
-        return [tuple(r) for r in dbapi.execute(f'PRAGMA table_info("{table}")')]
-    name, ddl = dbapi.execute(
-        "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
-        (table,)).fetchone()
-    found = re.findall(rf'"{re.escape(column)}" \w+ DEFAULT {re.escape(old)}(?=\s*[,)])', ddl,
-                       re.IGNORECASE)
-    if len(found) != 1:
-        return                          # not as esuls writes it
-    wanted = [(*r[:4], new, *r[5:]) if r[1].lower() == column.lower() else r for r in _columns()]
-    dbapi.execute("SAVEPOINT esuls_default")
-    try:
-        (version,) = dbapi.execute("PRAGMA schema_version").fetchone()
-        dbapi.execute("PRAGMA writable_schema=ON")
-        dbapi.execute(
-            "UPDATE sqlite_master SET sql = ? WHERE type = 'table' AND name = ?",
-            (ddl.replace(found[0], found[0][:len(found[0]) - len(old)] + new), name))
-        dbapi.execute(f"PRAGMA schema_version = {version + 1}")
-        dbapi.execute("PRAGMA writable_schema=RESET")
-        if _columns() != wanted:
-            raise sqlite3.DatabaseError("the table came out different")
-        logger.info(f"{table}.{column}: DEFAULT {old}, the JSON esuls up to 0.28 wrote, "
-                    f"is now {new}")
-    except sqlite3.Error as e:
-        dbapi.execute("ROLLBACK TO esuls_default")
-        logger.warning(f"{table}.{column}: DEFAULT {old} left as it is: {e}")
-    finally:
-        dbapi.execute("PRAGMA writable_schema=RESET")
-        dbapi.execute("RELEASE esuls_default")
 
 
 def _constraint(c: Any, schema_class: type) -> CheckConstraint | UniqueConstraint:

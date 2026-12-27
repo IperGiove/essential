@@ -6,14 +6,16 @@ import base64
 import collections
 import concurrent.futures
 import contextlib
+import re
 import sqlite3
 import threading
 import urllib.parse
 from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any
 
+import sqlalchemy.exc as sa_exc
 from loguru import logger
-from sqlalchemy import Table
+from sqlalchemy import Column, Table
 from sqlalchemy.engine import Connection, Dialect
 
 from .common import _B64_PREFIX
@@ -30,13 +32,14 @@ _DATES_GRACE = 0.02
 
 
 class _Look:
-    """Which of some queries find a row: read in a thread, on a connection of its own.
+    """Which of some queries find a row, and for those the answer to another: read in a
+    thread, on a connection of its own.
 
     So it outlives the loop that asked, in a program with one `asyncio.run()` per
     operation, and `close()` can end it: SQLite interrupts a query.
     """
 
-    def __init__(self, path: str, queries: list[tuple[Any, str]]) -> None:
+    def __init__(self, path: str, queries: list[tuple[Any, str, str]]) -> None:
         self.path, self.queries = path, queries
         self.found: concurrent.futures.Future = concurrent.futures.Future()
         self.stopped = False
@@ -58,11 +61,11 @@ class _Look:
         try:
             dbapi.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
             out = []
-            for what, sql in self.queries:
+            for what, sql, more in self.queries:
                 if self.stopped:
                     break
                 if dbapi.execute(sql).fetchone() is not None:
-                    out.append(what)
+                    out.append((what, dbapi.execute(more).fetchone()[0]))
             return out
         finally:
             dbapi.close()
@@ -274,7 +277,7 @@ def _convert_old_json(conn: Connection, wanted: dict[tuple[str, str], tuple[str,
             logger.warning(
                 f"{names}: {quoted} of {values} values are quoted text, or JSON that "
                 f"esuls up to 0.28 wrote; left as they are. If they are JSON: "
-                + "; ".join(f'UPDATE "{t}" SET "{c}" = json_extract("{c}", \'$\') WHERE '
+                + "; ".join(f'UPDATE OR ABORT "{t}" SET "{c}" = json_extract("{c}", \'$\') WHERE '
                             f"{_old_json_where(c, kind)}" for t, c, _ in group)
             )
             continue
@@ -302,9 +305,70 @@ def _convert_old_json(conn: Connection, wanted: dict[tuple[str, str], tuple[str,
         if left or same:
             logger.warning(
                 f"{names}: {left + same} values stored as JSON by esuls up to 0.28 stay so: "
-                f"{left} the type cannot read, {same} a UNIQUE index holds already"
+                f"{left} the type cannot read, {same} a UNIQUE or a CHECK of the table refuses"
             )
     return total
+
+
+def _change_default(conn: Connection, table: str, col: Column, old: str, new: str) -> None:
+    """Change the DEFAULT of a column added by esuls, in the table's definition:
+    SQLite has no ALTER for it, and documents this way for what does not touch
+    the rows (https://sqlite.org/lang_altertable.html#otheralter). It does: those
+    older than the column do not store it, and read it from there. So they are
+    written first, or their value changed, and no index with it. In a savepoint,
+    undone unless the table is then the same but for that default."""
+    dbapi, column, kind = _dbapi_of(conn), col.name, col.info["esuls_was_json"]
+
+    def _columns() -> list[tuple[Any, ...]]:
+        return [tuple(r) for r in dbapi.execute(f'PRAGMA table_info("{table}")')]
+    name, ddl = dbapi.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
+        (table,)).fetchone()
+    found = re.findall(rf'"{re.escape(column)}" \w+ DEFAULT {re.escape(old)}(?=\s*[,)])', ddl,
+                       re.IGNORECASE)
+    if len(found) != 1:
+        return                          # not as esuls writes it
+    wanted = [(*r[:4], new, *r[5:]) if r[1].lower() == column.lower() else r for r in _columns()]
+    dbapi.execute("SAVEPOINT esuls_default")
+    try:
+        # Each with its OR: without, the ON CONFLICT of a constraint decides, and REPLACE
+        # deletes the row that has the value already.
+        with _keys_and_triggers_off(dbapi):
+            if kind == "bool":
+                # In SQL alone, nearly all of them. Not if a CHECK refuses one, of when the
+                # field was a str: it would refuse the default too, in a new row.
+                try:
+                    dbapi.execute(f'UPDATE OR ABORT "{table}" SET "{column}" = {new} '
+                                  f'WHERE "{column}" = {old}')
+                except sqlite3.IntegrityError as e:     # or a UNIQUE has the value already:
+                    if e.sqlite_errorname == "SQLITE_CONSTRAINT_CHECK":     # that row is left
+                        raise
+            if kind != "str":           # whose quotes may be its own
+                _convert_old_json(conn, {(table.lower(), column.lower()): (kind, col.type)})
+            # What is left, as it is.
+            left = dbapi.execute(f'UPDATE OR ABORT "{table}" SET "{column}" = "{column}" '
+                                 f'WHERE "{column}" = {old}').rowcount
+        if left and kind == "str" and any(
+                r[3].lower() == column.lower()
+                for r in dbapi.execute(f'PRAGMA foreign_key_list("{table}")')):
+            raise sqlite3.IntegrityError("its rows refer to a table that has the quotes too")
+        (version,) = dbapi.execute("PRAGMA schema_version").fetchone()
+        dbapi.execute("PRAGMA writable_schema=ON")
+        dbapi.execute(
+            "UPDATE sqlite_master SET sql = ? WHERE type = 'table' AND name = ?",
+            (ddl.replace(found[0], found[0][:len(found[0]) - len(old)] + new), name))
+        dbapi.execute(f"PRAGMA schema_version = {version + 1}")
+        dbapi.execute("PRAGMA writable_schema=RESET")
+        if _columns() != wanted:
+            raise sqlite3.DatabaseError("the table came out different")
+        logger.info(f"{table}.{column}: DEFAULT {old}, the JSON esuls up to 0.28 wrote, "
+                    f"is now {new}")
+    except (sqlite3.Error, sa_exc.DBAPIError) as e:
+        dbapi.execute("ROLLBACK TO esuls_default")
+        logger.warning(f"{table}.{column}: DEFAULT {old} left as it is: {e}")
+    finally:
+        dbapi.execute("PRAGMA writable_schema=RESET")
+        dbapi.execute("RELEASE esuls_default")
 
 
 def _settle_old_json(conn: Connection, table: Table, others: list[Table]) -> None:
