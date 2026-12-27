@@ -47,6 +47,7 @@ says what a site saw before and sees now.
 - They run on httpx 0.29.0, curl_cffi 0.17.1 and Playwright 1.66.1, that a new
   install gets. The minimums are the same, and the tests of the requests pass on
   those too.
+- The CI installs Chromium, so the tests that open real pages run there too.
 
 ## 0.34.0 — 2026-12-26
 

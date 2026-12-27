@@ -19,4 +19,6 @@ jobs:
       # --all-extras installs every optional feature (config/http/scraping/pdf/
       # icons) so the whole suite has its deps; --group dev pulls the PEP 735
       # test tooling (pytest et al.), which is no longer shipped as an extra.
+      # Without Chromium the tests that open real pages are skipped.
+      - run: uv run --all-extras --group dev playwright install --with-deps chromium
       - run: uv run --all-extras --group dev pytest -q
