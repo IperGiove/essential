@@ -20,6 +20,7 @@ from sqlalchemy import (
 )
 from sqlalchemy import cast as sa_cast
 from sqlalchemy.sql.elements import ColumnElement
+from sqlalchemy.types import TypeDecorator
 
 from .block import ConnLike, _is_connection
 from .common import _SQLITE, _UNSET
@@ -151,6 +152,10 @@ class _Filters(_Core[SchemaType]):
         if op == "neq":
             return lhs != value
         if op == "like":
+            # It reads the text in the file, whatever the type. SQLAlchemy 2.1 wants one that has
+            # LIKE; those of esuls say themselves what they do with it.
+            if not isinstance(lhs.type, TypeDecorator):
+                lhs = type_coerce(lhs, Text)
             return lhs.like(value)
         if op in ("in", "not_in"):
             if not _is_clause(value) and not isinstance(value, (str, bytes)):

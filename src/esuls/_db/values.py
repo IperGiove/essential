@@ -14,7 +14,7 @@ from datetime import UTC, date, datetime, time
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import Boolean, Float, Integer, LargeBinary, Text, literal
+from sqlalchemy import Boolean, Float, Integer, LargeBinary, Text, literal, type_coerce
 from sqlalchemy import cast as sa_cast
 from sqlalchemy.engine import Dialect
 from sqlalchemy.sql import operators as sa_operators
@@ -304,6 +304,8 @@ class _FromJSONText(TypeDecorator):
             t: Any = self.expr.type
             if t.text_column and op in _ORDERING:
                 return op(sa_cast(self.expr, t._impl_type), *other, **kwargs)
+            if op in _LIKES:
+                return op(type_coerce(self.expr, Text), *other, **kwargs)
             return super().operate(op, *other, **kwargs)
 
     def __init__(self, impl_type: Any, *, declared: bool = False) -> None:
@@ -347,6 +349,12 @@ class _FromJSONText(TypeDecorator):
             return float(value) if is_float and type(value) is int else value
         return _process
 
+
+# They read the text in the file: SQLAlchemy 2.1 has them for the types of a text only.
+_LIKES = frozenset({
+    sa_operators.like_op, sa_operators.not_like_op,
+    sa_operators.ilike_op, sa_operators.not_ilike_op,
+})
 
 # Operators whose answer depends on the order of values, ORDER BY included.
 _ORDERING = frozenset({
