@@ -471,17 +471,6 @@ async def test_the_calls_that_wait_leave_a_proxy_that_failed(server, tunnel):
     assert (await slow).status_code == 200
 
 
-async def test_many_calls_at_once_with_a_proxy_that_fails(server, tunnel, comparisons):
-    """They all end as soon as it says so: 300 stopped the event loop for 30 s,
-    and those that waited for a connection ended out of time."""
-    tunnel.failure = "not tls"
-    ask = partial(make_request, "https://site.test/", verify_ssl=False, max_attempt=1, timeout_request=60)
-    async with asyncio.timeout(20):
-        assert await asyncio.gather(*[ask() for _ in range(150)]) == [None] * 150
-    assert sum(comparisons) / 150 < 200
-    assert tunnel.accepted == 150
-
-
 async def test_a_handshake_that_fails_costs_nothing_to_the_others(server, tunnel):
     """The other sites of an AsyncRequest keep their connections."""
     async with AsyncRequest(verify_ssl=False) as session:

@@ -7,7 +7,6 @@ with smaller numbers; here are the numbers themselves. HTTP_PROXY is in
 test_request_cookies.py, test_the_proxy_of_the_environment_is_used.
 """
 import asyncio
-import socket
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
@@ -100,18 +99,13 @@ async def test_a_client_is_closed_after_30_seconds_unused(server, clock):
     assert pooled() == [second, third]
 
 
-async def test_300_domains_keep_their_client(server, clock, monkeypatch):
-    """And their connection. All the names are of the one server."""
-    resolve = socket.getaddrinfo
-    monkeypatch.setattr(socket, "getaddrinfo", lambda host, *rest, **options: resolve("127.0.0.1", *rest, **options))
-    urls = [server.url.replace("127.0.0.1", f"site{i}.test") for i in range(301)]
-    for url in urls[:300] * 2:
+async def test_100_domains_keep_their_client(server, clock):
+    urls = [server.url, *[await server.listen() for _ in range(100)]]
+    for url in urls[:100]:
         await make_request(url)
-    assert pooled() == urls[:300]
-    assert server.accepted == 300
-    await make_request(urls[300])
+    assert pooled() == urls[:100]
+    await make_request(urls[100])
     assert pooled() == urls[1:]
-    await until(lambda: server.connections == 300)
 
 
 # ─── 20 connections ───────────────────────────────────────────────────────

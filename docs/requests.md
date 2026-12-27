@@ -446,10 +446,9 @@ limit.
 has, for itself alone, the limits of `make_request`, `make_request_cffi` or
 `make_request_playwright`, by its kind.
 
-- `make_request`: 20 connections for each domain. The other calls wait for one, in
-  order, as long as the site answers somebody: when it has answered nobody for
-  `timeout_request`, those that wait fail that attempt. A site that speaks HTTP/2
-  gets one connection, that carries up to 100 requests at a time.
+- `make_request`: 20 connections for each domain. A call that waits longer than
+  `timeout_request` for one fails that attempt. With `https://`, `http2=True` and
+  no proxy, the wait begins again each time one is free.
 - `AsyncRequest`: 20 connections in all.
 - `make_request_cffi`: 10 requests with `verify_ssl=True`, and 10 more with
   `False`.
@@ -473,11 +472,7 @@ asyncio.run(main())
 ```
 
 **Closing**: `make_request` keeps a pool of clients, one for each domain, and
-closes by itself those not used for 30 s or beyond the last 300. Their
-connections stay open for the next calls, up to 500 in all: beyond, those of the
-domains unused for longest are closed. A domain with a call in progress keeps
-its own, up to 20, so these can be more than 500: each one is an open file
-(`ulimit -n`). Call
+closes by itself those not used for 30 s or beyond the last 100. Call
 `await close_shared_client()` (from `esuls.request_cli`) before your event loop
 ends: it closes the clients, the sessions and the browser of that loop, and
 forgets the cookies of `keep_cookies=True`. `AsyncRequest` closes itself.
@@ -567,10 +562,6 @@ of yours uses it.
 
 | Before | Now | For the old behaviour |
 |---|---|---|
-| With httpx, of the connections to a domain those beyond 10 were closed as soon as they were free | All 20 stay open for 30 s, for the next calls | No option. `close_domain_client(url)` closes them |
-| `make_request` kept the clients of the last 100 domains | Of the last 300, as long as all together they have no more than 500 connections open | No option. `close_domain_client(url)` closes one, `close_shared_client()` all |
-| With httpx, a call beyond the 20 connections failed the attempt if it had none after `timeout_request`; on `https://` the wait could begin again each time one was free | It fails when the site has answered nobody for `timeout_request`: a slow site serves the whole queue, and one that is down ends it at once | `total_timeout` limits the whole call |
-| With `keep_cookies=True` a call that waited for a connection sent the cookies there were when it began | Those received meanwhile too | No option |
 | Without `exception_sleep` it waited 10 s between attempts, 5 in `make_request_cffi` and `make_request_playwright`; after a 429 more, up to 120 | 2 s, then 4, 8, and 10 from there on, after a 429 too. A call that fails three times waits 6 s in all | `exception_sleep=10`, or 5: as before, after a 429 too |
 | `Retry-After` was ignored | It waits what the server asks, also with an `exception_sleep` that is less. If that does not fit in `total_timeout` (300 s), the call ends at once | No option |
 | `download_icon` waited 10 s and 10 s between its 3 attempts, or 10 and 20 after a 429 | 2 and 4 s, or what `Retry-After` asks: up to 300 s in all | No option. `asyncio.timeout` for a limit |

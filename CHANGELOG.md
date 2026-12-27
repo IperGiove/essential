@@ -4,14 +4,6 @@
 
 ### Faster
 
-- Many calls at once to one domain, with `make_request`, `AsyncRequest` and
-  `Client()`: those that wait for a connection no longer slow down the others.
-  1000 calls to a site that answers in 0.2 s take 10 s, they took from 17 to 27,
-  and the event loop stops for 0.2 s at most, not for 0.4 s or for whole seconds.
-  300 calls through a proxy that fails: 2 s instead of 32.
-- All the 20 connections to a domain stay open for the next calls. Those beyond
-  10 were closed as soon as they were free, and a call that was waiting opened
-  another.
 - A large body, with every client but Playwright: `text` is made when it is first
   read, not for each response. A PDF of 50 MB takes 0.2 s instead of 1.8, the
   event loop does not stop, it did for 1.6 s, and the memory needed is that of the
@@ -29,12 +21,6 @@
 
 ### Fixed
 
-- Many calls to a slow site, with httpx: a call waited `timeout_request` for a
-  connection and failed, even if the site was answering the others. 150 calls to
-  an `http://` site that takes 1 s, with `timeout_request=3`: 90 failed. Now they
-  wait as long as the site answers, and fail when it has answered nobody for
-  `timeout_request`. When a site is down they all end together: on `https://` 200
-  calls took 10 times `timeout_request`.
 - With an `exception_sleep` that is not a whole number, a call that got more than
   1024 times a 429 raised `OverflowError`.
 - `esuls-probe`: a request ends after 3 times `--timeout`. An answer sent a byte at
@@ -56,10 +42,6 @@
 - `download_icon` has these waits too, and no parameter for them: 2 and 4 s
   between its 3 attempts, or what `Retry-After` asks, up to 300 s in all. It was
   10 and 10, or 10 and 20 after a 429.
-- `make_request` stays connected to the last 300 domains, not 100. With more than
-  100 in turn each call had to connect again. It keeps 500 connections in all, or
-  those of the domains with a call in progress if they are more. There was no such
-  limit: 90 domains, 30 at a time with 20 calls each, needed more than 1024 files.
 - `add_user_agent=True` sends the `User-Agent` of a recent Chrome on Windows, the
   same with every extra. It was one at random from a list of April 2025, that is
   no longer updated: phones two times in three, and Chrome 39 on an iPhone.

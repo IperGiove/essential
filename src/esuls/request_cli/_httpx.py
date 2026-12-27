@@ -12,7 +12,6 @@ import asyncio
 import copy
 import io
 import json
-import math
 import ssl
 import time
 from loguru import logger
@@ -43,19 +42,15 @@ _PERMANENT_ERRORS = (
 # Seconds a connection stays open without being used, and so its client: after
 # them it has none left to use again.
 _KEEPALIVE_SECONDS = 30.0
-_MAX_CONNECTIONS = 20
 _LIMITS = httpx.Limits(
-    max_connections=_MAX_CONNECTIONS,
-    max_keepalive_connections=_MAX_CONNECTIONS,  # with fewer, one that is free is closed while calls wait
+    max_connections=20,
+    max_keepalive_connections=10,
     keepalive_expiry=_KEEPALIVE_SECONDS,
 )
 # A client that has lost so many of its connections, see `_watch`, is replaced.
 _MAX_LOST_CONNECTIONS = 10
-# Clients kept for the domains used last, and connections of all of them together:
-# each is an open file, and a program can often have 1024. The attempts in progress
-# can have more of both, and then those that no attempt uses are closed.
-_MAX_DOMAIN_CLIENTS = 300
-_MAX_ALL_CONNECTIONS = 500
+# Clients kept for the domains used last; those of the attempts in progress can be more.
+_MAX_DOMAIN_CLIENTS = 100
 
 # That of the most used browser, for `add_user_agent`. The connection still is the
 # one of Python: where it matters, `make_request_cffi` has Chrome's. A test asks
@@ -121,68 +116,10 @@ class _PooledClient:
     attempts: dict[asyncio.Timeout, bool] = field(default_factory=dict)
     given_back: asyncio.Event = field(default_factory=asyncio.Event)
     lost: int = 0           # connections that httpcore counts and nobody can use
-    sockets: list[Any] = field(default_factory=list)  # of its connections, the closed ones too
-    connections: int = 0    # that it has, or its attempts can ask for: see `_count_connections`
-    answered: float = -math.inf  # when the site last did, in the time of the event loop
-    turns: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(_MAX_CONNECTIONS))
-    turns_are_over: bool = False
-
-    def __post_init__(self) -> None:
-        self.client.event_hooks = {"response": [self._answer]}
-
-    async def _answer(self, response: httpx.Response) -> None:
-        self.answered = asyncio.get_running_loop().time()
-        if response.http_version == "HTTP/2":
-            self.end_turns()
-
-    async def turn(self, seconds: Optional[float]) -> None:
-        """Wait until there is a connection for one more attempt, that gives the turn
-        back. Here and not in httpcore, that compares each request that waits with
-        each connection every time one begins or ends: 1000 calls at once stopped the
-        event loop for most of a second.
-
-        It gives up when the site has answered nobody for `seconds`. As long as it
-        does the queue goes on, however long: the alarm looks at the last answer, and
-        is set again."""
-        if self.turns_are_over:
-            return
-        if self.turns.locked():
-            loop, patience = asyncio.get_running_loop(), math.inf if seconds is None else seconds
-            began = loop.time()
-
-            def look() -> None:
-                nonlocal alarm
-                end = max(began, self.answered) + patience
-                if end > loop.time():
-                    alarm = loop.call_at(end, look)
-                else:
-                    limit.reschedule(end)
-
-            alarm = loop.call_later(patience, look)
-            try:
-                async with asyncio.timeout(None) as limit:
-                    await self.turns.acquire()
-            except TimeoutError as e:
-                raise httpx.PoolTimeout(f"no connection was free, and no answer came for {seconds} s") from e
-            finally:
-                alarm.cancel()
-        else:
-            await self.turns.acquire()  # at once
-        if self.turns_are_over:
-            self.turns.release()  # the next one that waits does the same, up to the last
-
-    def end_turns(self) -> None:
-        """Nobody has to wait any more: the client is closed, or its connection carries
-        all the requests."""
-        if not self.turns_are_over:
-            self.turns_are_over = True
-            self.turns.release()
 
     async def close(self) -> None:
         """Out of the pool, when the attempts that have it are over: httpx forgets
-        a connection that is being made. Those that wait for a turn go to another
-        client."""
-        self.end_turns()
+        a connection that is being made."""
         while self.attempts:
             self.given_back.clear()
             await self.given_back.wait()
@@ -250,11 +187,10 @@ async def _domain_client(
     jar: CookieJar,
     http2: bool = True,
     verify_ssl: bool = True,
-    timeout: Optional[float] = None,
 ) -> AsyncIterator[tuple[httpx.AsyncClient, Callable[..., Coroutine[Any, Any, None]]]]:
     """The HTTP client of `owner` for a domain, for one attempt, with `jar` for
     cookies, and the `trace` to give to its request. It is not closed until the
-    attempt leaves the context, and waits `timeout` seconds at most to be free.
+    attempt leaves the context.
 
     If the client is replaced while the attempt still waits for a connection, the
     context ends there, with no error: the attempt has sent nothing, and can be
@@ -268,17 +204,11 @@ async def _domain_client(
     `_create_insecure_ssl_context` for the security trade-off.
     """
     pool, key = owner.domain_clients, _client_key(domain, http2, verify_ssl)
-    while True:
-        pooled = _pooled_client(owner, key, http2, verify_ssl)
-        await pooled.turn(timeout)
-        if pool.get(key) is pooled:
-            break
-    owner.idle.pop(key, None)
+    pooled = _pooled_client(owner, key, http2, verify_ssl)
     waiting = asyncio.timeout_at(None)
     try:
         async with waiting:
             pooled.attempts[waiting] = False
-            _count_connections(owner, pooled)
             _close_idle_clients(owner)
             yield _with_cookies(pooled.client, jar), _watch(owner, key, pooled, waiting)
     except TimeoutError:
@@ -288,41 +218,23 @@ async def _domain_client(
         pooled.attempts.pop(waiting, None)
         pooled.last_used = time.monotonic()
         pooled.given_back.set()
-        pooled.turns.release()
         if pool.get(key) is pooled:
-            _count_connections(owner, pooled)
-            if not pooled.attempts:
-                owner.idle[key] = None
-                if owner.connections > _MAX_ALL_CONNECTIONS:
-                    _close_idle_clients(owner)
+            pool[key] = pool.pop(key)  # last: the pool goes by last use
 
 
 def _close_idle_clients(owner: _Owner) -> None:
-    """Close the clients unused for `_KEEPALIVE_SECONDS`, and those unused for
-    longest while there are more than `_MAX_DOMAIN_CLIENTS`, or all have more than
-    `_MAX_ALL_CONNECTIONS`.
+    """Close the clients unused for `_KEEPALIVE_SECONDS`, and the least recently
+    used of the others while there are more than `_MAX_DOMAIN_CLIENTS`.
 
     A client looks at its idle connections only when it is used: that of a
     domain never asked again would keep them for ever, one socket each.
     """
-    while owner.idle:
-        key, too_many = next(iter(owner.idle)), owner.connections > _MAX_ALL_CONNECTIONS
-        if (not too_many and len(owner.domain_clients) <= _MAX_DOMAIN_CLIENTS
-                and time.monotonic() - owner.domain_clients[key].last_used < _KEEPALIVE_SECONDS):
+    pool = owner.domain_clients
+    while (key := next((k for k, p in pool.items() if not p.attempts), None)) is not None:
+        if (len(pool) <= _MAX_DOMAIN_CLIENTS
+                and time.monotonic() - pool[key].last_used < _KEEPALIVE_SECONDS):
             break
-        closing = owner.retire(key)
-        if too_many:  # those about to be opened wait for it: see `_watch`
-            owner.making_room.add(closing)
-            closing.add_done_callback(owner.making_room.discard)
-
-
-def _count_connections(owner: _Owner, pooled: _PooledClient) -> None:
-    """Count again those of a client in the pool, when an attempt begins or ends: the
-    open ones, or one for each attempt if these are more."""
-    pooled.sockets = [socket for socket in pooled.sockets if socket.fileno() != -1][-_MAX_CONNECTIONS:]
-    connections = max(len(pooled.sockets), min(len(pooled.attempts), _MAX_CONNECTIONS))
-    owner.connections += connections - pooled.connections
-    pooled.connections = connections
+        owner.retire(key)
 
 
 @asynccontextmanager
@@ -358,14 +270,8 @@ def _watch(
     owner: _Owner, key: str, pooled: _PooledClient, waiting: asyncio.Timeout,
 ) -> Callable[..., Coroutine[Any, Any, None]]:
     """The `trace` that httpcore calls at each step of an attempt with `pooled`,
-    the client `key`, from when it is given a connection. It takes note of the
-    sockets, opens none before those that make room for it are closed, and ends the turns when httpcore gives everybody the same connection:
-    with HTTP/2, as soon as it is made. Through a proxy each request makes one of its
-    own instead, until the first answer: a connection that has just been made cannot
-    take many, it does not know yet how many the server accepts.
-
-    And it does what httpcore, up to 1.0.9, the last, does not when the TLS handshake
-    fails:
+    the client `key`, from when it is given a connection. It does what httpcore,
+    up to 1.0.9, the last, does not when the TLS handshake fails:
 
     - it closes the connection, that a cancellation leaves open;
     - through a proxy, the connection keeps its place in the client for ever, one
@@ -373,20 +279,15 @@ def _watch(
       still wait for a connection go to the new one.
     """
     connection: Any = None
-    tunnel = False
 
     async def trace(event: str, info: Dict[str, Any]) -> None:
-        nonlocal connection, tunnel
+        nonlocal connection
         if pooled.attempts.get(waiting) is False:
             pooled.attempts[waiting] = True
             waiting.reschedule(None)  # if it was about to go to another client, it does not
         layer, _, step = event.partition(".")
-        tunnel = tunnel or layer == "proxy"
         if step == "connect_tcp.complete":
             connection = info["return_value"]
-            pooled.sockets.append(connection.get_extra_info("socket"))
-        elif step == "connect_tcp.started" and owner.making_room:
-            await asyncio.wait(owner.making_room)
         elif step == "start_tls.failed":
             pooled.lost += layer != "connection"
             if pooled.lost >= _MAX_LOST_CONNECTIONS and owner.domain_clients.get(key) is pooled:
@@ -395,8 +296,6 @@ def _watch(
                     if not connected:
                         attempt.reschedule(asyncio.get_running_loop().time())
             await connection.aclose()
-        elif event == "http2.send_connection_init.started" and not tunnel:
-            pooled.end_turns()
 
     return trace
 
@@ -482,7 +381,6 @@ async def _request_httpx(
         "cookies": cookies,
         "follow_redirects": follow_redirects,
     }
-    timeout = httpx.Timeout(timeout_request)
     if domain is None:
         domain = _extract_domain(url)
     key = _client_key(domain, http2, verify_ssl)
@@ -490,7 +388,7 @@ async def _request_httpx(
 
     async def send() -> Response:
         while True:  # again if the client was replaced before it had sent anything
-            async with _domain_client(owner, domain, jar, http2, verify_ssl, timeout.pool) as (client, trace):
+            async with _domain_client(owner, domain, jar, http2, verify_ssl) as (client, trace):
                 return await _stream_with_body_cap(
                     client, method, url, params, {**request_kwargs, "extensions": {"trace": trace}}, max_body_bytes)
 
@@ -713,7 +611,7 @@ async def make_request(
     client when `proxy` is set). Retry/backoff/skip-pattern semantics are
     the same as AsyncRequest.
     The client of a domain is closed when others are asked and it was not for
-    30 s, or when it is the oldest of more than 300.
+    30 s, or when it is the oldest of more than 100.
 
     None if it fails, also for a URL that cannot be requested (a warning says
     why); a mistake in the call, as a `json_data` that is not JSON, raises.
