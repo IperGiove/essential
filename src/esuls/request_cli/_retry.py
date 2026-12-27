@@ -42,8 +42,9 @@ class Retry:
     `retry_post`: pass it when repeating is harmless (a search, a query).
     """
     attempts: int = 3
-    exception_sleep: Optional[float] = None     # seconds between attempts, or `Retry-After` if it asks for more;
-    #                                             None: `Retry-After`, and without it 2, 4, 8, then 10
+    exception_sleep: Optional[float] = None     # seconds between attempts, after a 429 they double, up to 120; or
+    #                                             `Retry-After` if it asks for more. None: `Retry-After`, and
+    #                                             without it 2, 4, 8, then 10
     jitter: float = 0.1                         # up to this part more, at random
     retry_status_codes: Collection[int] = ()    # repeated too
     no_retry_status_codes: Collection[int] = ()
@@ -180,9 +181,11 @@ async def _with_retry(
                     or any(text in response.text for text in skipped if text)):
                 return response
             failed = response
+            if response.status_code == 429 and retry.exception_sleep is not None:
+                delay = min(120.0, delay * 2 ** min(attempt, 1000))  # 2 ** 1024 is too large for a float
             if asked := _retry_after(response):
                 logger.debug(f"The server asks to wait {asked:.1f}s")
-                delay = asked if retry.exception_sleep is None else max(asked, retry.exception_sleep)
+                delay = asked if retry.exception_sleep is None else max(asked, delay)
         finally:
             owner.limits.pop(limit, None)
 

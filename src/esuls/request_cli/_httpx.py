@@ -559,9 +559,9 @@ class AsyncRequest(AsyncContextManager['AsyncRequest']):
         between attempts included; `timeout_request` is for each connection, read
         or write. Raise it, or pass None, for a long download or many attempts.
 
-        `exception_sleep` is how many seconds pass between attempts, or what the
-        server asks with `Retry-After` if it is more; None for what it asks, or
-        2, 4, 8, then 10.
+        `exception_sleep` is how many seconds pass between attempts, doubled each
+        time after a 429, or what the server asks with `Retry-After` if it is
+        more; None for what it asks, or 2, 4, 8, then 10.
 
         `max_body_bytes` caps the response body to protect against
         accidentally OOM-ing on a multi-GB download; pass None to
@@ -662,9 +662,9 @@ async def make_request(
     between attempts included; `timeout_request` is for each connection, read
     or write. Raise it, or pass None, for a long download or many attempts.
 
-    `exception_sleep` is how many seconds pass between attempts, or what the
-    server asks with `Retry-After` if it is more; None for what it asks, or
-    2, 4, 8, then 10.
+    `exception_sleep` is how many seconds pass between attempts, doubled each
+    time after a 429, or what the server asks with `Retry-After` if it is
+    more; None for what it asks, or 2, 4, 8, then 10.
 
     The cookies received are sent again within the call, after a redirect or a
     retry, and then forgotten: calls for different users do not mix. With

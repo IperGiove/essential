@@ -21,12 +21,17 @@
 - `import esuls` and `from esuls import make_request` load SQLAlchemy only when a
   name of the database is used.
 
+### Fixed
+
+- With an `exception_sleep` that is not a whole number, a call that got more than
+  1024 times a 429 raised `OverflowError`.
+
 ### Changed
 
 - Before it repeats a request, a call waits what the server asks with
   `Retry-After`. Without it, 2 s, then 4, 8, and 10 from there on: it was 10 s
   each time, or 5, and more after a 429. A call that fails three times waits 6 s,
-  not 20. An `exception_sleep` that you pass is used as it is, after a 429 too,
+  not 20. An `exception_sleep` that you pass does what it did, after a 429 too,
   unless `Retry-After` asks for more.
 - A `Retry-After` that does not fit in what is left of `total_timeout` ends the
   call at once, with the answer it had.

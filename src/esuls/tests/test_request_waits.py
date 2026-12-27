@@ -81,16 +81,26 @@ async def test_a_date_the_server_asks_for(ask, waits):
 
 
 async def test_what_the_caller_says(ask, waits):
-    """That, each time, after a 429 too."""
-    await ask([429, 429, 500, DROP, 429, 200], max_attempt=6, exception_sleep=5)
-    assert waits == [5] * 5
+    """That. After a 429 it doubles with each attempt made, up to 120 s: the site is
+    limiting who asks."""
+    await ask([429, 429, 500, DROP, 429, 200], max_attempt=6, exception_sleep=20)
+    assert waits == [20, 40, 20, 20, 120]
 
 
-@pytest.mark.parametrize("retry_after, wait", [("3", 5), ("60", 60)])
-async def test_the_caller_and_the_server(ask, waits, retry_after, wait):
+@pytest.mark.parametrize("retry_after, expected", [("3", [5, 10, 5]), ("7", [7, 10, 7]), ("300", [300] * 3)])
+async def test_the_caller_and_the_server(ask, waits, retry_after, expected):
     """The longer."""
-    await ask([429, 200], retry_after, exception_sleep=5)
-    assert waits == [wait]
+    await ask([429, 429, 503, 200], retry_after, max_attempt=4, exception_sleep=5, total_timeout=None)
+    assert waits == expected
+
+
+async def test_a_429_for_ever(server, waits):
+    """2 to the number of the attempt was too large for a float."""
+    server.answers = [429]
+    response = await make_request(
+        server.url, force_response=True, max_attempt=1100, exception_sleep=0.5, total_timeout=None)
+    assert response.status_code == 429 and waits[:10] == [0.5, 1, 2, 4, 8, 16, 32, 64, 120, 120]
+    assert waits[-1] == 120 and len(waits) == 1099
 
 
 async def test_a_wait_that_does_not_fit_in_the_call(ask):
