@@ -442,7 +442,7 @@ async def make_request_playwright(
     wait_seconds: float = 2,
     no_retry_status_codes: list[int] | None = None,
     force_response: bool = False,
-    exception_sleep: float = 5,
+    exception_sleep: Optional[float] = None,
     jitter: float = 0.1,
     retry_status_codes: list[int] | None = None,
     total_timeout: Optional[float] = _DEFAULT_TOTAL_TIMEOUT,

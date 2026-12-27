@@ -176,7 +176,7 @@ win over those of the client.
 | `total_timeout` | 300 | x | Seconds for the whole request, or `None` |
 | `max_body_bytes` | 100 MB | x | Or `None`. `"playwright"` checks it when the page is ready |
 
-`Retry` has `attempts` (3), `exception_sleep` (10 for every kind), `jitter`,
+`Retry` has `attempts` (3), `exception_sleep` (`None`), `jitter`,
 `retry_status_codes`, `no_retry_status_codes`, `retry_post` and `skip_response`.
 They mean what they do in the functions, where `attempts` is `max_attempt`: see
 [When a request is repeated](#when-a-request-is-repeated).
@@ -252,10 +252,14 @@ A client works in one event loop: do not use it in two `asyncio.run`.
 connection nobody knows whether the server did it, and a second one could do it
 twice. When repeating is harmless (a search, a query), pass `retry_post=True`.
 
-Between attempts it waits `exception_sleep` seconds: 10 for `make_request` and
-`AsyncRequest`, 5 for the other two. After a 429 the wait grows,
-`exception_sleep` × 1, 2, 4 ... by attempt, up to 120 s. `jitter` (0.1) adds up
-to 10% at random. The `Retry-After` header is not read.
+Between attempts it waits the time the server asks with `Retry-After`, seconds or
+a date. If it does not, 2 s, then 4, 8, and 10 from there on. With
+`exception_sleep=5` it waits 5 s each time, or what `Retry-After` asks if that is
+more. `jitter` (0.1) adds up to 10% at random.
+
+A wait that does not fit in what is left of `total_timeout` is not started: the
+call ends at once, with the last answer it had. With `total_timeout=None` it
+waits what the server asks, hours too.
 
 ```python
 import asyncio
@@ -497,7 +501,7 @@ Pass `url` first and everything else by name. **R** `make_request`,
 | `timeout_request` | 60, 60, 30, 15 | x | x | x | x | Seconds, see [Limits](#limits) |
 | `total_timeout` | 300 | x | x | x | x | Seconds, or `None` |
 | `max_attempt` | 3 | x | x | x | x | |
-| `exception_sleep` | 10, 10, 5, 5 | x | x | x | x | Seconds between attempts |
+| `exception_sleep` | `None` | x | x | x | x | Seconds between attempts. `None`: see [When a request is repeated](#when-a-request-is-repeated) |
 | `jitter` | 0.1 | x | x | x | x | |
 | `retry_status_codes` | | x | x | x | x | More statuses to repeat |
 | `no_retry_status_codes` | | x | x | x | x | Statuses not to repeat |
@@ -552,6 +556,9 @@ of yours uses it.
 | Before | Now | For the old behaviour |
 |---|---|---|
 | With httpx, of the connections to a domain those beyond 10 were closed as soon as they were free | All 20 stay open for 30 s, for the next calls | No option. `close_domain_client(url)` closes them |
+| Without `exception_sleep` it waited 10 s between attempts, 5 in `make_request_cffi` and `make_request_playwright`; after a 429 more, up to 120 | 2 s, then 4, 8, and 10 from there on. A call that fails three times waits 6 s in all | `exception_sleep=10`, or 5 |
+| `Retry-After` was ignored | It waits what the server asks, also with an `exception_sleep` that is less. If that does not fit in `total_timeout` (300 s), the call ends at once | No option |
+| With `exception_sleep` too, the wait grew after a 429: × 1, 2, 4 ... up to 120 s | It is always the one you pass | No option |
 | `add_user_agent=True` sent a `User-Agent` at random at each call, two times in three of a phone or a tablet: a site could answer with its mobile page. `download_icon` did too | One, of Chrome on Windows | Without `add_user_agent`, `headers={"User-Agent": UserAgent().random}`, with fake-useragent installed |
 | `text` was ready with the `Response` | It is made when it is first read, and kept. It takes 3 ms a MB, 30 if the body is not text | Read `response.text` as soon as you have it |
 
@@ -597,7 +604,6 @@ Or from 0.32, whose requests were the same.
 | `make_request_cffi` and Playwright gave `None` for a mistake in the call, such as a `url` that is `None`; cffi sent NaN in `json_data` | It raises | Catch the exception. For NaN, send the body with `data=` |
 | `json_response_check` accepted a list or a string that contained the key; a number raised | Only an object with the key: otherwise `None` | Leave it out, and check `response.json()` yourself |
 | `AsyncRequest` took an `httpx.URL` as `url` | `TypeError` | Pass `str(url)` |
-| Playwright waited the same after a 429 | The wait grows | No option |
 | `make_request`, `AsyncRequest`: `max_attempt` 10 | 3 | `max_attempt=10` |
 | No limit for the whole call | `total_timeout` 300 s | `total_timeout=None` |
 | `make_request`, `AsyncRequest` dropped `0`, `False`, `""` and other empty values from `params` | Only `None` is left out | Leave those keys out |

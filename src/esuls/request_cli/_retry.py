@@ -3,9 +3,13 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from typing import Optional, Union
 import asyncio
+import math
 import random
+import time
 from loguru import logger
 
 from ._errors import InvalidURLError, NetworkError, RequestError, TotalTimeoutError
@@ -21,6 +25,10 @@ _RETRY_STATUS_CODES = frozenset({408, 429, *range(500, 600)})
 # knows whether the first one was carried out.
 _SENT_ONCE_METHODS = frozenset({"POST", "PATCH"})
 
+# Seconds before the second attempt, the third and so on, the last one for all
+# the others: when neither the caller nor the server says.
+_WAITS = (2.0, 4.0, 8.0, 10.0)
+
 # Seconds a whole call can last, for who does not say.
 _DEFAULT_TOTAL_TIMEOUT = 300.0
 
@@ -34,7 +42,8 @@ class Retry:
     `retry_post`: pass it when repeating is harmless (a search, a query).
     """
     attempts: int = 3
-    exception_sleep: float = 10                 # seconds between attempts; after a 429 they double, up to 120
+    exception_sleep: Optional[float] = None     # seconds between attempts, or `Retry-After` if it asks for more;
+    #                                             None: `Retry-After`, and without it 2, 4, 8, then 10
     jitter: float = 0.1                         # up to this part more, at random
     retry_status_codes: Collection[int] = ()    # repeated too
     no_retry_status_codes: Collection[int] = ()
@@ -47,6 +56,21 @@ def _apply_jitter(delay: float, jitter: float) -> float:
     if jitter <= 0:
         return delay
     return delay + random.uniform(0, delay * jitter)
+
+
+def _retry_after(response: Response) -> float:
+    """The seconds the server asks to wait, with a number or a date; 0 if it does
+    not, or if that is not valid or is past."""
+    value = response.headers.get("retry-after", "")
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            date = parsedate_to_datetime(value)
+            seconds = date.replace(tzinfo=date.tzinfo or timezone.utc).timestamp() - time.time()
+        except ValueError:
+            return 0
+    return seconds if 0 < seconds < math.inf else 0
 
 
 async def _pause(owner: _Owner, seconds: float) -> None:
@@ -91,8 +115,7 @@ async def _with_retry(
     - Any other exception is a RequestError of `send`, or a mistake, in the call
       or here, and is raised.
     - POST and PATCH are sent once, whatever happens, unless `retry_post`.
-    - Between attempts it sleeps `exception_sleep`; on 429 that doubles each
-      time, up to 120 s. Every sleep is jittered.
+    - Between attempts it sleeps what `Retry` says. Every sleep is jittered.
     - It all lasts `total_timeout` seconds at most, None for no limit: an
       attempt still running is cancelled, and a wait that would end later is
       not started. The timeouts of the clients are not enough: that of httpx is
@@ -111,10 +134,10 @@ async def _with_retry(
     failed: Optional[Response] = None
     error: Optional[Exception] = None
 
-    def out_of_time(attempt: int) -> Response:
+    def out_of_time(attempt: int, wait: float = 0) -> Response:
         message = (
             f"Gave up at attempt {attempt + 1}/{attempts}: total_timeout={total_timeout}s "
-            f"is over, or would be before the next one - {url}"
+            f"{f'would be over before the next one, in {wait:.0f}s' if wait else 'is over'} - {url}"
         )
         if failed is None:
             raise TotalTimeoutError(message) from error
@@ -125,7 +148,7 @@ async def _with_retry(
 
     for attempt in range(attempts):
         last = attempt + 1 == attempts
-        delay = retry.exception_sleep
+        delay = _WAITS[min(attempt, len(_WAITS) - 1)] if retry.exception_sleep is None else retry.exception_sleep
         limit = asyncio.timeout_at(deadline)
         try:
             async with limit:
@@ -157,15 +180,15 @@ async def _with_retry(
                     or any(text in response.text for text in skipped if text)):
                 return response
             failed = response
-            if response.status_code == 429:
-                delay = min(120.0, delay * (2 ** attempt))
-                logger.debug(f"Rate limited (429), backing off for {delay:.1f}s")
+            if asked := _retry_after(response):
+                logger.debug(f"The server asks to wait {asked:.1f}s")
+                delay = asked if retry.exception_sleep is None else max(asked, retry.exception_sleep)
         finally:
             owner.limits.pop(limit, None)
 
         wait = _apply_jitter(delay, retry.jitter)
         if deadline is not None and clock() + wait >= deadline:
-            return out_of_time(attempt)
+            return out_of_time(attempt, wait)
         await _pause(owner, wait)
 
     raise NetworkError(f"No attempt was made: {attempts} asked - {url}")

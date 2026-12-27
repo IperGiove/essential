@@ -529,7 +529,7 @@ class AsyncRequest(AsyncContextManager['AsyncRequest']):
         json_response: bool = False,
         json_response_check: Optional[str] = None,
         skip_response: Optional[Union[str, list[str]]] = None,
-        exception_sleep: float = 10,
+        exception_sleep: Optional[float] = None,
         add_user_agent: bool = False,
         follow_redirects: bool = True,
         no_retry_status_codes: Optional[list[int]] = None,
@@ -558,6 +558,10 @@ class AsyncRequest(AsyncContextManager['AsyncRequest']):
         `total_timeout` is how many seconds the whole call can last, the waits
         between attempts included; `timeout_request` is for each connection, read
         or write. Raise it, or pass None, for a long download or many attempts.
+
+        `exception_sleep` is how many seconds pass between attempts, or what the
+        server asks with `Retry-After` if it is more; None for what it asks, or
+        2, 4, 8, then 10.
 
         `max_body_bytes` caps the response body to protect against
         accidentally OOM-ing on a multi-GB download; pass None to
@@ -625,7 +629,7 @@ async def make_request(
     json_response: bool = False,
     json_response_check: Optional[str] = None,
     skip_response: Optional[Union[str, list[str]]] = None,
-    exception_sleep: float = 10,
+    exception_sleep: Optional[float] = None,
     add_user_agent: bool = False,
     follow_redirects: bool = True,
     verify_ssl: bool = True,
@@ -657,6 +661,10 @@ async def make_request(
     `total_timeout` is how many seconds the whole call can last, the waits
     between attempts included; `timeout_request` is for each connection, read
     or write. Raise it, or pass None, for a long download or many attempts.
+
+    `exception_sleep` is how many seconds pass between attempts, or what the
+    server asks with `Retry-After` if it is more; None for what it asks, or
+    2, 4, 8, then 10.
 
     The cookies received are sent again within the call, after a redirect or a
     retry, and then forgotten: calls for different users do not mix. With

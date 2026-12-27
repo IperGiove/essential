@@ -287,7 +287,7 @@ async def test_retry(server, kind):
 def test_the_defaults():
     defaults = {name: p.default for name, p in inspect.signature(Client).parameters.items()}
     assert (defaults["kind"], defaults["total_timeout"], defaults["max_body_bytes"]) == ("httpx", 300, 100 * 1024 * 1024)
-    assert defaults["retry"] == Retry(attempts=3, exception_sleep=10, jitter=0.1, retry_post=False)
+    assert defaults["retry"] == Retry(attempts=3, exception_sleep=None, jitter=0.1, retry_post=False)
     timeouts = [inspect.signature(_client._REQUESTS[kind]).parameters["timeout_request"].default
                 for kind in ("httpx", "cffi", "playwright")]
     assert timeouts == [60, 30, 15]

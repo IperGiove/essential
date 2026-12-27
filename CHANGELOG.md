@@ -23,6 +23,13 @@
 
 ### Changed
 
+- Before it repeats a request, a call waits what the server asks with
+  `Retry-After`. Without it, 2 s, then 4, 8, and 10 from there on: it was 10 s
+  each time, or 5, and more after a 429. A call that fails three times waits 6 s,
+  not 20. An `exception_sleep` that you pass is used as it is, after a 429 too,
+  unless `Retry-After` asks for more.
+- A `Retry-After` that does not fit in what is left of `total_timeout` ends the
+  call at once, with the answer it had.
 - `add_user_agent=True` sends the `User-Agent` of a recent Chrome on Windows, the
   same with every extra. It was one at random from a list of April 2025, that is
   no longer updated: phones two times in three, and Chrome 39 on an iPhone.

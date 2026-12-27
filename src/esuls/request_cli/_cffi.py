@@ -158,7 +158,7 @@ async def make_request_cffi(
     max_attempt: int = 3,
     force_response: bool = False,
     no_retry_status_codes: Optional[list[int]] = None,
-    exception_sleep: float = 5,
+    exception_sleep: Optional[float] = None,
     jitter: float = 0.1,
     verify_ssl: bool = True,
     max_body_bytes: Optional[int] = _DEFAULT_MAX_BODY_BYTES,
