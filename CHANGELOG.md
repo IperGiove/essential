@@ -22,6 +22,10 @@
   name of the database is used. If you write `esuls.AsyncDB` in a coroutine, the
   first time stops the event loop for the 0.4 s that the import took: write
   `from esuls import AsyncDB` at the top.
+- `download_icon` stops reading a body at its limit of 10 MB: it downloaded up to
+  100 first.
+- `esuls-probe full`: the headers, exposed, cors, methods and paths checks share
+  their connections, 21 in place of 34 in a run of 497 requests.
 
 ### Fixed
 
@@ -33,6 +37,12 @@
   calls took 10 times `timeout_request`.
 - With an `exception_sleep` that is not a whole number, a call that got more than
   1024 times a 429 raised `OverflowError`.
+- `esuls-probe`: a request ends after 3 times `--timeout`. An answer sent a byte at
+  a time held the run for ever.
+- `esuls-probe auth` stops after 3 attempts that time out, if the base URL sends no
+  status and headers either. It sent them all.
+- `esuls-probe`: a compressed body is inflated only as far as it is kept: 100 MB of
+  zeros in a small answer took 149 MB of memory.
 
 ### Changed
 
@@ -55,9 +65,24 @@
   no longer updated: phones two times in three, and Chrome 39 on an iPhone.
   Without `esuls[scraping]` each call logged a warning.
 - `esuls[scraping]` no longer installs fake-useragent.
+- `esuls-probe` asks for `gzip` and `deflate` only, also with a `client=` of yours,
+  and decodes one layer of them. A body in `br` or `zstd`, or compressed twice, is
+  kept as it arrives: what a check looks for in it is not found.
+- `esuls-probe full`: a server that limits the requests of one connection can
+  answer 429 to a check that it let through.
 
-[Upgrading from 0.35](https://github.com/IperGiove/essential/blob/main/docs/requests.md#upgrading-from-035)
-says what a caller can notice.
+"Upgrading from 0.35" says what a caller can notice, of
+[the requests](https://github.com/IperGiove/essential/blob/main/docs/requests.md#upgrading-from-035)
+and of [the probe](https://github.com/IperGiove/essential/blob/main/docs/probe.md#upgrading-from-035).
+
+### Docs
+
+- [docs/probe.md](https://github.com/IperGiove/essential/blob/main/docs/probe.md)
+  says how `esuls-probe` works.
+
+### Tests
+
+- Once a week the CI runs on the newest libraries, that a new install gets.
 
 ## 0.35.0 — 2026-12-27
 

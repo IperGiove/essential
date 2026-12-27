@@ -3,8 +3,6 @@
 Open items only, at most 60 lines. Rewrite, never prepend; a closed item is deleted (git log keeps it).
 
 ## In progress
-- 0.36.0 of `request_cli/`, branch `speed-request`: the pool was made again after its review, a second review is to do;
-  `probe/` and `download_icon.py`, branch `audit/speed-probe-icon`: approved, to merge. Then the release.
 - db: files of esuls up to 0.28 refused instead of converted (~300 lines less in `_db/`), for a version after 0.35.0:
   written and tested in `.tmp/nofmt` of the owner's Fedora checkout, on 0.33.0; to move onto main, stress, review.
 - Audit of `request_cli/`, `download_icon.py` and the HTTP part of `probe/`: bugs, speed (measured), Python quality
@@ -23,9 +21,10 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
   h2's `ProtocolError` if that connection is closing. 0.34.1 has both too.
 - httpx clients: the idle connections of a domain that still has a call in progress are not closed over the 500 (only
   httpx's private pool could). 60 domains, 20 calls each and one of them long: over 1024 files, 0.34.1 stays at 709.
-- Audit, `download_icon.py` (no tests today): downloads up to 100 MB before its 10 MB limit; a name with `../` from the
-  URL; image checks on the event loop.
-- Audit, `probe/`: no time limit for a whole response; checks one after another, each with new connections.
+- Audit, `download_icon.py`: a name with `../` from the URL; image checks on the event loop.
+- Audit, `probe/`: with an `X-Forwarded-For` of the user, `full` can give two checks the same address
+  (`_xff_for_checks`); `headers` looks for the redirect to https on port 80, whatever port the URL names.
+- tests: `_Everywhere` (`conftest.py`, database tests) does not work with pytest 9.2, kept out in `pyproject.toml`.
 - Known and not fixed: charset of the HTML meta tag ignored; `make_request_cffi` and
   `make_request_playwright` take no `proxy` (`Client` does); `--no-sandbox` always on; httpx drops the caller's
   `cookies=` after a redirect; popups and some workers say `HeadlessChrome`, workers send no `Accept-Language`.
@@ -49,8 +48,8 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
   - `update_fields` with an expression waits for its own loop without a limit, without one 30 s;
   - a `date` in a `str` or an `int` field is saved by an adapter of `sqlite3` that Python has deprecated;
   - as a block ends, a `save` of another task that waits behind the running statement may still go in, with the block.
-- Guides for pdf and probe, each the next time that part is modified.
-- Projects that move to 0.34: `profilazione` first (6 POST calls to check), `avascan` last (40). Both need anyio 4.16.0.
+- The guide for pdf, the next time that part is modified.
+- Projects that move to 0.34 or later: `profilazione` first (6 POST calls to check), `avascan` last (40). Both need anyio 4.16.0.
 
 ## Open decisions
 None.

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+import zlib
 from dataclasses import dataclass, field
 from typing import Optional
 from urllib.parse import urlsplit
@@ -16,6 +17,9 @@ from urllib.parse import urlsplit
 import httpx
 
 DEFAULT_USER_AGENT = "esuls-probe/1 (self-assessment)"
+# `timeout` bounds each connect and read, so a response that drips a byte at a
+# time never ends: a whole request is given this many times `timeout`.
+DEADLINE_FACTOR = 3
 
 
 @dataclass
@@ -44,11 +48,64 @@ class Resp:
         return self.body.decode("utf-8", errors="replace")
 
 
+# The names that stand for a layer of compression; any other is no coding.
+_CODINGS = {"gzip", "x-gzip", "deflate", "compress", "x-compress", "br", "zstd"}
+
+
+async def _read_body(r: httpx.Response, max_bytes: int) -> bytes:
+    """The first `max_bytes` of the body, inflated if it is one layer of gzip or deflate.
+
+    The server chooses Content-Encoding, and httpx would expand a whole network
+    chunk at once (64 KB of gzip can be 64 MB): anything else is kept as it arrived."""
+    codings = r.headers.get_list("content-encoding", split_commas=True)
+    codings = [c.strip().lower() for c in codings]
+    codings = [c for c in codings if c in _CODINGS]
+    inflate = None
+    if codings in (["gzip"], ["deflate"]):
+        wbits = zlib.MAX_WBITS | 16 if codings == ["gzip"] else zlib.MAX_WBITS
+        inflate = zlib.decompressobj(wbits)
+    if r.is_stream_consumed:            # a caller's client has read, and decoded, it all
+        chunks, inflate = r.aiter_bytes(), None
+    else:
+        chunks = r.aiter_raw()
+    body = bytearray()
+    try:
+        async for chunk in chunks:
+            if inflate:
+                try:
+                    chunk = inflate.decompress(chunk, max_bytes - len(body))
+                except zlib.error:
+                    if codings != ["deflate"] or body:
+                        raise
+                    inflate = zlib.decompressobj(-zlib.MAX_WBITS)    # deflate with no header
+                    chunk = inflate.decompress(chunk, max_bytes)
+            body += chunk
+            # What follows the end of the stream would pile up in unused_data.
+            # (The end itself is not enough to stop: a chunked answer still has
+            # its last chunk to be read, or the connection is not used again.)
+            if inflate and inflate.unused_data:
+                break
+            if len(body) >= max_bytes:
+                break
+    except zlib.error as e:
+        raise httpx.DecodingError(str(e)) from e
+    return bytes(body[:max_bytes])
+
+
 def normalize_target(target: str) -> str:
     target = target.strip()
     if "://" not in target:
         target = "https://" + target
     return target.rstrip("/")
+
+
+def new_client(options: ProbeOptions) -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        follow_redirects=False,
+        verify=not options.insecure,
+        timeout=options.timeout,
+        limits=httpx.Limits(max_connections=max(options.concurrency, 1) * 2),
+    )
 
 
 class Session:
@@ -62,18 +119,14 @@ class Session:
         self._own = client is None
         self.requests = 0
         self.failures = 0
+        self.timeouts = 0                    # the failures that cost the whole timeout
+        self.answered = False                # a status line has arrived
         self.errors: list[str] = []
         self._t0 = time.monotonic()
 
     async def __aenter__(self) -> "Session":
         if self._client is None:
-            o = self.options
-            self._client = httpx.AsyncClient(
-                follow_redirects=False,
-                verify=not o.insecure,
-                timeout=o.timeout,
-                limits=httpx.Limits(max_connections=max(o.concurrency, 1) * 2),
-            )
+            self._client = new_client(self.options)
         self._t0 = time.monotonic()
         return self
 
@@ -94,6 +147,8 @@ class Session:
             h["Cookie"] = o.cookie
         if extra:
             h.update(extra)
+        if not any(k.lower() == "accept-encoding" for k in o.headers):
+            h["Accept-Encoding"] = "gzip, deflate"     # what _read_body inflates
         return h
 
     async def fetch(self, path: str = "", *, method: str = "GET",
@@ -106,25 +161,29 @@ class Session:
         url = self.url(path)
         self.requests += 1
         try:
-            async with self._client.stream(
+            async with asyncio.timeout(self.options.timeout * DEADLINE_FACTOR), self._client.stream(
                 method, url, headers=self._headers(headers), content=data,
                 timeout=self.options.timeout,
             ) as r:
-                chunks, total = [], 0
-                async for chunk in r.aiter_bytes():
-                    chunks.append(chunk)
-                    total += len(chunk)
-                    if total >= max_bytes:
-                        break
-                body = b"".join(chunks)[:max_bytes]
+                self.answered = True
+                body = await _read_body(r, max_bytes)
                 cl = r.headers.get("content-length")
                 size = int(cl) if cl and cl.isdigit() else len(body)
                 return Resp(url, r.status_code, r.headers, body, size)
         except Exception as e:  # noqa: BLE001 - probing must never abort on one URL
             self.failures += 1
+            if isinstance(e, (TimeoutError, httpx.TimeoutException)):
+                self.timeouts += 1
             if len(self.errors) < 5:
                 self.errors.append(f"{method} {url}: {type(e).__name__}: {e}")
             return None
+
+    async def base_answers(self) -> bool:
+        """Whether the base URL sends a status line, whatever becomes of the body.
+        Not counted among this session's requests."""
+        async with Session(self.target, self.options, self._client) as other:
+            await other.fetch("/", max_bytes=4096)
+            return other.answered
 
     def finalize(self, report, check: str) -> None:
         """Record per-check stats; flag a fully unreachable target as an error."""
