@@ -170,6 +170,16 @@ async def test_a_date_too_large_for_python(server, waits, monkeypatch, header):
     assert waits == [2] if header == "Retry-After" else 30 < waits[0] <= 60
 
 
+@pytest.mark.parametrize("retry_after, expected", [((), [2, 4]), (["Retry-After: 7"], [7, 7])])
+async def test_download_icon(server, waits, retry_after, expected):
+    """It has no parameter for the waits, and the guide says which they are."""
+    from esuls import download_icon
+
+    server.reply = lambda _: (429, retry_after, b"")
+    assert await download_icon(server.url + "icon.png") is None
+    assert waits == expected
+
+
 async def test_the_wait_is_not_shorter_than_asked(server):
     """For real: the jitter only adds to it."""
     server.reply = lambda _: ([429, 200][len(server.requests) - 1], ["Retry-After: 1"], b"{}")

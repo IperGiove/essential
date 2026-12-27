@@ -262,6 +262,10 @@ A wait that does not fit in what is left of `total_timeout` is not started: the
 call ends at once, with the last answer it had. With `total_timeout=None` it
 waits what the server asks, hours too.
 
+`download_icon` makes 3 attempts with these waits, and has no parameter for them:
+if a site asks for it, one call can last the 300 s of `total_timeout`. To wait
+less, put it in an `async with asyncio.timeout(30)`, that raises `TimeoutError`.
+
 ```python
 import asyncio
 from esuls import make_request
@@ -560,6 +564,7 @@ of yours uses it.
 | `make_request` kept the clients of the last 100 domains | Of the last 300. They have at least one socket each: if you ask that many in 30 s, look at `ulimit -n` | No option. `close_domain_client(url)` closes one, `close_shared_client()` all |
 | Without `exception_sleep` it waited 10 s between attempts, 5 in `make_request_cffi` and `make_request_playwright`; after a 429 more, up to 120 | 2 s, then 4, 8, and 10 from there on, after a 429 too. A call that fails three times waits 6 s in all | `exception_sleep=10`, or 5: as before, after a 429 too |
 | `Retry-After` was ignored | It waits what the server asks, also with an `exception_sleep` that is less. If that does not fit in `total_timeout` (300 s), the call ends at once | No option |
+| `download_icon` waited 10 s and 10 s between its 3 attempts, or 10 and 20 after a 429 | 2 and 4 s, or what `Retry-After` asks: up to 300 s in all | No option. `asyncio.timeout` for a limit |
 | `add_user_agent=True` sent a `User-Agent` at random at each call, two times in three of a phone or a tablet: a site could answer with its mobile page. `download_icon` did too | One, of Chrome on Windows | Without `add_user_agent`, `headers={"User-Agent": UserAgent().random}`, with fake-useragent installed |
 | `text` was ready with the `Response` | It is made when it is first read, and kept; to compare, copy or pickle the response reads it. It takes 3 ms a MB, 30 if the body is not text | Read `response.text` as soon as you have it |
 | `vars(response)` had the fields | It has no `text` until it is read, and has private names: `Response(**vars(response))` raises `TypeError` | `dataclasses.asdict(response)`, or `dataclasses.replace(response)` for another one |
