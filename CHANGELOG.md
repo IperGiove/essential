@@ -24,7 +24,8 @@ first only.
 A class that has not changed gives no new line on a table made by any version from 0.4.0 on, but for
 one case: a CHECK given as text with a `:word` in it, as `CHECK (tag <> ':x')`; not with a letter, a
 digit, a `_` or a `:` before it, nor a `:` after. From 0.26.0 to 0.30.0 the table got
-`CHECK (tag <> 'NULL')` in its place, which since refuses that word, and is told now.
+`CHECK (tag <> 'NULL')` in its place, which since refuses that word, and is told now. For a `\:x` it got
+`':x'`: take the `\` out of the class.
 
 ### Fixed
 
@@ -33,7 +34,8 @@ digit, a `_` or a `:` before it, nor a `:` after. From 0.26.0 to 0.30.0 the tabl
   B, then one of A again, as in a program that makes one for each request. The last did not know that
   the column is TEXT: `delete_many(n__gt=9)` compared text. Each class has now one description of the
   table for as long as the program runs, and the table is not checked again when they take turns, nor
-  described: such a request took 1.7 ms, and takes 0.6 now, as with one class.
+  described: such a request takes as long as with one class, 0.25 ms against 0.53 with 5 columns, 0.52
+  against 1.6 with 40.
 - **`synchronous="FULL"`: what `conn.commit()` saved in a block that then raised could be lost in a
   power cut**: it had no fsync until a later write of the file. Now a block has ended when what it
   saved is on the disk, however it ends: a cancellation too goes on after that fsync. If the fsync

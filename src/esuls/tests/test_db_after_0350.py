@@ -821,6 +821,16 @@ async def test_a_check_that_older_versions_wrote_wrong(path, said):
         assert await db.save(Row(email="NULL"))
 
 
+async def test_a_check_with_a_backslash_that_older_versions_took_out(path, said):
+    """`\\:x` is how SQLAlchemy writes a `:x` that is no parameter: 0.26.0 to 0.30.0 wrote `:x`."""
+    _run(path, "CREATE TABLE t (id TEXT PRIMARY KEY NOT NULL, email TEXT, day INTEGER, n INTEGER, CHECK (email <> ':x'))")
+    with pytest.raises(RuntimeError, match="strict_schema"):
+        await _use(path, _table(__table_constraints__=[r"CHECK (email <> '\:x')"]), strict_schema=True)
+    said.clear()
+    await _use(path, _table(__table_constraints__=["CHECK (email <> ':x')"]), strict_schema=True)
+    assert said == []
+
+
 async def test_a_table_made_by_hand(path, said):
     """Its UNIQUEs and its CHECKs are told, as its foreign keys and its NOT NULLs were: they are
     enforced, nothing says who made them, and the class can declare them."""
