@@ -1174,6 +1174,47 @@ async def test_what_would_wait_for_its_own_block_raises(db):
     assert await _ids(db) == ["1"]
 
 
+async def test_tasks_in_a_block_save_no_time(db, path):
+    """Three writes that last 0.1 s each, in a thread: nothing but the connection keeps them apart."""
+    await db.save_batch([_Row(str(n)) for n in range(3)])
+    with contextlib.closing(sqlite3.connect(path)) as other:
+        other.execute("CREATE TRIGGER slow AFTER UPDATE ON rows BEGIN SELECT hold(); END")
+    threads = []
+
+    def _hold():
+        threads.append(threading.current_thread())
+        clock.sleep(0.1)
+    async with db.transaction() as conn:
+        conn.sqlite.create_function("hold", 0, _hold)
+        began = clock.monotonic()
+        assert await asyncio.gather(*[db.update_many({"n": 1}, n=0, id__gte=str(n), id__lte=str(n), conn=conn)
+                                      for n in range(3)]) == [1, 1, 1]
+        assert clock.monotonic() - began >= 0.3
+    assert len(threads) == 3 and threading.main_thread() not in threads
+
+
+async def test_in_which_order_the_tasks_of_a_block_write(db):
+    """That in which each comes to its write: here the first of the `gather` is the last."""
+    async def _write(n, after):
+        await asyncio.sleep(after)
+        await db.save(_Row("1", n), conn=conn)
+    async with db.transaction() as conn:
+        await asyncio.gather(_write(1, 0.05), _write(2, 0))
+    assert (await db.get_by_id("1")).n == 1
+
+
+async def test_a_block_that_waits_keeps_the_other_writes_waiting(db, path):
+    """For the network, or for anything else. Those of another program too."""
+    async with _held(db):
+        saving = asyncio.create_task(db.save(_Row("1")))
+        await asyncio.sleep(0.1)
+        assert not saving.done()
+        with contextlib.closing(sqlite3.connect(path, timeout=0)) as other:
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                other.execute("BEGIN IMMEDIATE")
+    assert await saving
+
+
 async def test_the_tasks_of_a_block(db):
     late = asyncio.Event()
 

@@ -12,6 +12,11 @@ silence, where `save_batch`, `update_*`, `delete*` and `save(conn=)` raised. Now
 old default did. What to look for in a program:
 [From 0.34.2](https://github.com/IperGiove/essential/blob/main/docs/db.md#from-0342).
 
+### Docs
+
+- docs/db.md says how to write in a `transaction()`: one task, the one that opened the block; what is
+  slow, and `gather`, go before it. The code is as it was.
+
 ## 0.34.2 — 2026-12-27
 
 ### A plain `bool`, `int` or `float` in a TEXT column

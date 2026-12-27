@@ -48,4 +48,4 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
 - Projects that move to 0.34: `profilazione` first (6 POST calls to check), `avascan` last (40). Both need anyio 4.16.0.
 
 ## Open decisions
-- db: only one task writing in a `transaction()`: do the owner's programs use `gather` or `create_task` in one?
+None.

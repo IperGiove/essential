@@ -527,6 +527,47 @@ async def main():
 asyncio.run(main())
 ```
 
+**In a block let one task write**, the one that opened it, a write after the other. The slow work, as
+network, files or computing, goes before the block, with `gather` or `create_task` if you want; in
+the block, a `save_batch` or a loop saves what it gave.
+
+- The block has one connection, that does one write at a time: more tasks save no time.
+- They write in the order in which each comes to it, not that of the `gather`; and one that nobody
+  awaits may be still running when the block ends.
+- While the block waits for the network, the other writes of the file wait for the block.
+
+```python
+import asyncio
+from dataclasses import dataclass
+from esuls import AsyncDB, IdModel
+
+@dataclass
+class Page(IdModel):
+    size: int = 0
+
+@dataclass
+class Visit(IdModel):
+    pages: int = 0
+
+async def download(address):
+    await asyncio.sleep(0.1)                            # the network
+    return Page(address, size=len(address))
+
+async def main():
+    pages, visits = AsyncDB("app.db", "pages", Page), AsyncDB("app.db", "visits", Visit)
+    found = await asyncio.gather(*[download(address) for address in ("/", "/news", "/about")])
+
+    async with pages.transaction() as conn:             # only now, and only to write
+        await pages.save_batch(found, conn=conn)
+        await visits.save(Visit(pages=len(found)), conn=conn)
+
+    assert await pages.count() == 3
+    await pages.close()
+    await visits.close()
+
+asyncio.run(main())
+```
+
 In the block:
 
 - An exception of a write that you catch inside the block leaves the others in place;
@@ -539,10 +580,9 @@ In the block:
   last `AsyncDB`, raises `RuntimeError` at once: it would wait for the block for ever. Also
   in a task that the block started. `transaction(read_only=True)` can be opened there, and
   reads the file without the block's writes.
-- Tasks started with `gather` may write with the same `conn`: a statement at a time, in
-  order. Await them inside the block. Its end waits for the statement that one of them is
-  running, which is saved or undone with the block, though the call gives its result. What they
-  call later raises `ResourceClosedError`, or gives `False` if it is a `save` with
+- If tasks write in it all the same, await them inside the block. Its end waits for the statement
+  that one of them is running, which is saved or undone with the block, though the call gives its
+  result. What they call later raises `ResourceClosedError`, or gives `False` if it is a `save` with
   `skip_errors=True`; and so may what waits behind that statement.
 - `conn.commit()` and `conn.rollback()`, without `await`, end the transaction early. After it a
   write or a `conn.execute()` raises, and `save(skip_errors=True)` gives `False`. `COMMIT`, `END`
@@ -557,7 +597,7 @@ In the block:
 
 While the block is open the other writes of the file wait for its end, those of this
 program and of others; reads do not wait, but for the first use of a table, and see the file
-without it. Keep it short: no network inside.
+without it.
 
 Two files are two transactions: one can be saved and the other not.
 
