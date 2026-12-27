@@ -840,8 +840,8 @@ asyncio.run(main())
   `idx_<table>_<column>`, or, if it is UNIQUE, any `idx_…_unique` or `uq_…`.
 - To take away a UNIQUE or a CHECK of the table rebuild it: `CREATE TABLE new (…)` without it,
   `INSERT INTO new SELECT … FROM users`, `DROP TABLE users`, `ALTER TABLE new RENAME TO users`. The
-  indexes that the class declares are made again. A CHECK with a name of its own needs only
-  `ALTER TABLE users DROP CONSTRAINT name`, from SQLite 3.53 on.
+  indexes that the class declares are made again. A CHECK with a name that no other
+  constraint of the table has needs only `ALTER TABLE users DROP CONSTRAINT name`, from SQLite 3.53 on.
 - The files in one folder have the same migrations, and one that fails on a file makes it unusable. For
   an index write `DROP INDEX IF EXISTS`, as the warning does. `DROP CONSTRAINT` has nothing like it,
   and a table that is not there cannot be rebuilt: read first

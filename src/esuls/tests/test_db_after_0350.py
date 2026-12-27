@@ -680,6 +680,18 @@ async def test_the_sql_suggested_for_a_check_does_it(path, said, name):
     assert not [line for line in said if "CHECK" in line]
 
 
+@pytest.mark.parametrize("n, day", [
+    ("CONSTRAINT k NOT NULL", "CONSTRAINT k CHECK (day < 10)"),
+    ("CONSTRAINT k CHECK (n < 5)", "CONSTRAINT K CHECK (day < 10)"),
+    ("CONSTRAINT 'k' UNIQUE", '/* another */ CONSTRAINT "k" CHECK (day < 10)')])
+async def test_a_name_that_two_constraints_have_is_not_suggested(path, said, n, day):
+    """DROP CONSTRAINT takes away the first, which may be the other one."""
+    _run(path, f"CREATE TABLE t (id TEXT PRIMARY KEY NOT NULL, email TEXT, n INTEGER {n}, day INTEGER {day})")
+    await _use(path, Plain)
+    line, = [line for line in said if "CHECK (day < 10)" in line]
+    assert "rebuilding" in line and not [line for line in said if "DROP CONSTRAINT" in line]
+
+
 @pytest.mark.parametrize("name, columns", [
     ("idx_t_n", "n"), ("IDX_T_N", "n"), ("idx_t_n_2", "n"), ("idx1_t_n_unique", "n"), ("uq_t_n_day", "n, day"),
     ("idx_t_È_unique", "n"), ("uq_order", "n")])

@@ -8,6 +8,7 @@ import re
 import sqlite3
 import uuid
 import weakref
+from collections import Counter
 from collections.abc import Iterator, Sequence
 from dataclasses import fields, is_dataclass
 from datetime import date, datetime, time
@@ -260,12 +261,20 @@ def _closes(tokens: Sequence[str], at: int) -> int:
 
 
 def _checks_in(ddl: str) -> dict[tuple[str, ...], str]:
-    """The CHECKs of a CREATE TABLE, each with its name, or ""."""
+    """The CHECKs of a CREATE TABLE, each with its name, or "": none too if another constraint
+    has the same name, as DROP CONSTRAINT takes away the first."""
     tokens, written = zip(*_sql_words(ddl), strict=True)
+    names = {i: _name_in(written[i]) for i in range(1, len(tokens))
+             if written[i - 1].lower() == "constraint"}
+    given = Counter(name.lower() for name in names.values())
+
+    def _name(i: int) -> str:
+        name = names.get(i, "")
+        return name if given[name.lower()] == 1 else ""
+
     # The tokens as they are, to be compared: joined and read again, one like
     # `"in progress"` would be two.
-    return {_bare(tokens[i + 1:_closes(tokens, i + 1) + 1]):
-            _name_in(written[i - 1]) if written[i - 2].lower() == "constraint" else ""
+    return {_bare(tokens[i + 1:_closes(tokens, i + 1) + 1]): _name(i - 1)
             for i in range(len(tokens) - 1) if tokens[i] == "check" and tokens[i + 1] == "("}
 
 
