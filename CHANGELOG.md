@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.34.2 — 2026-12-27
 
 ### A plain `bool`, `int` or `float` in a TEXT column
 
