@@ -41,6 +41,8 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
     old rows (`_default_sql` in `_db/drift.py`);
   - `update_fields` with an expression waits for its own loop without a limit, without one 30 s;
   - a `date` in a `str` or an `int` field is saved by an adapter of `sqlite3` that Python has deprecated;
+  - a foreign key that only the COMMIT checks (`DEFERRED`) fails all the writes of its group: run them again one by one,
+    in the same turn (`_run_group` and `_to_run_again` in `_db/writes.py`);
   - as a block ends, a `save` of another task that waits behind the running statement may still go in, with the block.
 - Guides for pdf and probe, each the next time that part is modified.
 - Projects that move to 0.34: `profilazione` first (6 POST calls to check), `avascan` last (40). Both need anyio 4.16.0.

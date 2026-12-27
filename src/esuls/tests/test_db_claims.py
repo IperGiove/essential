@@ -12,7 +12,10 @@ Proved elsewhere:
 - writes that wait together are written together, and a bad one fails alone:
   test_db_write_path.py, test_writes_that_queue_share_one_commit and
   test_a_bad_write_fails_alone_inside_its_group; up to 256, with no other write in between:
-  test_db_write_queue.py, test_who_waits_together_shares_a_commit;
+  test_db_write_queue.py, test_who_waits_together_shares_a_commit; the error that only the
+  COMMIT finds: there too, test_an_error_of_the_commit_is_of_the_whole_group;
+- a cancellation that comes just after a write: test_db_write_order.py,
+  test_a_cancellation_that_comes_in_that_step;
 - the tasks of a block write in order: test_db_after_split.py,
   test_the_tasks_of_a_block_write_in_order_of_arrival;
 - the queue of the processes: test_db_turns.py;

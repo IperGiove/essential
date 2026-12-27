@@ -9,6 +9,8 @@ from dataclasses import dataclass
 
 import pytest
 import pytest_asyncio
+import sqlalchemy.exc as sa_exc
+from sqlalchemy import ForeignKeyConstraint
 
 import esuls.db_cli as db_cli
 from esuls._db import writes
@@ -182,3 +184,23 @@ async def test_an_error_after_the_commit_leaves_nobody_waiting(
     assert await db.count() == 3
     await db.save(_Row("after"))
     await db.close()
+
+
+async def test_an_error_of_the_commit_is_of_the_whole_group(rows):
+    @dataclass
+    class _Child(IdModel):
+        of: str = ""
+        __table_constraints__ = [ForeignKeyConstraint(
+            ["of"], ["rows.id"], deferrable=True, initially="DEFERRED")]
+    children = AsyncDB(rows.db_path, "children", _Child)
+    await children.count()
+    await rows.save(_Row("parent"))
+    async with rows.transaction():
+        saves = [asyncio.create_task(db.save(row), context=contextvars.Context()) for db, row in (
+            (children, _Child("1", "parent")), (children, _Child("2", "nobody")),
+            (rows, _Row("other")))]
+        await asyncio.sleep(0)
+    errors = await asyncio.gather(*saves, return_exceptions=True)
+    assert [type(error) for error in errors] == [sa_exc.IntegrityError] * 3
+    assert (await children.count(), await rows.count()) == (0, 1)
+    await children.close()

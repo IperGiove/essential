@@ -9,7 +9,8 @@ on 0.28.4, and the CHECK, the UUID, the primary key and the rows a block adds on
 too.
 
 Rows proved elsewhere:
-- the order of the writes, and what a `save` waits for: test_db_write_order.py;
+- the order of the writes, what a `save` waits for, and what is in the file of one that is
+  cancelled: test_db_write_order.py;
 - `save` that raises, and `skip_errors=True`: test_db_save_errors.py;
 - a `bool`, an `int` and a `float` in a TEXT column: test_db_after_split.py,
   test_a_plain_bool_in_a_text_column_reads_as_it_was_saved and

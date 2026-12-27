@@ -20,8 +20,9 @@ of a file. So also where the older value could stay in other ways:
 Writes that wait next to each other still share one COMMIT. A `save` between two batches has one of its
 own, where it shared that of the others.
 
-A write now lets the other tasks run after it, no longer before. So one that is cancelled there, as when an
-`asyncio.timeout()` ends a loop of `save`s, is in the file although it raises `CancelledError`.
+A write now lets the other tasks run after it, no longer before. So a `save`, a `delete`, an `update_fields`,
+or an `update_many` or `delete_many` of one row, that is cancelled there, as when an `asyncio.timeout()`
+ends a loop of them, is in the file although it raises `CancelledError`.
 
 ### A loop of calls that all fail lets the other tasks run
 

@@ -619,7 +619,9 @@ Two files are two transactions: one can be saved and the other not.
   table comes after it. `gather` and `create_task` call in the order in which you write them; a
   `transaction()` has its place from its `async with`. The `save`s, `delete`s and `update_fields` without an
   expression that wait next to each other, with no other write called in between, are written
-  together, up to 256; one that breaks a constraint fails alone. There is no order:
+  together, up to 256; one that breaks a constraint fails alone. Not if only the COMMIT finds it, as with a
+  foreign key that you make `DEFERRED` with SQLAlchemy: they all raise its error, and none is saved.
+  There is no order:
   - while a table is made ready, at its first use, also after `close()` or a migration, between the
     writes on it and the others: if it matters, `await db.count()` before them;
   - between two event loops, or two programs;
@@ -689,6 +691,7 @@ A write, a batch or a `transaction()` is in the file whole, or not at all.
 | A cancellation or `asyncio.timeout()` while the call waits for its turn | Nothing of it |
 | The same inside a `transaction()` | Nothing of the block |
 | The same while a write, or the end of a block, is being saved | **Perhaps all of it**, though the call raised `CancelledError` or `TimeoutError` |
+| The same just after: a write that ends lets the other tasks run, every 10 ms or so, and it may come then | **All of it**, though the call raised the same |
 | Ctrl-C under `asyncio.run()` | It cancels the task: as above |
 | The process dies, also `kill -9` | Every write that had returned |
 | A power cut, with `synchronous="NORMAL"`, the default | The last writes may be gone, though they had returned |
@@ -924,7 +927,7 @@ either: a set or a tuple comes back as a list, a `Decimal | float` as text.
 | Before | Now | For the old behaviour |
 |---|---|---|
 | A `save`, a `delete` or an `update_fields` without an expression that had to wait, and about every 10 ms any write, could be written before a `save_batch`, an `update_many`, a `transaction()` or any other write called earlier, or after one called later: on the same row the older value stayed | In the [order of the calls](#loops-threads-processes). So it waits for all those before it, and they count in [its 30 s](#how-long-a-call-can-wait) | No option |
-| A write that waited for nobody and raised `CancelledError` was not in the file, as when an `asyncio.timeout()` ends a loop of `save`s | [Perhaps it is](#what-a-cancellation-a-crash-or-a-power-cut-leaves), as was so already of one that waits or goes to the disk | No option: look, or make it one that can be repeated |
+| A `save`, a `delete`, an `update_fields`, or an `update_many` or `delete_many` of one row, that waited for nobody and raised `CancelledError`, was not in the file: as when an `asyncio.timeout()` ends a loop of them | [It is](#what-a-cancellation-a-crash-or-a-power-cut-leaves), as a `save_batch` or a `save_each` nearly always was | No option: look, or make it one that can be repeated |
 
 ### From 0.34.2
 
