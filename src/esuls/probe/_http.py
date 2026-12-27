@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+import zlib
 from dataclasses import dataclass, field
 from typing import Optional
 from urllib.parse import urlsplit
@@ -45,6 +46,41 @@ class Resp:
     @property
     def text(self) -> str:
         return self.body.decode("utf-8", errors="replace")
+
+
+async def _read_body(r: httpx.Response, max_bytes: int) -> bytes:
+    """The first `max_bytes` of the body, inflated if it is one layer of gzip or deflate.
+
+    The server chooses Content-Encoding, and httpx would expand a whole network
+    chunk at once (64 KB of gzip can be 64 MB): anything else is kept as it arrived."""
+    codings = r.headers.get_list("content-encoding", split_commas=True)
+    codings = [c.strip().lower() for c in codings]
+    codings = [c for c in codings if c not in ("", "identity")]
+    inflate = None
+    if codings in (["gzip"], ["deflate"]):
+        wbits = zlib.MAX_WBITS | 16 if codings == ["gzip"] else zlib.MAX_WBITS
+        inflate = zlib.decompressobj(wbits)
+    if r.is_stream_consumed:            # a caller's client has read, and decoded, it all
+        chunks, inflate = r.aiter_bytes(), None
+    else:
+        chunks = r.aiter_raw()
+    body = bytearray()
+    try:
+        async for chunk in chunks:
+            if inflate:
+                try:
+                    chunk = inflate.decompress(chunk, max_bytes - len(body))
+                except zlib.error:
+                    if codings != ["deflate"] or body:
+                        raise
+                    inflate = zlib.decompressobj(-zlib.MAX_WBITS)    # deflate with no header
+                    chunk = inflate.decompress(chunk, max_bytes)
+            body += chunk
+            if len(body) >= max_bytes:
+                break
+    except zlib.error as e:
+        raise httpx.DecodingError(str(e)) from e
+    return bytes(body[:max_bytes])
 
 
 def normalize_target(target: str) -> str:
@@ -101,6 +137,8 @@ class Session:
             h["Cookie"] = o.cookie
         if extra:
             h.update(extra)
+        if not any(k.lower() == "accept-encoding" for k in o.headers):
+            h["Accept-Encoding"] = "gzip, deflate"     # what _read_body inflates
         return h
 
     async def fetch(self, path: str = "", *, method: str = "GET",
@@ -117,13 +155,7 @@ class Session:
                 method, url, headers=self._headers(headers), content=data,
                 timeout=self.options.timeout,
             ) as r:
-                chunks, total = [], 0
-                async for chunk in r.aiter_bytes():
-                    chunks.append(chunk)
-                    total += len(chunk)
-                    if total >= max_bytes:
-                        break
-                body = b"".join(chunks)[:max_bytes]
+                body = await _read_body(r, max_bytes)
                 cl = r.headers.get("content-length")
                 size = int(cl) if cl and cl.isdigit() else len(body)
                 return Resp(url, r.status_code, r.headers, body, size)

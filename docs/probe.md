@@ -128,9 +128,12 @@ For the other checks `--timeout` is for each connection, handshake or DNS query;
 a zone transfer as a whole gets twice that, and each read of a service banner
 waits 3 s at most.
 
-Of a response the probe keeps the start: 256 KB at most, less for most checks. A
-compressed body is decoded only that far. The probe asks for `gzip` and
-`deflate`; a `br` body, sent without being asked, is not decoded.
+Of a response the probe keeps the start: 256 KB at most, less for most checks.
+It asks for `gzip` and `deflate`, and a body compressed once with one of them is
+inflated only as far as it is kept. Any other `Content-Encoding` (`br`, `zstd`,
+two codings one over the other, a name it does not know) is kept as it arrived:
+if it really is compressed, what a check looks for in that body is not found,
+while statuses and headers are read as usual.
 
 ## Reading a report
 
@@ -262,4 +265,5 @@ and `tls_port` (the `port` of `check_tls`). It does not take the `path` of
 | A response that kept arriving had no time limit | It ends after 3 times `--timeout` and is a failure | No switch: raise `--timeout` |
 | `auth` sent all its attempts to a target that answered none | If they time out and the base URL is silent too: 3, and one request for the base URL. Attempts refused or closed at once are all still sent | No switch. The report said "target unreachable" then too |
 | Each check of `full` opened its own connections | `headers`, `exposed`, `cors`, `methods`, `paths` share them | Run each check with its own command |
-| `br` and `zstd` were asked for when their packages were installed | `gzip` and `deflate` | `-H 'Accept-Encoding: gzip, deflate, zstd'` for zstd. A `br` body is no longer decoded |
+| A body was decoded from every coding httpx knows: `gzip`, `deflate`, several one over the other, and `br` and `zstd` with their packages installed, which were then asked for | One layer of `gzip` or `deflate`; anything else is kept as it arrived, and only these two are asked for | No switch |
+| A `client` of your own chose `Accept-Encoding` | The probe sends `gzip, deflate` | `ProbeOptions(headers={"Accept-Encoding": ...})`, or `-H` |

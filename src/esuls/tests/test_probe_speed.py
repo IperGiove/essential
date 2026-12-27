@@ -1,10 +1,18 @@
 """What a run of the probe costs, counted on a local server: connections, requests."""
+import asyncio
+import gzip
 import threading
 import time
+import tracemalloc
+import zlib
+from compression import zstd
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from esuls.probe import ProbeOptions, check_auth, run_full_probe
+import httpx
+import pytest
+
+from esuls.probe import ProbeOptions, check_auth, check_exposed, run_full_probe
 from esuls.probe._http import Session
 
 
@@ -186,11 +194,120 @@ async def test_fetch_ends_a_response_that_drips():
 async def test_fetch_keeps_a_response_slower_than_one_read_timeout():
     def slow(h):
         for part in (b"HTTP/1.1 200 OK\r\n", b"Content-Length: 0\r\n\r\n"):
-            time.sleep(0.25)
+            time.sleep(0.9)
             h.wfile.write(part)
         h.close_connection = True
 
     with serving(slow) as (url, _):
-        async with Session(url, ProbeOptions(timeout=0.4)) as s:
+        async with Session(url, ProbeOptions(timeout=1.5)) as s:
             r = await s.fetch("/")
     assert r is not None and r.status == 200
+
+
+# ── compressed bodies ─────────────────────────────────────────────────────
+
+def raw_deflate(data: bytes) -> bytes:
+    c = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+    return c.compress(data) + c.flush()
+
+
+def encoded(coding: str, body: bytes):
+    return lambda h: reply(h, 200, body, [("Content-Encoding", coding)])
+
+
+async def fetched(coding: str, wire: bytes, **kwargs):
+    """What a fetch keeps of `wire` served as `coding`, and the errors."""
+    with serving(encoded(coding, wire)) as (url, _):
+        async with Session(url) as s:
+            return await s.fetch("/", **kwargs), s.errors
+
+
+@pytest.mark.parametrize("coding, pack", [
+    ("gzip", gzip.compress), ("deflate", zlib.compress), ("deflate", raw_deflate),
+    ("identity, gzip", gzip.compress),
+], ids=["gzip", "deflate", "raw-deflate", "identity-gzip"])
+async def test_fetch_inflates_one_layer_only_as_far_as_it_keeps(coding, pack):
+    wire = pack(bytes(100 * 1024 * 1024))
+    tracemalloc.start()
+    try:
+        r, _ = await fetched(coding, wire, max_bytes=4096)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 5 * 1024 * 1024
+    assert r.body == bytes(4096) and r.size == len(wire)
+
+
+@pytest.mark.parametrize("coding, pack", [
+    ("gzip", gzip.compress), ("deflate", zlib.compress), ("deflate", raw_deflate),
+], ids=["gzip", "deflate", "raw-deflate"])
+async def test_fetch_decodes_a_body_that_takes_many_reads(coding, pack):
+    text = b"".join(b"line %d\n" % i for i in range(20000))
+    whole, _ = await fetched(coding, pack(text))
+    start, _ = await fetched(coding, pack(text), max_bytes=100)
+    assert whole.body == text and start.body == text[:100]
+
+
+PLAIN = b"".join(b"line %d\n" % i for i in range(2000))
+
+
+@pytest.mark.parametrize("coding, wire", [
+    ("br", PLAIN), ("zstd", zstd.compress(PLAIN)), ("x-unknown", PLAIN),
+    ("gzip, gzip", gzip.compress(gzip.compress(bytes(100 * 1024 * 1024)))),
+    ("gzip, br", gzip.compress(PLAIN)), ("br, gzip", gzip.compress(PLAIN)),
+    ("gzip, x-unknown", gzip.compress(PLAIN)),
+], ids=["br", "zstd", "unknown", "gzip-gzip", "gzip-br", "br-gzip", "gzip-unknown"])
+async def test_fetch_keeps_any_other_coding_as_it_arrived(coding, wire):
+    r, errors = await fetched(coding, wire, max_bytes=300)
+    assert errors == []
+    assert r.body == wire[:300]
+
+
+async def test_fetch_does_not_hold_the_loop_on_stacked_codings():
+    """26 KB of gzip around three million empty zstd frames."""
+    wire = gzip.compress(zstd.compress(b"") * 3_000_000)
+    longest = 0.0
+
+    async def tick():
+        nonlocal longest
+        last = time.monotonic()
+        while True:
+            await asyncio.sleep(0.01)
+            now = time.monotonic()
+            longest, last = max(longest, now - last), now
+
+    ticker = asyncio.create_task(tick())
+    try:
+        r, _ = await fetched("zstd, gzip", wire, max_bytes=4096)
+    finally:
+        await asyncio.sleep(0.05)
+        ticker.cancel()
+    assert longest < 1.0
+    assert r.body == wire[:4096]
+
+
+async def test_exposed_reads_a_plain_file_that_claims_to_be_zstd():
+    def handle(h):
+        if h.path != "/.env":
+            return not_found(h)
+        reply(h, 200, b"DB_PASSWORD=x\nSECRET_KEY=y\n", [("Content-Encoding", "zstd")])
+
+    with serving(handle) as (url, _):
+        rep = await check_exposed(url)
+    assert [f.title for f in rep.findings] == ["Exposed environment file (.env)"]
+
+
+async def test_fetch_reports_a_corrupt_body_as_httpx_does():
+    r, errors = await fetched("gzip", b"not gzip at all")
+    assert r is None and ": DecodingError: " in errors[0]
+
+
+async def test_fetch_asks_only_for_the_codings_it_decodes():
+    with serving(not_found) as (url, seen):
+        async with httpx.AsyncClient(headers={"Accept-Encoding": "br, zstd"}) as client:
+            async with Session(url, client=client) as s:
+                await s.fetch("/")
+        async with Session(url, ProbeOptions(headers={"accept-encoding": "identity"})) as s:
+            await s.fetch("/")
+    assert [{k.lower(): v for k, v in headers.items()}["accept-encoding"]
+            for _, _, headers in seen] == ["gzip, deflate", "identity"]
