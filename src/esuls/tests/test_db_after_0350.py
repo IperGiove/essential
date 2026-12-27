@@ -824,7 +824,8 @@ async def test_what_changes_is_told_too(path, said):
     assert len(gone) == 1 and "Row does not declare" in gone[0]
     said.clear()
     await _use(path, _table(options={"n": UNIQUE}, __table_constraints__=["CHECK (n < 10)", "CHECK (n < 20)"]))
-    line, = said
+    # Before 3.53 a CHECK cannot be added to a table, and that the new one is not there is told too.
+    line, = [line for line in said if "CHECK (n < 20)" not in line]
     assert "index idx_t_n on t (n)" in line
 
 
