@@ -497,6 +497,7 @@ async def _response_or_none(
             data = response.json()
         except json.JSONDecodeError:
             return False
+        response.__dict__["_parsed"] = data  # for the first `json()` of the caller
         return not json_response_check or (isinstance(data, dict) and json_response_check in data)
 
     async with _through(proxy, owner) as owner:

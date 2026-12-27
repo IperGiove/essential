@@ -16,6 +16,8 @@
   read, not for each response. A PDF of 50 MB takes 0.2 s instead of 1.8, the
   event loop does not stop, it did for 1.6 s, and the memory needed is that of the
   body, not five times as much.
+- With `json_response=True` the JSON is parsed once, not twice: the first
+  `response.json()` gives what was checked.
 - `import esuls` and `from esuls import make_request` load SQLAlchemy only when a
   name of the database is used.
 

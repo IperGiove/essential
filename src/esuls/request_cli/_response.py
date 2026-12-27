@@ -76,5 +76,8 @@ class Response:
         return self._content
 
     def json(self) -> JsonType:
-        """Parse the response text as JSON."""
-        return json.loads(self.text)
+        """Parse the response text as JSON. Each time: what it gives can be changed."""
+        try:
+            return self.__dict__.pop("_parsed")
+        except KeyError:
+            return json.loads(self.text)

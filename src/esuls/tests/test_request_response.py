@@ -5,12 +5,13 @@ of it was ready at once.
 import codecs
 import copy
 import dataclasses
+import json
 import pickle
 import tracemalloc
 
 import pytest
 
-from esuls.request_cli import Response, make_request, make_request_cffi
+from esuls.request_cli import AsyncRequest, Response, make_request, make_request_cffi
 
 both = pytest.mark.parametrize("client", [make_request, make_request_cffi])
 
@@ -82,3 +83,20 @@ async def test_a_response_cannot_be_changed(client, server):
         with pytest.raises(dataclasses.FrozenInstanceError):
             response.text = "other"
         assert response.text == "{}"
+
+
+@pytest.mark.parametrize("who", ["make_request", "AsyncRequest"])
+async def test_the_json_that_was_checked_is_not_parsed_again(server, monkeypatch, who):
+    """By the first `json()`. The others give a new one each, as it can be changed."""
+    loads, parsed = json.loads, []
+    monkeypatch.setattr(json, "loads", lambda text, **options: parsed.append(text) or loads(text, **options))
+    server.body = b'{"items": [1, 2]}'
+    async with AsyncRequest() as session:
+        response = await (session.request if who == "AsyncRequest" else make_request)(
+            server.url, json_response=True, json_response_check="items")
+    first = response.json()
+    assert first == {"items": [1, 2]} and len(parsed) == 1
+    first["items"].clear()
+    second = response.json()
+    second["items"].clear()
+    assert response.json() == {"items": [1, 2]}
