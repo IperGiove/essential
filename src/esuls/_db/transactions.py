@@ -195,6 +195,7 @@ class _WriteBlock(contextlib.AbstractAsyncContextManager[_AwaitableConn]):
             self._let_go(error)
             if early and ticket is not None:
                 await self._until_early_durable(ticket, error)
+                ticket = None           # perhaps cancelled, and another waited for
         await _until_durable(ticket)
 
     async def _undo(self, error: BaseException) -> None:

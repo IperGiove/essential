@@ -305,6 +305,7 @@ class _FromJSONText(TypeDecorator):
             if t.text_column and op in _ORDERING:
                 return op(sa_cast(self.expr, t._impl_type), *other, **kwargs)
             if op in _LIKES:
+                other = tuple(int(o) if type(o) is bool else o for o in other)  # as in the file
                 return op(type_coerce(self.expr, Text), *other, **kwargs)
             return super().operate(op, *other, **kwargs)
 

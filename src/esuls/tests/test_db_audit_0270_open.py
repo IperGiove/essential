@@ -3,10 +3,11 @@
 A NewType or alias over anything but a number stored as JSON (V4), an Enum of
 ints compared as text (V7), the smaller value cases (V10).
 """
+import contextlib
 import enum
 import sqlite3
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, make_dataclass
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from decimal import Decimal as D
 from typing import NewType, Optional, Tuple
@@ -285,6 +286,22 @@ async def test_a_time_keeps_its_offset(tmp_path):
     await db.count()                                        # nor is it rewritten
     assert _q(db.db_path, "SELECT opens FROM t WHERE id = 't1'") == [("01:00:00+02:00",)]
     await db.close()
+
+
+async def test_having_like_a_bool(tmp_path):
+    """As the 1 that it is in the file, as in a filter: on the numbers kept in columns that the
+    class does not declare as plain ones."""
+    Kind = make_dataclass("Kind", [
+        ("new", NewType("Number", int), field(default=0)), ("both", int | float, field(default=0)),
+        ("old", int, field(default=0))], bases=(IdModel,))
+    with contextlib.closing(sqlite3.connect(tmp_path / "x.db", isolation_level=None)) as raw:
+        raw.execute("CREATE TABLE rows (id TEXT NOT NULL PRIMARY KEY, new INTEGER, both, old TEXT)")
+    async with AsyncDB(tmp_path / "x.db", "rows", Kind) as db:
+        await db.save_batch([Kind("1", 1, 1, 1), Kind("2", 21, 21, 21)])
+        for name in ("new", "both", "old"):
+            found = await db.aggregate(group_by="id", max=name, having={f"max_{name}__like": True})
+            assert [row["id"] for row in found] == ["1"], name
+            assert [row.id for row in await db.find(**{f"{name}__like": True})] == ["1"], name
 
 
 async def test_having_on_an_alias_that_holds_two_underscores(tmp_path):

@@ -453,6 +453,31 @@ def test_nor_the_end_of_the_loop_with_another_fsync_under_way(path, disk):
     asyncio.run(db.close())
 
 
+@pytest.mark.parametrize("ends", ["well", "exception"])
+async def test_an_fsync_that_is_cancelled_is_done_again(full, disk, ends):
+    """The one that covers the commit, and not the block: ended well, it was told cancelled."""
+    disk.takes = 0
+
+    async def _early():
+        async with full.transaction() as conn:
+            await full.save(_Name("1"), conn=conn)
+            conn.commit()
+            disk.free.clear()
+            if ends == "exception":
+                1 / 0
+    early = asyncio.create_task(_early())
+    async with asyncio.timeout(10):
+        while (rounds := full._file.here().fsyncs).task is None or rounds.next is not None:
+            await asyncio.sleep(0.001)              # its fsync has begun
+    rounds.task.cancel()
+    await asyncio.sleep(0.01)
+    assert not early.done()
+    disk.free.set()
+    with pytest.raises(ZeroDivisionError) if ends == "exception" else contextlib.nullcontext():
+        await early
+    assert disk.has_all and await _ids(full) == ["0", "1"]
+
+
 async def test_the_other_writes_do_not_wait_for_that_fsync(full, disk):
     """The lock is let go before it, as at the end of every block."""
     disk.takes = 0.3
