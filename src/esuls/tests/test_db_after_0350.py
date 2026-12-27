@@ -1,5 +1,5 @@
-"""Four cases in which 0.35.0 was wrong, or silent, and its caller did not notice. Each test
-fails on the code before its fix."""
+"""Four cases in which 0.35.0, and 0.36.0 with the same database, was wrong, or silent, and its
+caller did not notice. Each test fails on the code before its fix."""
 import asyncio
 import contextlib
 import contextvars

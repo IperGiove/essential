@@ -45,7 +45,7 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
   - a foreign key that only the COMMIT checks (`DEFERRED`) fails all the writes of its group: run them again one by one,
     in the same turn (`_run_group` and `_to_run_again` in `_db/writes.py`);
   - as a block ends, a `save` of another task that waits behind the running statement may still go in, with the block.
-- db, found in the reviews of the database work after 0.35.0, already so there: `text(…).columns(v=db.col("v").type)` for
+- db, found in the reviews of the database work for 0.37, already so in 0.36.0: `text(…).columns(v=db.col("v").type)` for
   the JSON columns of two classes shares one compiled statement, and the second reads with the types of the first.
 - Tests: run the suite with SQLAlchemy 2.1 too, as `latest.yml` does: only there does it see a LIKE on a column that is
   not text (the lock: 2.0.49).

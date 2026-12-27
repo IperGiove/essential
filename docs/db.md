@@ -382,7 +382,10 @@ call, not from the data; for the writes of one row from the disk too, below. On 
 - in a `transaction()`, `save_batch` of up to 1000 objects and `save_each` of up to 10, and any
   read of a table whose first use is in the block;
 - **`await conn.execute(...)`, whatever it reads.** For a long one use `find`,
-  `stream` or `update_many`.
+  `stream` or `update_many`;
+- the import of SQLAlchemy, about 0.4 s, the first time that the program uses a name of the database:
+  in a coroutine, if it writes `esuls.AsyncDB` there after an `import esuls`. Write
+  `from esuls import AsyncDB` at the top.
 
 While the disk is slow, `save`, `update_fields`, `delete`, and `update_many` or `delete_many` of one row
 run in a thread, and so does the end of a `transaction()`, not the writes in it: when a background
@@ -947,7 +950,10 @@ either: a set or a tuple comes back as a list, a `Decimal | float` as text.
 
 ## Upgrading
 
-### From 0.35.0
+### From 0.36.0
+
+Or from 0.35.0: 0.36.0 changed nothing in the database, but for when SQLAlchemy
+[is loaded](#what-holds-the-event-loop).
 
 | Before | Now | For the old behaviour |
 |---|---|---|
@@ -961,7 +967,7 @@ either: a set or a tuple comes back as a list, a `Decimal | float` as text.
 | A CHECK given as text with a `:word` in it, as `CHECK (tag <> ':x')` (not with a letter, a digit, a `_` or a `:` before it, nor a `:` after), on a table made by 0.26 to 0.30, which wrote `CHECK (tag <> 'NULL')`: with SQLite 3.53 or later the right one was added beside it, and only an info line said so | The wrong one is told, or raises, as a CHECK taken out of the class, though the class has not changed. So for a `\:x`, that they wrote `':x'` | Rebuild the table without it, for a `\:x` take the `\` out of the class; or leave `strict_schema` out |
 | A field that esuls had added to a table with rows, as `paid: str = "true"`, and that is a `bool` now, in a file that a class with a `NewType` or a `type X = ...` had used before: with an index on it `count(paid=True)` did not count the rows older than the field, and a `delete` of one raised `database disk image is malformed`. So with some fields that esuls up to 0.28 had added | They are counted, and deleted. One that a UNIQUE or a CHECK of the table refuses with the new value keeps the old: it reads the same, but a filter may not find it, and a warning says so. An index that is already wrong: below | Nothing; take out of the table a CHECK of when the field was a `str` |
 
-**An index left wrong by 0.32 to 0.35**, in the case of the last row. The values in the rows are right, but
+**An index left wrong by 0.32 to 0.36**, in the case of the last row. The values in the rows are right, but
 that a `str` may have lost its quotes, the ones of the JSON of 0.28. In the background, after the first use
 of a table, this version makes its indexes again if one that it happens to read is wrong. It does not read
 them all, so once, after that first use, run `PRAGMA integrity_check`. If it reports anything of an index,

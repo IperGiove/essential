@@ -348,7 +348,7 @@ async def test_the_next_start_writes_nothing(path, ran):
     assert writes[0] > 0 and writes[1:] == [0, 0]
 
 
-# ─── a file that 0.32 to 0.35 have left with a wrong index ───────────────
+# ─── a file that 0.32 to 0.36 have left with a wrong index ───────────────
 
 def _hit(path, *more, old="true", new="1", unique=False, rows=5):
     """As they changed the default: nothing else."""
@@ -383,7 +383,7 @@ async def test_a_file_already_hit_with_duplicates_under_a_unique(path, said):
         await db.count()
         assert await db._datetimes_fixed == 0
         assert [r.v for r in await db.find()] == [True] * 6
-    assert len(said) == 1 and "UNIQUE constraint failed: t.k, t.v" in said[0] and "#from-0350" in said[0]
+    assert len(said) == 1 and "UNIQUE constraint failed: t.k, t.v" in said[0] and "#from-0360" in said[0]
     # As the guide says.
     _run(path, "DROP INDEX i", "REINDEX", "DELETE FROM t WHERE id = 'other'")
     Row = _class(bool, True)

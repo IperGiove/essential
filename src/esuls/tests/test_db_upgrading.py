@@ -2,17 +2,17 @@
 "Upgrading" of docs/db.md: what each row says there is now, and that what its last column
 says gives the old behaviour does.
 
-What there was before has been seen by running it on the old source: "From 0.35.0" on 0.35.0;
-"From 0.34.2" on 0.34.2; the rows of "From 0.34.0" on 0.34.0; those of "From 0.32" on 0.32.0, and the wait without end of two
-transactions and the 30 s of `checkpoint("TRUNCATE")` on 0.28.4 too; those of "From 0.28"
-on 0.28.4, and the CHECK, the UUID, the primary key and the rows a block adds on 0.30.0
-too.
+What there was before has been seen by running it on the old source: "From 0.36.0" on 0.35.0,
+that has the same database; "From 0.34.2" on 0.34.2; the rows of "From 0.34.0" on 0.34.0; those of
+"From 0.32" on 0.32.0, and the wait without end of two transactions and the 30 s of
+`checkpoint("TRUNCATE")` on 0.28.4 too; those of "From 0.28" on 0.28.4, and the CHECK, the UUID, the
+primary key and the rows a block adds on 0.30.0 too.
 
 Rows proved elsewhere:
 - a loop of calls that all fail: test_db_steps.py;
 - the order of the writes, what a `save` waits for, and what is in the file of one that is
   cancelled: test_db_write_order.py;
-- the others of "From 0.35.0": test_db_after_0350.py;
+- the others of "From 0.36.0": test_db_after_0350.py;
 - `save` that raises, and `skip_errors=True`: test_db_save_errors.py;
 - a `bool`, an `int` and a `float` in a TEXT column: test_db_after_split.py,
   test_a_plain_bool_in_a_text_column_reads_as_it_was_saved and

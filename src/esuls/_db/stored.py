@@ -14,7 +14,7 @@ from .models import SchemaType
 from .old_json import _aliases_of, _convert_old_json, _keys_and_triggers_off, _Look, _old_json_where
 from .values import _UTC_TEXT_GLOB, _in_utc_text, _UTCDateTimeDecorator
 
-_HOW = "https://github.com/IperGiove/essential/blob/main/docs/db.md#from-0350"
+_HOW = "https://github.com/IperGiove/essential/blob/main/docs/db.md#from-0360"
 
 
 class _StoredValues(_LockedWrites[SchemaType]):
@@ -75,7 +75,7 @@ class _StoredValues(_LockedWrites[SchemaType]):
                 return f"({_old_json_where(c, kind)})"
 
             def _stale(where: str) -> str:
-                # Whether an index has values that no row has: 0.32 to 0.35 changed a
+                # Whether an index has values that no row has: 0.32 to 0.36 changed a
                 # default without the rows that read it. Seen if SQLite reads that index.
                 count = f'(SELECT count(*) FROM "{table}" {{}} WHERE {where})'
                 return f"SELECT {count.format('')} <> {count.format('NOT INDEXED')}"
@@ -109,7 +109,7 @@ class _StoredValues(_LockedWrites[SchemaType]):
                     try:
                         conn.exec_driver_sql(f'REINDEX "{table}"')
                         logger.info(f"{table}: its indexes had values that no row has, after esuls "
-                                    f"0.32 to 0.35 changed a default; made again")
+                                    f"0.32 to 0.36 changed a default; made again")
                     except sa_exc.IntegrityError as e:
                         raise RuntimeError(
                             f"an index is not as its table, and REINDEX fails: {e.orig}. See "

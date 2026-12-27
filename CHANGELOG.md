@@ -3,7 +3,7 @@
 ## Unreleased
 
 What to look for in a program:
-[From 0.35.0](https://github.com/IperGiove/essential/blob/main/docs/db.md#from-0350).
+[From 0.36.0](https://github.com/IperGiove/essential/blob/main/docs/db.md#from-0360).
 
 ### Wrong values: a write that went in before one called earlier
 
@@ -43,17 +43,17 @@ Now those rows are written first, in the same transaction: once, at the first us
 one of millions of rows takes seconds.
 
 A row that a UNIQUE or a CHECK of the table refuses with the new value keeps the old one: it reads the
-same, but a filter may not find it, and a warning says so. In 0.35.0 the rows older than the field were
+same, but a filter may not find it, and a warning says so. In 0.36.0 the rows older than the field were
 found all the same, if no index was in the way. When a CHECK refuses one for a `bool`, and no UNIQUE
 refused one before, the default stays too, and an INSERT without the field goes on. For the other types,
-and in a table without rows, a CHECK is not looked at, as in 0.35.0: the default changes, and such an
+and in a table without rows, a CHECK is not looked at, as in 0.36.0: the default changes, and such an
 INSERT fails. With the CHECK out of the table, the next use puts the rows right.
 
 **A file already hit**: the values in the rows are right, only the index is not. This version makes the
 indexes of a table again if one that it happens to read is wrong, but it does not read them all: after a
 first use run `PRAGMA integrity_check`, and `REINDEX` if it reports anything of an index, or if there is
 one with a `WHERE` on the field. More in
-[From 0.35.0](https://github.com/IperGiove/essential/blob/main/docs/db.md#from-0350).
+[From 0.36.0](https://github.com/IperGiove/essential/blob/main/docs/db.md#from-0360).
 
 ### With `strict_schema=True` a program may not start: what is no longer in the class is told
 
