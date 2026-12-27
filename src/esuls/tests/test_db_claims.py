@@ -388,6 +388,31 @@ async def test_what_a_type_refuses(path, type_, value, error):
         assert await db.count() == 0
 
 
+@pytest.mark.parametrize("type_", [str, int, float, bool, Decimal, datetime, bytes, list])
+async def test_a_memoryview_is_a_type_error(path, type_):
+    Typed = _of(type_)
+    async with AsyncDB(path, "typed", Typed) as db:
+        with pytest.raises(TypeError):
+            await db.save(Typed("1", memoryview(b"5")))
+
+
+@pytest.mark.parametrize("type_, value", [(str, 2**63), (int, 2**63), (int, -2**70)])
+async def test_a_filter_past_64_bits(path, type_, value):
+    Typed = _of(type_)
+    async with AsyncDB(path, "typed", Typed) as db:
+        for filters in {"v": value}, {"v__gt": value}, {"v__in": [value]}:
+            with pytest.raises(OverflowError):
+                await db.count(**filters)
+
+
+async def test_a_bool_takes_a_float_that_is_1_or_0(path):
+    Typed = _of(bool)
+    async with AsyncDB(path, "typed", Typed) as db:
+        await db.save_batch([Typed("1", 1.0), Typed("2", 0.0)])
+        assert [row.v for row in await db.find(order_by="id")] == [True, False]
+        assert await db.save(Typed("3", 1.5)) is False
+
+
 VALUES = [Decimal("1.5"), [1], {"a": 1}, uuid.UUID(int=1), time(1), date(2026, 1, 1), datetime(2026, 1, 1), 2**70,
           -2**63, "x", "05", str(uuid.UUID(int=1)), 5, 5.5, 1, 0, b"5", b"x", bytearray(b"x"), _Word.A, "a", object()]
 AS_JSON = [("1.5", Decimal("1.5")), ([1], [1]), ({"a": 1}, {"a": 1}), ("x", "x"), (5, 5), (2**70, 2**70),
@@ -1080,6 +1105,7 @@ async def test_a_full_disk_in_a_block(db):
                 await db.save(_Row("2", name="x" * 100_000), conn=conn)
             with pytest.raises(sa_exc.SQLAlchemyError):
                 await db.save(_Row("3"), conn=conn)
+            assert await db.save(_Row("4"), conn=conn, skip_errors=True) is False
     assert await db.count() == 0
 
 

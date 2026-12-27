@@ -165,10 +165,10 @@ can hold it, and what it cannot is an [error](#errors) when you save it:
 | `int`, `int \| float` | Text, which comes back as the number it is, `"05"` as 5, or as text if it is none; a `float`; a `date`, a `datetime` and `bytes` as above | The same |
 | `float` | An `int`, beyond 64 bits too, a `Decimal`, text or `bytes` that are a number | The rest |
 | `Decimal` | An `int`, a `float`, text that is a number | The rest |
-| `bool` | 1 and 0 | The rest |
+| `bool` | 1 and 0, 1.0 and 0.0 | The rest |
 | `date` | A `datetime` | The rest, text too |
 | `datetime`, `time` | | The rest: text, a `date` or a `datetime` for a `time`, a `date` or a `time` for a `datetime` |
-| `bytes` | A `bytearray` | The rest, text too |
+| `bytes` | A `bytearray` | The rest, text too; a `memoryview` with a `TypeError`, as every field |
 | `UUID`, `Enum` | Text that is a UUID; the value of a member | The rest, with a `ValueError` |
 | Those kept as JSON | All that can be JSON, also of another type | The rest |
 
@@ -204,9 +204,9 @@ true.
 | `like` | `%` is any text, `_` any character. A to Z in capitals or not are the same, other letters are not |
 | `is_null`, `not_null` | `True` or `False` |
 
-`like` reads the text that is in the file; of a text kept as JSON, in a `Literal` or a union, what
-is between its quotes. With a `datetime`, `time`, `Decimal` or `bytes`
-field it raises `StatementError`: for a month write
+`like` reads the text that is in the file; of a text kept as JSON, in a `Literal`, a union or an
+`Any`, what is between its quotes. With a `datetime`, `time`, `Decimal` or `bytes` field it raises
+`StatementError`: for a month write
 `at__gte=datetime(2026, 12, 1), at__lt=datetime(2027, 1, 1)`.
 
 A name or an operator that is not there raises `ValueError`. A column called like a
@@ -460,7 +460,7 @@ They are those of `sqlalchemy.exc`:
 |---|---|
 | `IntegrityError` | A UNIQUE, a foreign key, a CHECK, a NOT NULL |
 | `OperationalError` | `database is locked`: the wait [was too long](#how-long-a-call-can-wait). A full disk. SQL that is wrong |
-| `StatementError` | A value that its column [cannot store](#types). The two above are ones too, and the `ProgrammingError` of a `Decimal` or a list in a `str` or an `int` field. An `int` beyond 64 bits in those fields is the `OverflowError` of Python in `save_batch` and `update_many`, and in any filter |
+| `StatementError` | A value that its column [cannot store](#types). The two above are ones too, and the `ProgrammingError` of a `Decimal` or a list in a `str` or an `int` field. An `int` beyond 64 bits in those fields is the `OverflowError` of Python in `save_batch` and `update_many`, and in a filter on them |
 
 What `save` does not turn into `False`:
 
@@ -525,7 +525,7 @@ In the block:
 - `save(conn=conn)` raises on an error. With `skip_errors=True` it gives `False` and the
   block goes on, without that row. An exception of any write that you catch inside the
   block leaves the others in place, `save_batch` undoes itself only. But a full disk undoes the
-  whole block, and what follows raises, its end too.
+  whole block, and what follows raises (`save` with `skip_errors=True` gives `False`), its end too.
 - `find` and the other reads do not see what the block has written: they take no `conn=`.
   `conn.execute()` sees it. Of a table whose first use is in the block they do see it.
 - A write without `conn=`, another `transaction()` on the same file, or `close()` of its
@@ -761,7 +761,7 @@ asyncio.run(main())
 - They run at the first use of the file, before the table is compared, each once, all in one
   transaction: if one fails nothing of any is left, and every call on the file raises its
   error, `save` too. One added while the file is in use waits for the next first use of a table,
-  outside a `transaction()`; the tables in use go on without it.
+  outside a `transaction()`; the tables in use go on without it, also if it fails.
 - A new file starts from the dataclasses: it takes them all as done, and runs none.
 - A migration may not commit, roll back or begin a transaction. Foreign keys are off while it
   runs, so that a table can be rebuilt, and are checked at the end.
@@ -853,7 +853,7 @@ either: a set or a tuple comes back as a list, a `Decimal | float` as text.
 
 ## Upgrading
 
-### From 0.34.0
+### From 0.34.0 or 0.34.1
 
 | Before | Now | For the old behaviour |
 |---|---|---|
@@ -866,7 +866,7 @@ either: a set or a tuple comes back as a list, a `Decimal | float` as text.
 
 ### From 0.32
 
-Those above, and these. 0.33.0 and 0.34.0 are alike.
+Those above, and these. From 0.33.0 to 0.34.1 nothing changed in the database.
 
 | Before | Now | For the old behaviour |
 |---|---|---|
