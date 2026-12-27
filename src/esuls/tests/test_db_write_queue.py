@@ -1,6 +1,7 @@
 """The point writes that found the writer busy: who gets into a group, who fails and when,
 and what a caller is told (`esuls._db.writes`). Their order: test_db_write_order.py."""
 import asyncio
+import contextlib
 import contextvars
 import gc
 import sqlite3
@@ -99,21 +100,58 @@ async def test_a_wait_for_the_lock_fails_only_those_whose_time_has_come(rows):
     group.stop_timer()
 
 
-async def test_a_loop_that_stood_still_does_not_write_what_has_waited_too_long(rows, monkeypatch):
-    """"After the 30 s it is `OperationalError`, and nothing has been written": the lock came
-    before the timer that says so."""
-    async with rows.transaction():
-        monkeypatch.setattr(db_cli, "_WRITE_LOCK_TIMEOUT", 0.02)
+@contextlib.asynccontextmanager
+async def _held_by_another_program(db):
+    other = sqlite3.connect(db.db_path, isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")
+    yield
+    other.close()
+
+
+@pytest.mark.parametrize("held", [AsyncDB.transaction, _held_by_another_program])
+async def test_a_loop_that_stood_still_does_not_write_what_has_waited_too_long(
+    rows, monkeypatch, held,
+):
+    """"After the 30 s it is `OperationalError`, and nothing has been written": the lock, or the
+    file, came before the timer that says so."""
+    async with held(rows):
+        monkeypatch.setattr(db_cli, "_WRITE_LOCK_TIMEOUT", 0.1)
         late = _save(rows, "late")
         await asyncio.sleep(0)
         monkeypatch.setattr(db_cli, "_WRITE_LOCK_TIMEOUT", 30.0)
         in_time = _save(rows, "in time")
-        await asyncio.sleep(0)
-        time.sleep(0.05)
+        await asyncio.sleep(0.01)
+        time.sleep(0.15)
     with pytest.raises(sa_exc.OperationalError, match="database is locked"):
         await late
     assert await in_time
     assert [row.id for row in await rows.find()] == ["in time"]
+
+
+async def test_who_goes_again_has_had_the_file_in_time(rows, monkeypatch):
+    """SQLite undid the group, as a full disk makes it do, and the 30 s ended meanwhile: the
+    others were told that the file was locked."""
+    raw = sqlite3.connect(rows.db_path)
+    raw.executescript("CREATE TRIGGER undo AFTER INSERT ON rows WHEN new.n = 1 "
+                      "BEGIN SELECT RAISE(ROLLBACK, 'undone'); END")
+    raw.close()
+    real = db_cli._run_group
+
+    def _slow(dbapi, batch):
+        try:
+            return real(dbapi, batch)
+        finally:
+            time.sleep(0.3)
+    monkeypatch.setattr(db_cli, "_run_group", _slow)
+    monkeypatch.setattr(db_cli, "_WRITE_LOCK_TIMEOUT", 0.25)
+    async with rows.transaction():
+        saves = [asyncio.create_task(rows.save(_Row(id, n)), context=contextvars.Context())
+                 for id, n in (("a", 0), ("b", 1), ("c", 1), ("d", 0))]
+        await asyncio.sleep(0)
+    a, b, c, d = await asyncio.gather(*saves, return_exceptions=True)
+    assert "undone" in str(b) and "undone" in str(c)
+    assert a is d is True
+    assert {row.id for row in await rows.find()} == {"a", "d"}
 
 
 async def test_a_locked_file_fails_only_those_whose_time_has_come(rows):

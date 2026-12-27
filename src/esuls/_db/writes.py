@@ -260,8 +260,8 @@ def _still_awaited(batch: list[_Queued]) -> list[_Queued]:
 
 
 def _in_time(batch: list[_Queued], now: float) -> list[_Queued]:
-    """Those still awaited, and those whose deadline has come fail: if the loop has stood
-    still, the lock may come before the timer that tells them."""
+    """Those still awaited, but those whose deadline has come fail: if the loop has stood
+    still, the lock or the file may come before that is noticed."""
     for item in batch:
         if item.deadline <= now and not item.fut.done():
             item.fut.set_exception(_locked_out())
@@ -282,7 +282,8 @@ def _fail_group(batch: list[_Queued], error: Exception, now: float) -> None:
 
 async def _write_with_the_lock(lock: _WriteLock, group: _Group) -> None:
     file, loop = lock.file, asyncio.get_running_loop()
-    while batch := _in_time(group.items, loop.time()):
+    again = False                       # who goes again has had the file in time
+    while batch := _in_time(group.items, 0.0 if again else loop.time()):
         try:
             # Until the first deadline: with the last, the oldest write waited up to
             # twice its 30 s.
@@ -290,11 +291,11 @@ async def _write_with_the_lock(lock: _WriteLock, group: _Group) -> None:
         except Exception as e:
             _fail_group(batch, e, loop.time())
             continue
-        # Again, now that the file is ours: a caller that gave up during the wait must not
-        # be written, and who joined meanwhile must. Nobody does from here on.
+        # Again, now that the file is ours: a caller that gave up during the wait, or was too
+        # late, must not be written, and who joined meanwhile must. Nobody does from here on.
         if lock.last is group:
             lock.last = None
-        batch = group.items = _still_awaited(group.items)
+        batch = group.items = _in_time(group.items, 0.0 if again else loop.time())
         if not batch:
             _rollback_quietly(dbapi)
             return
@@ -310,7 +311,7 @@ async def _write_with_the_lock(lock: _WriteLock, group: _Group) -> None:
         # Only now: whoever has no answer yet has it from `_write_group`, if something
         # raises. And the committed ones have theirs before what follows can: told that it
         # failed, they would write again what is in the file.
-        group.items = _to_run_again(batch, outcomes)
+        group.items, again = _to_run_again(batch, outcomes), True
         _after_commit(file, writer)
         if cancelled:
             raise asyncio.CancelledError()
