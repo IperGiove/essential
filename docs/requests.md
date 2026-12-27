@@ -12,7 +12,7 @@ response. All take `http://` and `https://` URLs.
 - [Cookies and sessions](#cookies-and-sessions)
 - [Limits](#limits)
 - [Parameters](#parameters)
-- [Upgrading from 0.34.1](#upgrading-from-0341)
+- [Upgrading from 0.35](#upgrading-from-035)
 - [Upgrading from 0.34](#upgrading-from-034)
 - [Upgrading from 0.33](#upgrading-from-033)
 
@@ -553,7 +553,9 @@ async def main():
 asyncio.run(main())
 ```
 
-## Upgrading from 0.34.1
+## Upgrading from 0.35
+
+From 0.34.1 too: up to 0.35 the requests did not change.
 
 `esuls[scraping]` no longer installs fake-useragent. Uninstall it if nothing else
 of yours uses it.

@@ -48,7 +48,7 @@
   Without `esuls[scraping]` each call logged a warning.
 - `esuls[scraping]` no longer installs fake-useragent.
 
-[Upgrading from 0.34.1](https://github.com/IperGiove/essential/blob/main/docs/requests.md#upgrading-from-0341)
+[Upgrading from 0.35](https://github.com/IperGiove/essential/blob/main/docs/requests.md#upgrading-from-035)
 says what a caller can notice.
 
 ## 0.35.0 — 2026-12-27
