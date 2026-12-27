@@ -170,7 +170,7 @@ async def test_make_request_success():
 
     with patch(
         "esuls.request_cli._httpx._domain_client",
-        return_value=nullcontext(mock_client),
+        return_value=nullcontext((mock_client, None)),
     ):
         resp = await make_request("https://example.com", method="GET")
 
@@ -186,7 +186,7 @@ async def test_make_request_retry_on_error():
 
     with patch(
         "esuls.request_cli._httpx._domain_client",
-        return_value=nullcontext(mock_client),
+        return_value=nullcontext((mock_client, None)),
     ):
         resp = await make_request(
             "https://example.com",
@@ -208,7 +208,7 @@ async def test_make_request_force_response():
 
     with patch(
         "esuls.request_cli._httpx._domain_client",
-        return_value=nullcontext(mock_client),
+        return_value=nullcontext((mock_client, None)),
     ):
         resp = await make_request(
             "https://example.com",
@@ -231,7 +231,7 @@ async def test_make_request_no_retry_status():
 
     with patch(
         "esuls.request_cli._httpx._domain_client",
-        return_value=nullcontext(mock_client),
+        return_value=nullcontext((mock_client, None)),
     ):
         resp = await make_request(
             "https://example.com",
@@ -396,7 +396,7 @@ async def test_async_request_proxy_uses_one_shot_client():
     # Two AsyncClient instances were constructed
     assert len(constructed) == 2, constructed
     assert constructed[0]["proxy"] is None
-    assert constructed[1]["proxy"] == "http://proxy:8080"
+    assert constructed[1]["proxy"].url == "http://proxy:8080"
     print("  [PASS] AsyncRequest with proxy creates and closes a one-shot client")
 
 
@@ -534,6 +534,10 @@ async def test_playwright_browser_refresh_on_dead_process():
     print("  [PASS] _get_playwright_browser refreshes the dead browser")
 
 
+# What a page asks Chromium by the protocol, before it is opened.
+_CHROMIUM = MagicMock(send=AsyncMock(return_value={"product": "HeadlessChrome/161.0.0.0", "userAgent": "HeadlessChrome"}))
+
+
 async def test_playwright_networkidle_wait_used_and_timeout_tolerated():
     """make_request_playwright awaits networkidle (bounded by wait_seconds)
     and proceeds gracefully if the network never settles within budget.
@@ -544,8 +548,7 @@ async def test_playwright_networkidle_wait_used_and_timeout_tolerated():
 
     page = MagicMock()
     page.set_default_timeout = MagicMock()
-    page.add_init_script = AsyncMock()
-    page.set_extra_http_headers = AsyncMock()
+    page.context.new_cdp_session = AsyncMock(return_value=_CHROMIUM)
     page.goto = AsyncMock(return_value=success_resp)
     # Simulate a page with endless background traffic — wait_for_load_state
     # raises a TimeoutError-shaped exception. We must NOT abort the request;
@@ -594,8 +597,7 @@ async def test_playwright_skips_wait_when_wait_seconds_zero():
 
     page = MagicMock()
     page.set_default_timeout = MagicMock()
-    page.add_init_script = AsyncMock()
-    page.set_extra_http_headers = AsyncMock()
+    page.context.new_cdp_session = AsyncMock(return_value=_CHROMIUM)
     page.goto = AsyncMock(return_value=success_resp)
     page.wait_for_load_state = AsyncMock()
     page.content = AsyncMock(return_value="ok")
@@ -631,8 +633,7 @@ async def test_playwright_page_close_failure_does_not_abort_retry():
 
     page1 = MagicMock()
     page1.set_default_timeout = MagicMock()
-    page1.add_init_script = AsyncMock()
-    page1.set_extra_http_headers = AsyncMock()
+    page1.context.new_cdp_session = AsyncMock(return_value=_CHROMIUM)
     page1.goto = AsyncMock(side_effect=Exception("simulated goto failure"))
     page1.content = AsyncMock(return_value="<html/>")
     page1.url = "https://example.com"
@@ -649,8 +650,7 @@ async def test_playwright_page_close_failure_does_not_abort_retry():
 
     page2 = MagicMock()
     page2.set_default_timeout = MagicMock()
-    page2.add_init_script = AsyncMock()
-    page2.set_extra_http_headers = AsyncMock()
+    page2.context.new_cdp_session = AsyncMock(return_value=_CHROMIUM)
     page2.goto = AsyncMock(return_value=success_resp)
     page2.wait_for_timeout = AsyncMock()
     page2.content = AsyncMock(return_value="<html>ok</html>")
@@ -680,50 +680,6 @@ async def test_playwright_page_close_failure_does_not_abort_retry():
     )
     page2.close.assert_awaited_once()
     print("  [PASS] make_request_playwright survives a failing page.close()")
-
-
-async def test_playwright_stealth_applied_to_every_page():
-    """tf-playwright-stealth owns the fingerprint surface, so every page
-    produced by make_request_playwright must have stealth applied — i.e.
-    add_init_script awaited and stealth's HTTP headers set. Without this
-    test, a refactor that drops `await stealth_async(page)` would silently
-    revert us to a vanilla, easily-fingerprinted browser.
-    """
-    success_resp = MagicMock()
-    success_resp.status = 200
-    success_resp.headers = {}
-
-    page = MagicMock()
-    page.set_default_timeout = MagicMock()
-    page.add_init_script = AsyncMock()
-    page.set_extra_http_headers = AsyncMock()
-    page.goto = AsyncMock(return_value=success_resp)
-    page.wait_for_load_state = AsyncMock()
-    page.content = AsyncMock(return_value="ok")
-    page.url = "https://example.com"
-    page.close = AsyncMock()
-
-    browser = MagicMock()
-    browser.is_connected = MagicMock(return_value=True)
-    browser.new_page = AsyncMock(return_value=page)
-
-    with patch(
-        "esuls.request_cli._playwright._get_playwright_browser",
-        AsyncMock(return_value=browser),
-    ):
-        await make_request_playwright(
-            "https://example.com",
-            max_attempt=1,
-            wait_seconds=0,
-            exception_sleep=0,
-            jitter=0,
-        )
-
-    page.add_init_script.assert_awaited_once()
-    page.set_extra_http_headers.assert_awaited_once()
-    # No UA passed to new_page — stealth is the single source of truth.
-    browser.new_page.assert_awaited_once_with()
-    print("  [PASS] make_request_playwright applies stealth to every page")
 
 
 if __name__ == "__main__":
@@ -761,8 +717,6 @@ if __name__ == "__main__":
              test_playwright_networkidle_wait_used_and_timeout_tolerated),
             ("playwright wait_seconds=0 skips networkidle",
              test_playwright_skips_wait_when_wait_seconds_zero),
-            ("playwright stealth applied to every page",
-             test_playwright_stealth_applied_to_every_page),
         ]
         await run_test_suite("REQUEST CLI TESTS", tests)
 

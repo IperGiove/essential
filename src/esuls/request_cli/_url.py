@@ -5,6 +5,7 @@ from collections.abc import Collection
 from typing import Optional, Dict, Any
 from urllib.parse import unquote_plus, urlparse, urlsplit
 import json
+import re
 
 import httpx
 
@@ -42,14 +43,30 @@ def _check_url(url: str) -> None:
     raise InvalidURLError(f"Not a URL to request: {url[:200]!r}: {why}")
 
 
+def _split_proxy(proxy: str) -> tuple[str, str, str]:
+    """The URL of a proxy without the credentials; the user; the password.
+
+    Every client is given them apart, as the libraries can. In the URL, curl
+    refuses some characters that a password can have, and shows it in the error.
+    They are as written, percent-encoded or not: who sends them decodes them.
+    """
+    match = re.match(r"([^:/@]*://)?(?:(.*)@)?", proxy, re.DOTALL)
+    assert match is not None  # it can be empty
+    scheme, credentials = match.groups("")
+    user, _, password = credentials.partition(":")
+    return scheme.lower() + proxy[match.end():], user, password
+
+
 def _check_proxy(proxy: str, schemes: Collection[str]) -> None:
     """Raise ValueError if `proxy` is not a URL of one of `schemes`, without
-    repeating it: it can have a password."""
+    repeating it: it can have a password. This one can be anything."""
     if not isinstance(proxy, str):
         raise TypeError(f"proxy must be a str, not {type(proxy).__name__}")
+    server, _, _ = _split_proxy(proxy)
     try:
-        parts = urlsplit(proxy)
-        httpx.URL(proxy)  # refuses "http://host:80\n", as in a line of a file
+        proxy.encode()  # not possible with a lone surrogate, as os.environ gives for a byte that is not UTF-8
+        parts = urlsplit(server)
+        httpx.URL(server)  # refuses "http://host:80\n", as in a line of a file
         good = parts.scheme in schemes and parts.hostname and parts.port != 0
     except (ValueError, httpx.InvalidURL):
         good = False

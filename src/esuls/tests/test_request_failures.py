@@ -7,6 +7,7 @@ only by their text; without it those tests are skipped.
 import asyncio
 import gc
 import os
+import subprocess
 import sys
 from collections.abc import Mapping
 from functools import partial
@@ -19,9 +20,10 @@ import pytest_asyncio
 from loguru import logger
 
 from esuls.request_cli import (
-    AsyncRequest, Client, NetworkError, RequestError, Retry, TotalTimeoutError, close_shared_client, make_request,
-    make_request_cffi, make_request_playwright,
+    AsyncRequest, Client, ClientClosedError, NetworkError, RequestError, Retry, TotalTimeoutError,
+    close_domain_client, close_shared_client, make_request, make_request_cffi, make_request_playwright,
 )
+from esuls.request_cli._playwright import _hide_headless
 from esuls.request_cli._state import _req_loop_state
 from esuls.tests._server import DRIP, DROP, Tunnel
 
@@ -374,21 +376,207 @@ async def test_a_proxy_that_fails_does_not_stop_the_calls_after(server, monkeypa
     tunnel.close()
 
 
-@pytest.mark.parametrize("client, module", [(make_request_cffi, "curl_cffi"), (_playwright, "playwright.async_api"),
-                                            (_playwright, "playwright_stealth")])
+@pytest_asyncio.fixture
+async def tunnel(server, monkeypatch):
+    """The proxy that the environment names, for https://site.test/."""
+    tunnel = Tunnel(urlsplit(await server.listen(tls=True)).port)
+    for name in ("NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy", "https_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HTTPS_PROXY", await tunnel.listen())
+    yield tunnel
+    await close_shared_client()
+    tunnel.close()
+
+
+async def soon(condition):
+    for _ in range(1000):
+        if condition():
+            return True
+        await asyncio.sleep(0.005)
+    return False
+
+
+@pytest.mark.parametrize("who", ["Client", "AsyncRequest", "close_shared_client", "close_domain_client"])
+async def test_a_closing_reaches_the_client_of_a_proxy_that_failed(server, tunnel, who):
+    """No call will get that client again, but two attempts still have it."""
+    client = Client(proxy=os.environ["HTTPS_PROXY"], verify_ssl=False, retry=Retry(attempts=2, exception_sleep=30))
+    session = AsyncRequest(verify_ssl=False)
+    url = "https://site.test/"
+
+    def ask():
+        if who == "Client":
+            return asyncio.create_task(client.get(url))
+        if who == "AsyncRequest":
+            return asyncio.create_task(session.request(url, max_attempt=2, exception_sleep=30))
+        return asyncio.create_task(make_request(url, verify_ssl=False, max_attempt=2, exception_sleep=30))
+
+    server.hold = asyncio.Event()
+    calls = [ask(), ask()]
+    assert await soon(lambda: len(server.requests) == 2)
+    tunnel.failure = "not tls"
+    calls += [ask() for _ in range(10)]
+    assert await soon(lambda: tunnel.accepted == 12 and tunnel.connections == 2)
+
+    # A call that starts now has another client, that the closing reaches too.
+    server.hold, tunnel.failure = None, ""
+    assert (await ask()).status_code == 200
+    assert tunnel.connections == 3 and not any(call.done() for call in calls)
+    await {
+        "Client": client.close,
+        "AsyncRequest": lambda: session.__aexit__(None, None, None),
+        "close_shared_client": close_shared_client,
+        "close_domain_client": lambda: close_domain_client(url),
+    }[who]()
+    assert await soon(lambda: tunnel.connections == 0)
+    if who == "Client":
+        assert [type(e) for e in await asyncio.gather(*calls, return_exceptions=True)] == [ClientClosedError] * 12
+    else:
+        assert not any(call.done() for call in calls)
+        for call in calls:
+            call.cancel()
+        await asyncio.wait(calls)
+
+
+async def test_a_client_that_was_replaced_is_closed_when_its_attempts_are_over(server, tunnel):
+    ask = partial(make_request, "https://site.test/", verify_ssl=False, max_attempt=1)
+    server.hold = asyncio.Event()
+    good = [asyncio.create_task(ask()) for _ in range(2)]
+    assert await soon(lambda: len(server.requests) == 2)
+    tunnel.failure = "not tls"
+    assert await asyncio.gather(*[ask() for _ in range(10)]) == [None] * 10
+    assert tunnel.connections == 2
+    server.hold.set()
+    assert [(await call).status_code for call in good] == [200, 200]
+    assert await soon(lambda: tunnel.connections == 0)
+    assert not _req_loop_state().background
+
+
+async def test_the_calls_that_wait_leave_a_proxy_that_failed(server, tunnel):
+    """More than the 20 connections, sent once, and one goes on for all the time:
+    those that were waiting are not lost with the places of the connections that
+    failed, nor do they wait for ever. They had sent nothing."""
+    ask = partial(make_request, "https://site.test/", "POST", verify_ssl=False, max_attempt=1, timeout_request=20)
+    server.hold = asyncio.Event()
+    slow = asyncio.create_task(ask())
+    assert await soon(lambda: len(server.requests) == 1)
+    held, server.hold = server.hold, None
+    tunnel.failure = "not tls"
+    calls = [asyncio.create_task(ask()) for _ in range(60)]
+    assert await soon(lambda: sum(call.done() for call in calls) >= 19)
+    tunnel.failure = ""
+    async with asyncio.timeout(10):
+        answered = [answer for answer in await asyncio.gather(*calls) if answer is not None]
+    assert len(answered) >= 20 and len(server.requests) == 1 + len(answered)
+    held.set()
+    assert (await slow).status_code == 200
+
+
+async def test_a_handshake_that_fails_costs_nothing_to_the_others(server, tunnel):
+    """The other sites of an AsyncRequest keep their connections."""
+    async with AsyncRequest(verify_ssl=False) as session:
+        ask = partial(session.request, "https://site.test/", max_attempt=1)
+        for count in range(1, 6):
+            server.hold, tunnel.failure = asyncio.Event(), ""
+            good = asyncio.create_task(ask())
+            assert await soon(lambda: len(server.requests) == count)
+            tunnel.failure = "not tls"
+            assert await session.request("https://other.test/", max_attempt=1) is None
+            server.hold.set()
+            assert (await good).status_code == 200
+        assert tunnel.accepted == 1 + 5 and tunnel.connections == 1
+
+
+@pytest.mark.parametrize("whole", [True, False])
+async def test_two_closings_while_a_call_connects_again(server, tunnel, whole):
+    """After each step of the event loop, and each number of them between the
+    two: a connection that was being made was left open, and nobody had it."""
+    url = "https://site.test/"
+    for before in range(8):
+        for between in range(12):
+            tunnel.failure, accepted = "not tls", tunnel.accepted
+            call = asyncio.create_task(
+                make_request(url, verify_ssl=False, max_attempt=30, exception_sleep=0, jitter=0, timeout_request=5))
+            async with asyncio.timeout(5):
+                while tunnel.accepted == accepted:
+                    await asyncio.sleep(0)
+            tunnel.failure = ""  # the next attempts open a good one
+            closings = []
+            for steps in (before, between):
+                for _ in range(steps):
+                    await asyncio.sleep(0)
+                closings.append(asyncio.create_task(close_shared_client() if whole else close_domain_client(url)))
+            answer = (await asyncio.gather(call, *closings))[0]
+            assert answer is not None and answer.status_code == 200
+            await close_domain_client(url)
+            assert await soon(lambda: not tunnel.connections), (before, between)
+
+
+@pytest.mark.parametrize("client, module", [(make_request_cffi, "curl_cffi"), (_playwright, "playwright.async_api")])
 async def test_a_missing_extra_says_what_to_install(client, module, server):
     await close_shared_client()
     with patch.dict(sys.modules, {module: None}), pytest.raises(ModuleNotFoundError, match=r"esuls\[scraping\]"):
         await client(server.url, **AGAIN)
 
 
+def _kill(what):
+    """The browser of make_request_playwright, or the driver it runs on."""
+    if what == "driver":
+        subprocess.run(["pkill", "-KILL", "-P", str(os.getpid()), "-f", "run-driver"], check=True)
+        return
+
+    async def crash(browser):
+        await (await browser.new_browser_cdp_session()).send("Browser.crash")
+
+    asyncio.create_task(crash(_req_loop_state().chromium.browser)).add_done_callback(lambda crash: crash.exception())
+
+
+@pytest.mark.parametrize("when", ["before", "at the start", "during"])
 @pytest.mark.parametrize("dead", ["browser", "driver"])
-async def test_a_crash_is_not_a_failure_of_the_page(dead, server, chromium):
-    """Playwright has no type for the error of a driver that has died."""
-    chromium = _req_loop_state().chromium
-    if dead == "driver":
-        chromium.driver.result()._impl_obj._connection._transport._proc.kill()
-    else:
-        session = await chromium.browser.new_browser_cdp_session()
-        asyncio.ensure_future(session.send("Browser.crash")).add_done_callback(lambda crash: crash.exception())
+async def test_a_crash_is_not_a_failure_of_the_page(dead, when, server, chromium, monkeypatch):
+    """Playwright has no type for the error of a driver that has died, and since
+    1.66 none when a page closes. It costs one attempt, not two."""
+    killing = [dead]
+    if when == "before":
+        _kill(killing.pop())
+
+    async def hide(page):
+        if when == "at the start" and killing:
+            _kill(killing.pop())
+        await _hide_headless(page)
+
+    monkeypatch.setattr("esuls.request_cli._playwright._hide_headless", hide)
+    if when == "during":
+        server.hold = asyncio.Event()
+    call = asyncio.create_task(_playwright(server.url, max_attempt=2, exception_sleep=0, jitter=0))
+    if when == "during":
+        async with asyncio.timeout(10):
+            while not server.requests:
+                await asyncio.sleep(0.01)
+        _kill(killing.pop())
+        server.hold.set()
+    response = await call
+    assert not killing and response is not None and response.status_code == 200
+
+
+@pytest.mark.parametrize("step", range(4))
+async def test_a_call_cancelled_before_its_page_is_opened(step, server, chromium, monkeypatch):
+    """While Chromium is told what to say: the page is closed, the browser goes on."""
+    from playwright.async_api import CDPSession
+
+    browser, send, steps = _req_loop_state().chromium.browser, CDPSession.send, iter(range(4))
+
+    async def sending(self, *args):
+        for sent in (False, True):
+            if next(steps) == step:
+                call.cancel()
+            if not sent:
+                answer = await send(self, *args)
+        return answer
+
+    with monkeypatch.context() as patched:
+        patched.setattr(CDPSession, "send", sending)
+        call = asyncio.create_task(_playwright(server.url, **AGAIN))
+        await asyncio.wait([call])
+    assert call.cancelled()
     assert (await _playwright(server.url, **AGAIN)).status_code == 200
+    assert _req_loop_state().chromium.browser is browser and not browser.contexts

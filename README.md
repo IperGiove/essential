@@ -87,7 +87,7 @@ asyncio.run(main())
 
 Tables and types, every method and what it does on an error, transactions, threads and
 processes, what a power cut can undo, migrations, and what changed since the version you have:
-[docs/db.md](https://github.com/IperGiove/essential/blob/v0.34.0/docs/db.md).
+[docs/db.md](https://github.com/IperGiove/essential/blob/v0.34.1/docs/db.md).
 
 ### HTTP Request Client
 
@@ -106,7 +106,7 @@ asyncio.run(main())
 Which client to use (httpx, curl_cffi with a browser's TLS fingerprint, Playwright),
 `Client` to know why a request failed and to share a login, a proxy or a browser,
 retries, cookies, limits and all the parameters:
-[docs/requests.md](https://github.com/IperGiove/essential/blob/v0.34.0/docs/requests.md).
+[docs/requests.md](https://github.com/IperGiove/essential/blob/v0.34.1/docs/requests.md).
 
 ## Probe (`esuls-probe`)
 

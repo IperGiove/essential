@@ -20,7 +20,7 @@ import pytest
 import esuls
 from esuls import (
     BodyTooLargeError, Client, ClientClosedError, InvalidURLError, NetworkError, RequestError, Retry, TotalTimeoutError,
-    make_request,
+    make_request, make_request_cffi,
 )
 from esuls.request_cli import _client
 from esuls.request_cli._state import _req_loop_state
@@ -191,7 +191,7 @@ def test_a_client_that_cannot_be_made(arguments, error, says):
     ("http://me:secret@host:99999", ValueError),
     ("http://me:secret@host:0", ValueError),
     ("http://me:secret@host:80\n", ValueError),
-    ("http://me:sec/ret@host:80", ValueError),
+    ("http://host:80:me:secret", ValueError),
     ("http://[me:secret", ValueError),
     ("http://", ValueError),
     ("ftp://me:secret@host:80", ValueError),
@@ -208,8 +208,8 @@ def test_a_proxy_that_cannot_be_one(kind, proxy, error):
 
 @pytest.mark.parametrize("kind, schemes", [
     ("httpx", "http https socks5 socks5h"),
-    ("cffi", "http https socks4 socks4a socks5 socks5h"),
-    ("playwright", "http https socks4 socks5"),
+    ("cffi", "http https socks socks4 socks4a socks5 socks5h"),
+    ("playwright", "http https socks socks4 socks5"),
 ])
 def test_the_proxies_of_each_kind(kind, schemes):
     for scheme in schemes.split():
@@ -320,6 +320,77 @@ async def test_the_cookies_are_kept_and_of_one_client(server, kind):
         assert "[user=B]" in (await other.get(server.url + "busy")).text
         await client.get(server.url + "logout")
         assert "[nothing]" in (await client.get(server.url)).text
+
+
+def who_deletes(how, where):
+    """A site that gives five cookies, two of a path each, and deletes one."""
+    def reply(request):
+        if request.target == "/login":
+            return 200, [f"Set-Cookie: {cookie}" for cookie in (
+                "gone=1; Path=/; HttpOnly", "stays=2; Path=/", "gone=3; Path=/a", "stays=4; Path=/b; Max-Age=1000")], b""
+        if request.target == "/logout":
+            deleted = f"Set-Cookie: gone=; Path=/; {how}"
+            if where == "a redirect":
+                return 302, [deleted, "Location: /"], b""
+            return 200, [deleted], b""
+        return 200, [], f"[{'; '.join(sorted(request.headers.get('cookie', '').split('; ')))}]".encode()
+    return reply
+
+
+deletions = pytest.mark.parametrize("how, where", [
+    ("Max-Age=0", "the answer"), ("Max-Age=0", "a redirect"),
+    ("Expires=Thu, 01 Jan 2015 00:00:00 GMT", "the answer"), ("Expires=Thu, 01 Jan 2015 00:00:00 GMT", "a redirect"),
+])
+
+
+@every
+@deletions
+async def test_a_cookie_that_the_site_deletes(server, kind, how, where):
+    """And only that one: not another, nor the same name on another path or host."""
+    server.reply = who_deletes(how, where)
+    elsewhere = server.url.replace("127.0.0.1", "localhost")
+    async with client_of(kind) as client:
+        await client.get(server.url + "login")
+        await client.get(elsewhere + "login")
+        assert "[gone=1; stays=2]" in (await client.get(server.url)).text
+        await client.get(server.url + "logout")
+        for _ in range(2):
+            assert "[stays=2]" in (await client.get(server.url)).text
+            assert "[gone=3; stays=2]" in (await client.get(server.url + "a")).text
+            assert "[stays=2; stays=4]" in (await client.get(server.url + "b")).text
+            assert "[gone=1; stays=2]" in (await client.get(elsewhere)).text
+
+
+@deletions
+async def test_a_kept_cookie_that_the_site_deletes(server, how, where):
+    server.reply = who_deletes(how, where)
+
+    async def ask(path):
+        return (await make_request_cffi(server.url + path, keep_cookies=True)).text
+
+    await ask("login")
+    assert await ask("") == "[gone=1; stays=2]"
+    await ask("logout")
+    assert await ask("") == "[stays=2]"
+    assert await ask("a") == "[gone=3; stays=2]"
+
+
+@every
+async def test_a_cookie_deleted_while_another_request_goes_on(server, kind):
+    """That one was sent it, and does not put it back."""
+    server.reply = who_deletes("Max-Age=0", "the answer")
+    async with client_of(kind) as client:
+        await client.get(server.url + "login")
+        server.hold = answer = asyncio.Event()
+        slow = asyncio.create_task(client.get(server.url))
+        async with asyncio.timeout(5):
+            while len(server.requests) < 2:
+                await asyncio.sleep(0.01)
+        server.hold = None
+        await client.get(server.url + "logout")
+        answer.set()
+        assert "[gone=1; stays=2]" in (await slow).text
+        assert "[stays=2]" in (await client.get(server.url)).text
 
 
 async def test_the_cookies_passed(server):
@@ -487,7 +558,7 @@ async def test_a_page_that_was_read_is_not_lost(server, kind, monkeypatch):
 async def test_closing_during_the_launch(monkeypatch):
     """At any moment of it: there is one launch, the request ends, and the
     driver that was started is stopped."""
-    monkeypatch.setattr("playwright_stealth.stealth_async", AsyncMock())
+    monkeypatch.setattr("esuls.request_cli._playwright._hide_headless", AsyncMock())
     for steps in range(30):
         launches = []
         driver = MagicMock(stop=AsyncMock())
@@ -536,7 +607,7 @@ async def test_closing_twice(server):
 def test_a_client_loads_only_what_it_uses():
     code = """
 import sys
-heavy = ("httpx", "curl_cffi", "playwright", "playwright_stealth")
+heavy = ("httpx", "curl_cffi", "playwright")
 import esuls
 assert not [m for m in heavy if m in sys.modules]
 esuls.Client("cffi"), esuls.Retry(), esuls.RequestError

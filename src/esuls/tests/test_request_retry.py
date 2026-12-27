@@ -159,7 +159,7 @@ async def _render(answers, **kwargs):
 
     browser = MagicMock(new_page=new_page)
     with (patch("esuls.request_cli._playwright._get_playwright_browser", return_value=browser),
-          patch("playwright_stealth.stealth_async", AsyncMock())):
+          patch("esuls.request_cli._playwright._hide_headless", AsyncMock())):
         response = await make_request_playwright(
             "https://example.com", wait_seconds=0, exception_sleep=0, jitter=0, **kwargs)
     for page in pages:
@@ -197,7 +197,7 @@ async def test_playwright_waits_for_the_page_behind_a_challenge():
     page.goto = goto
     browser = MagicMock(new_page=AsyncMock(return_value=page))
     with (patch("esuls.request_cli._playwright._get_playwright_browser", return_value=browser),
-          patch("playwright_stealth.stealth_async", AsyncMock())):
+          patch("esuls.request_cli._playwright._hide_headless", AsyncMock())):
         response = await make_request_playwright("https://example.com", timeout_request=5)
     assert (response.status_code, response.text) == (200, "<html>real</html>")
     browser.new_page.assert_awaited_once()

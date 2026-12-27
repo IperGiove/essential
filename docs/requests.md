@@ -12,6 +12,7 @@ response. All take `http://` and `https://` URLs.
 - [Cookies and sessions](#cookies-and-sessions)
 - [Limits](#limits)
 - [Parameters](#parameters)
+- [Upgrading from 0.34](#upgrading-from-034)
 - [Upgrading from 0.33](#upgrading-from-033)
 
 ## Which client
@@ -77,7 +78,11 @@ asyncio.run(main())
 ```
 
 With `make_request_playwright`, `text` is the HTML after the scripts have run.
-It waits up to `wait_seconds` for the network to be quiet.
+It waits up to `wait_seconds` for the network to be quiet. The page and its
+frames see the Chromium installed, with its version and system, in English
+(`en-US`); they are not told that it has no window or that a program drives it.
+A script that looks for that can still find out: from the plugins,
+`window.chrome` or WebGL, or with a popup or a worker.
 
 ```python
 import asyncio
@@ -155,7 +160,7 @@ win over those of the client.
 
 | Parameter | Default | One request | |
 |---|---|---|---|
-| `proxy` | | | URL of the proxy for every request, `http://user:password@host:port`. Percent-encode the user and the password (`urllib.parse.quote(password, safe="")`): with `"cffi"` the error for a space or an `@` left as it is shows the password. A wrong port, no host or a scheme that the kind does not have raises `ValueError` here |
+| `proxy` | | | URL of the proxy for every request, `http://user:password@host:port`. The user and the password can be written as they are: only a `%` followed by two hexadecimal digits has to be `%25`. No error shows the password written here; one in a proxy of the environment, as `HTTP_PROXY`, can be shown if that is not a valid URL. A wrong port, no host or a scheme that the kind does not have raises `ValueError` here |
 | `verify_ssl` | `True` | | `False`: no certificate check, never with secrets |
 | `http2` | `True` | | `"httpx"` only |
 | `retry` | `Retry()` | x | What is repeated, below |
@@ -344,6 +349,8 @@ ASCII.
   `close_shared_client`. `make_request` and `make_request_cffi` do not share
   them, and neither do `verify_ssl=True` and `False`.
 
+A cookie that the site deletes is no longer sent.
+
 The `cookies=` you pass:
 
 | | `make_request`, `AsyncRequest` | `make_request_cffi` |
@@ -474,7 +481,7 @@ Pass `url` first and everything else by name. **R** `make_request`,
 | `files` | | x | x | | | `{field: (filename, content, content_type)}` |
 | `add_user_agent` | `False` | x | x | | | A random browser `User-Agent`; a fixed one without `esuls[scraping]` |
 | `follow_redirects` | `True` | x | x | | | The other two always follow |
-| `proxy` | | x | x | | | Proxy URL |
+| `proxy` | | x | x | | | Proxy URL. The user and the password can be written as they are: only a `%` followed by two hexadecimal digits has to be `%25` |
 | `verify_ssl` | `True` | x | | x | | `False`: no certificate check, never with secrets. `AsyncRequest(verify_ssl=)` |
 | `http2` | `True` | x | | | | `AsyncRequest(http2=)` |
 | `keep_cookies` | `False` | x | | x | | |
@@ -527,6 +534,32 @@ async def main():
 
 asyncio.run(main())
 ```
+
+## Upgrading from 0.34
+
+| Before | Now | For the old behaviour |
+|---|---|---|
+| An error could show the password of `proxy`: in `Client("cffi")`, and in `make_request` and `AsyncRequest` for one that is not a valid URL | None does. The exceptions have the same types, with another text | |
+| Some passwords did not work as they are: with `/`, `?` or `#` anywhere, with `[` or `]` in `Client`, with a space or an `@` in `Client("cffi")` | They do. Percent-encoded, they work as before | |
+| `Client` refused a `socks://` proxy | `"cffi"` takes it as SOCKS 4, `"playwright"` as SOCKS 5 | |
+| `Client("cffi")` with an old curl_cffi sent an empty user and password to `http://@host:port` | It sends none | |
+| `Client("cffi")` and `make_request_cffi(keep_cookies=True)` could go on sending a cookie that the site had deleted | They do not | Pass it in `cookies=` |
+| `close_shared_client`, `close_domain_client` and the end of an `AsyncRequest` left open, until the end of its call, a connection through a proxy that had failed, or opened after an earlier closing | They close them all | |
+| With httpx, through a proxy whose TLS handshakes failed, calls beyond the 20 connections waited `timeout_request` for one that never came | They go on with a new client, and it does not count as an attempt | |
+| One such failure closed, at the end of the calls in progress, the good connections of that client too | Ten do | |
+
+`make_request_playwright` and `Client("playwright")`: tf-playwright-stealth is
+gone. Uninstall it if nothing else of yours uses it.
+
+| Before | Now | For the old behaviour |
+|---|---|---|
+| With Playwright 1.66, two pages in five failed with `net::ERR_INVALID_ARGUMENT`, and were repeated | They open | |
+| The site was told Chrome 92 to 99, on a system at random, and `HeadlessChrome` after a redirect | The page and its frames see the Chromium installed, also after a redirect | No option |
+| `Accept-Language` was a language at random: a page could come in any | `en-US,en` for the page and its frames | No option |
+| Scripts wrote dates and numbers (`Intl`) in the language of the system | In `en-US` | No option |
+| `Referer` was a search engine at random, `DNT` 0 or 1 | The page is asked without them | No option |
+| A frame that a script fills with `srcdoc` stayed empty | It has its content | |
+| `navigator.plugins`, `window.chrome` and the WebGL card were invented | Those of a Chromium without a window: no plugins, no `window.chrome`, SwiftShader | No option |
 
 ## Upgrading from 0.33
 

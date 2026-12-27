@@ -48,11 +48,61 @@ there, as any other. Tables without such a column were never touched by it.
 
 - [docs/db.md](https://github.com/IperGiove/essential/blob/main/docs/db.md) says how the
   database works now. Its examples are run by the tests, and others check what it says of types,
-  filters, errors, waits and files. The README keeps an example. What changed for who comes from 0.34.0, 0.32 or 0.28, and how to get the old
-  behaviour back: [Upgrading](https://github.com/IperGiove/essential/blob/main/docs/db.md#upgrading).
+  filters, errors, waits and files. The README keeps an example. What changed for who comes from
+  0.34, 0.32 or 0.28, and how to get the old behaviour back:
+  [Upgrading](https://github.com/IperGiove/essential/blob/main/docs/db.md#upgrading).
 - `execution_options={"yield_per": n}` reads the rows of `conn.execute()` little by little with a
   `select()` of SQLAlchemy only: the README said it of `text()` too, which reads them all.
 - The links of the README lead to the guides of its own version, no longer to `main`.
+
+## 0.34.1 — 2026-12-27
+
+### Fixed
+
+- `close_shared_client`, `close_domain_client` and the end of an `AsyncRequest`
+  no longer leave open, until the end of its call, a connection through a proxy
+  that had failed, or one that a call had opened after an earlier closing.
+- Calls at once, more than the 20 connections, through a proxy whose TLS
+  handshakes fail: some waited `timeout_request` for a connection that nobody
+  would give them. They go on with a new client. And one handshake that fails
+  does not cost the others their connections any more: ten do.
+- No error and no line of our log shows the password of the `proxy=` you pass.
+  `Client("cffi")` failed for a space or an `@` in it, and the error showed the
+  whole URL; that of `make_request` and `AsyncRequest` did for a proxy that
+  cannot be one, as `host:port:user:password`. Such passwords work now, with no
+  need to percent-encode them.
+- `Client(proxy=)` refused proxies that work: with `[`, `]`, `/`, `?` or `#` in
+  the password, and `socks://` with `"cffi"` and `"playwright"`. `/`, `?` and `#`
+  did not work in `make_request` and `AsyncRequest` either.
+- `Client("cffi")` and `make_request_cffi(keep_cookies=True)` kept sending a
+  cookie that the site had deleted: always with curl_cffi 0.16 or later, that a
+  new install gets, and with the others if it was in a redirect. A request in
+  progress during the deletion no longer puts it back.
+- A call of `make_request`, `AsyncRequest` and `Client()` takes a quarter less
+  CPU: `esuls[http]` installs sniffio, that httpcore looks for four times in each
+  request and nothing brought any more.
+- With Playwright 1.66 two pages in five of `make_request_playwright` and
+  `Client("playwright")` failed with `net::ERR_INVALID_ARGUMENT`, and were
+  repeated: tf-playwright-stealth sent an `Accept-Encoding` drawn at random, and
+  Chromium now refuses those with a `*`.
+- With Playwright a page and its frames see the Chromium that is installed, in
+  English. They were told a Chrome from 92 to 99, a language and a `Referer` at
+  random, and `HeadlessChrome` after a redirect; scripts wrote dates and numbers
+  in the language of the system; and frames filled with `srcdoc` stayed empty.
+
+- `esuls[pdf]` installs a pypdf before 6.20: from that one on, 7 included, the
+  report of the covered text says `[20 glyphs]` in place of the text.
+
+`esuls[scraping]` no longer installs tf-playwright-stealth.
+[Upgrading from 0.34](https://github.com/IperGiove/essential/blob/main/docs/requests.md#upgrading-from-034)
+says what a site saw before and sees now.
+
+### Tests
+
+- They run on httpx 0.29.0, curl_cffi 0.17.1 and Playwright 1.66.1, that a new
+  install gets. The minimums are the same, and the tests of the requests pass on
+  those too.
+- The CI installs Chromium, so the tests that open real pages run there too.
 
 ## 0.34.0 — 2026-12-26
 

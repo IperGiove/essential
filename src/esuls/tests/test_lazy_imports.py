@@ -36,8 +36,7 @@ def test_import_esuls_does_not_pull_the_heavy_stack():
         assert esuls.AsyncDB is not None
         assert esuls.run_parallel is not None
 
-        leaked = [m for m in ("playwright", "playwright_stealth", "curl_cffi", "pypdf",
-                              "pyhanko", "click")
+        leaked = [m for m in ("playwright", "curl_cffi", "pypdf", "pyhanko", "click")
                   if m in sys.modules]
         assert not leaked, f"import esuls eagerly pulled optional deps: {leaked}"
         print("OK")
@@ -80,6 +79,13 @@ def test_lazy_symbols_resolve_when_their_extra_is_installed():
     assert esuls.make_request_playwright is not None  # scraping
     assert esuls.read_pdf_metadata is not None        # pdf
     assert esuls.download_icon is not None            # icons
+
+
+def test_the_http_extra_installs_sniffio():
+    """We do not use it: httpcore tries to import it four times in each request,
+    and if it is not there each of them searches the whole sys.path, a quarter of
+    the time of a call. anyio does not bring it any more."""
+    import sniffio  # noqa: F401
 
 
 def test_lazy_access_caches_on_the_module():

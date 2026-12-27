@@ -63,23 +63,43 @@ async def test_over_the_cap_the_least_recently_used_is_closed(server, limits):
     assert await open_connections(server, 3) == 3
 
 
-async def test_a_call_in_progress_keeps_its_client(server, limits):
-    """The wait before a new attempt is part of the call."""
+async def test_an_attempt_in_progress_keeps_its_client(server, limits):
     limits(seconds=0, clients=1)
-    server.reply = lambda request: (503 if request.target == "/slow" and server.seen.count("PUT") == 1 else 200, [], b"")
-    slow = asyncio.create_task(make_request(server.url + "slow", method="PUT", exception_sleep=0.3, jitter=0))
+    server.hold = asyncio.Event()
+    slow = asyncio.create_task(make_request(server.url, max_attempt=1))
     async with asyncio.timeout(5):
-        while "PUT" not in server.seen:
+        while not server.requests:
             await asyncio.sleep(0.01)
+    held, server.hold = server.hold, None
     others = [await server.listen() for _ in range(3)]
     for url in others:
         await make_request(url)
         assert pooled() == [server.url, url]
+    held.set()
     assert (await slow).status_code == 200
-    # The second attempt found the connection of the first.
     assert server.accepted == 1 + len(others)
     await make_request(others[0])
     assert pooled() == [others[0]]
+
+
+@pytest.mark.parametrize("closed", [False, True])
+async def test_a_new_attempt_takes_the_client_there_is(server, limits, closed):
+    """That of the attempt before, with its connection, if it was not closed
+    meanwhile. The cookies are of the call."""
+    server.reply = lambda request: (503 if len(server.requests) == 1 else 200, ["Set-Cookie: a=1"],
+                                    request.headers.get("cookie", "").encode())
+    limits(clients=1 if closed else 100)
+    call = asyncio.create_task(make_request(server.url, exception_sleep=0.2, jitter=0))
+    async with asyncio.timeout(5):
+        while not server.requests:
+            await asyncio.sleep(0.01)
+    await asyncio.sleep(0.05)
+    other = await server.listen()
+    server.requests.append(None)
+    await make_request(other)
+    assert pooled() == ([other] if closed else [server.url, other])
+    assert (await call).text == "a=1"
+    assert server.accepted == (3 if closed else 2)
 
 
 async def test_calls_together_over_the_cap(server, limits):
@@ -144,20 +164,33 @@ async def test_a_call_that_starts_during_the_closing(server, client):
     assert await open_connections(server, 0) == 0
 
 
-@pytest.mark.parametrize("whole", [True, False])
-async def test_a_client_closed_during_a_call(server, whole):
-    """The call goes on, and what it opens after that is closed at its end."""
-    server.answers = [503, 200]
-    call = asyncio.create_task(make_request(server.url, exception_sleep=0.2, jitter=0))
-    async with asyncio.timeout(5):
-        while not server.requests:
-            await asyncio.sleep(0.01)
-    await asyncio.sleep(0.05)
-    await (close_shared_client() if whole else close_domain_client(server.url))
-    assert await open_connections(server, 0) == 0
+CLOSINGS = ["close_shared_client", "close_domain_client", "AsyncRequest"]
+
+
+@pytest.mark.parametrize("who", CLOSINGS)
+@pytest.mark.parametrize("closings", [1, 2])
+async def test_a_client_closed_during_a_call(server, who, closings):
+    """Between two attempts: the call goes on, and what it opens after that is
+    closed by the next closing or, if there is none, at its end."""
+    server.answers = [503] * closings + [200]
+    session = AsyncRequest()
+    call = asyncio.create_task(
+        (session.request if who == "AsyncRequest" else make_request)(server.url, exception_sleep=0.3, jitter=0))
+    for attempt in range(1, closings + 1):
+        async with asyncio.timeout(5):
+            while len(server.requests) < attempt:
+                await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        await {"close_shared_client": close_shared_client,
+               "close_domain_client": lambda: close_domain_client(server.url),
+               "AsyncRequest": lambda: session.__aexit__(None, None, None)}[who]()
+        assert await open_connections(server, 0) == 0
+        assert not call.done()
     assert (await call).status_code == 200
-    assert server.accepted == 2
+    assert server.accepted == closings + 1
     assert await open_connections(server, 0) == 0
+    owner = session._owner if who == "AsyncRequest" else _req_loop_state()
+    assert not owner.domain_clients and not owner.background
 
 
 async def test_a_client_that_fails_to_close_does_not_leave_the_others_open(server):

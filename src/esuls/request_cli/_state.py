@@ -31,17 +31,20 @@ class _Owner:
 
     def __init__(self, proxy: Optional[str] = None) -> None:
         self.proxy = proxy
-        self.domain_clients: dict[str, _PooledClient] = {}  # from the least recently used
+        # The httpx clients for the next attempts, from the least recently used.
+        self.domain_clients: dict[str, _PooledClient] = {}
+        self.closings = 0  # of those clients: a call can tell if there was one meanwhile
         self.cffi_sessions: dict[bool, Any] = {}            # by verify_ssl
         self.chromium: Optional[_Chromium] = None
         # The cookies kept, by client and verify_ssl: one that came over an
         # unverified connection is not sent on the others.
         self.cookies: dict[tuple[str, bool], Any] = {}
         # Of the attempts in progress, that a closing ends, with the key of the
-        # client in `domain_clients`, "" if it is not one of those.
+        # httpx client, "" if it has none.
         self.limits: dict[asyncio.Timeout, str] = {}
         self.pauses: set[asyncio.Timeout] = set()   # between two attempts: only closing for good does
-        self.background: set[asyncio.Task] = set()
+        # What has to be finished, with the key of the httpx client it closes, or "".
+        self.background: dict[asyncio.Task, str] = {}
         self.closed = False
 
     def check_open(self) -> None:
@@ -54,16 +57,31 @@ class _Owner:
             if not limit.expired():
                 limit.reschedule(asyncio.get_running_loop().time())
 
-    def in_background(self, work: Coroutine) -> asyncio.Task:
+    def retire(self, key: str) -> None:
+        """Take a client away from the attempts to come: the next one makes
+        another. It is closed when those that have it are over."""
+        self.in_background(self.domain_clients.pop(key).close(), key)
+
+    def close_domain_clients(self, prefixes: tuple[str, ...]) -> list[asyncio.Task]:
+        """End the attempts in progress with the clients whose key begins with
+        one of `prefixes`, and close these clients: the tasks that do it, also
+        for those that were taken away before."""
+        self.closings += 1
+        self.end([limit for limit, key in self.limits.items() if key.startswith(prefixes)])
+        for key in [key for key in self.domain_clients if key.startswith(prefixes)]:
+            self.retire(key)
+        return [task for task, key in self.background.items() if key.startswith(prefixes)]
+
+    def in_background(self, work: Coroutine, key: str = "") -> asyncio.Task:
         """Run what has to be finished even if the caller leaves: is cancelled,
         or out of time. It must end by itself, as `close` waits for it."""
         task = asyncio.ensure_future(work)
-        self.background.add(task)
+        self.background[task] = key
         task.add_done_callback(self._ended)
         return task
 
     def _ended(self, task: asyncio.Task) -> None:
-        self.background.discard(task)
+        del self.background[task]
         if not task.cancelled() and task.exception() is not None:
             logger.debug(f"closing failed (ignored): {task.exception()!r}")
 
@@ -72,12 +90,10 @@ class _Owner:
         here, those that wait for a free connection too: in a client that has
         been closed nobody would ever give them one."""
         self.closed = self.closed or for_good
-        closings = [pooled.client.aclose() for pooled in self.domain_clients.values()]
-        closings += [session.close() for session in self.cffi_sessions.values()]
-        self.domain_clients.clear()
+        closings = [session.close() for session in self.cffi_sessions.values()]
         self.cffi_sessions.clear()
         self.cookies = {}  # the old ones may still be in use: see `_through`
-        self.end(self.limits)
+        self.close_domain_clients(("",))  # every key begins so: all the attempts end
         if for_good:
             self.end(self.pauses)
         if self.chromium is not None:
@@ -86,6 +102,15 @@ class _Owner:
             self.in_background(closing)
         if self.background:
             await asyncio.wait(self.background)
+
+
+def _take_cookies(jar: dict[tuple, Any], sent: dict[tuple, Any], left: dict[tuple, Any]) -> None:
+    """Take to `jar` what a request did to the cookies it was `sent`, given
+    those `left` at its end: one that is not there was deleted. The others are
+    not touched: another request may have changed them in the meantime."""
+    for key in sent.keys() - left.keys():
+        jar.pop(key, None)
+    jar.update((key, cookie) for key, cookie in left.items() if sent.get(key) != cookie)
 
 
 _owner_by_loop: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _Owner]" = weakref.WeakKeyDictionary()

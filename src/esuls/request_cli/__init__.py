@@ -5,7 +5,7 @@ the `Client` that uses any of them. What they share is in `_response` (Response,
 types), `_errors`, `_retry` and `_state` (who owns the clients and the browser,
 and closes them). Import from here: the modules inside are private.
 """
-# curl_cffi, fake_useragent and playwright_stealth are the heavy, OPTIONAL
+# curl_cffi, fake_useragent and playwright are the heavy, OPTIONAL
 # transports (browser TLS impersonation / JS rendering). They are imported
 # lazily inside the functions that use them, so importing this package — and the
 # httpx-only `make_request` path — never pulls the ~170 MB scraping stack.

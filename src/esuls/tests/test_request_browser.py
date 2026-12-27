@@ -87,7 +87,7 @@ async def browsers(monkeypatch, driver):
     monkeypatch.setattr(_playwright, "_ANSWER_SECONDS", 0.05)
     monkeypatch.setattr(_playwright, "_CLOSE_SECONDS", 0.3)
     with (patch("playwright.async_api.async_playwright", lambda: MagicMock(start=AsyncMock(return_value=driver))),
-          patch("playwright_stealth.stealth_async", AsyncMock())):
+          patch("esuls.request_cli._playwright._hide_headless", AsyncMock())):
         await _playwright._get_playwright_browser(_req_loop_state())
         yield launched
         async with asyncio.timeout(5):
@@ -165,6 +165,26 @@ async def test_a_browser_that_opens_no_page_is_replaced(browsers):
     browsers[0].new_page = hang
     assert await ask() == 200
     await until(lambda: [b.closed for b in browsers] == [True, False])
+
+
+async def test_a_page_is_told_who_it_is_before_it_opens_anything(browsers):
+    """Every one, of each attempt. What it says then: test_request_headless.py."""
+    done = []
+
+    async def hide(page):
+        done.append("told")
+
+    async def opens():
+        done.append("opens")
+
+    async def fails():
+        done.append("opens")
+        raise OSError
+
+    browsers[0].loads = [fails, opens, opens]
+    with patch.object(_playwright, "_hide_headless", hide):
+        assert [await ask(), await ask()] == [200, 200]
+    assert done == ["told", "opens"] * 3
 
 
 async def test_a_launch_that_hangs_is_tried_again(browsers):

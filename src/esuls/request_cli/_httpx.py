@@ -1,12 +1,13 @@
 """The httpx client: `make_request` and `AsyncRequest`."""
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Callable, Coroutine, Iterator
-from contextlib import asynccontextmanager, contextmanager
-from dataclasses import dataclass
-from functools import lru_cache
+from collections.abc import AsyncIterator, Callable, Coroutine
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from functools import lru_cache, partial
 from http.cookiejar import Cookie, CookieJar
 from typing import TYPE_CHECKING, Union, Optional, Dict, Any, AsyncContextManager
+from urllib.parse import unquote
 import asyncio
 import copy
 import json
@@ -30,7 +31,7 @@ from ._response import (
 )
 from ._retry import _DEFAULT_TOTAL_TIMEOUT, Retry, _or_none, _with_retry
 from ._state import _Owner, _req_loop_state
-from ._url import _check_url, _extract_domain, _with_params
+from ._url import _check_url, _extract_domain, _split_proxy, _with_params
 
 if TYPE_CHECKING:
     from fake_useragent import UserAgent
@@ -50,7 +51,9 @@ _LIMITS = httpx.Limits(
     max_keepalive_connections=10,
     keepalive_expiry=_KEEPALIVE_SECONDS,
 )
-# Clients kept for the domains used last; those of the calls in progress can be more.
+# A client that has lost so many of its connections, see `_watch`, is replaced.
+_MAX_LOST_CONNECTIONS = 10
+# Clients kept for the domains used last; those of the attempts in progress can be more.
 _MAX_DOMAIN_CLIENTS = 100
 
 _FALLBACK_USER_AGENT = (
@@ -130,12 +133,25 @@ class _AsciiCookieJar(CookieJar):
             super().set_cookie(cookie)
 
 
-@dataclass
+@dataclass(eq=False)
 class _PooledClient:
-    """A client of an owner, and what tells whether it can be closed."""
+    """A client of an owner. Each attempt takes it from the pool and gives it back:
+    once it is not there any more, no attempt begins with it."""
     client: httpx.AsyncClient
-    calls: int = 0          # in progress, the waits between attempts included
-    last_used: float = 0.0
+    last_used: float = field(default_factory=time.monotonic)
+    # Those that have it, and whether they have been given a connection: one that
+    # was not has sent nothing.
+    attempts: dict[asyncio.Timeout, bool] = field(default_factory=dict)
+    given_back: asyncio.Event = field(default_factory=asyncio.Event)
+    lost: int = 0           # connections that httpcore counts and nobody can use
+
+    async def close(self) -> None:
+        """Out of the pool, when the attempts that have it are over: httpx forgets
+        a connection that is being made."""
+        while self.attempts:
+            self.given_back.clear()
+            await self.given_back.wait()
+        await self.client.aclose()
 
 
 def _with_cookies(client: httpx.AsyncClient, jar: CookieJar) -> httpx.AsyncClient:
@@ -154,16 +170,59 @@ def _client_key(domain: str, http2: bool, verify_ssl: bool) -> str:
     return f"{domain}:{'h2' if http2 else 'h1'}:{'v' if verify_ssl else 'nv'}"
 
 
-@contextmanager
-def _domain_client(
+def _httpx_proxy(proxy: Union[str, httpx.URL, httpx.Proxy, None]) -> Union[httpx.URL, httpx.Proxy, None]:
+    """A proxy URL as httpx wants it, with the credentials apart. The error for
+    one that cannot be is of the type httpx has for it, with a text of ours:
+    that of httpx repeats what is wrong, "host:80:user:password" too."""
+    if not isinstance(proxy, str):
+        return proxy
+    server, user, password = _split_proxy(proxy)
+    error: Callable[[str], Exception]
+    try:
+        made = httpx.Proxy(server, auth=(unquote(user), unquote(password)) if user or password else None)
+        f"{user}{password}".encode()  # as in `_check_proxy`
+        return made
+    except httpx.InvalidURL:
+        error = httpx.InvalidURL
+    except UnicodeEncodeError:
+        error = partial(UnicodeEncodeError, "utf-8", "?", 0, 1)
+    except ValueError:
+        error = ValueError
+    raise error("proxy must be a URL as http://host:port or http://user:password@host:port")
+
+
+def _pooled_client(owner: _Owner, key: str, http2: bool, verify_ssl: bool) -> _PooledClient:
+    """The client for the next attempt, made if there is none."""
+    pooled = owner.domain_clients.get(key)
+    if pooled is None:
+        owner.check_open()
+        pooled = owner.domain_clients[key] = _PooledClient(httpx.AsyncClient(
+            verify=(_create_secure_ssl_context() if verify_ssl
+                    else _create_insecure_ssl_context()),
+            timeout=60,
+            follow_redirects=True,
+            http2=http2,
+            limits=_LIMITS,
+            proxy=_httpx_proxy(owner.proxy),
+        ))
+    return pooled
+
+
+@asynccontextmanager
+async def _domain_client(
     owner: _Owner,
     domain: str,
     jar: CookieJar,
     http2: bool = True,
     verify_ssl: bool = True,
-) -> Iterator[httpx.AsyncClient]:
-    """The HTTP client of `owner` for a domain, for one call, with `jar` for
-    cookies. It is not closed until the call leaves the context.
+) -> AsyncIterator[tuple[httpx.AsyncClient, Callable[..., Coroutine[Any, Any, None]]]]:
+    """The HTTP client of `owner` for a domain, for one attempt, with `jar` for
+    cookies, and the `trace` to give to its request. It is not closed until the
+    attempt leaves the context.
+
+    If the client is replaced while the attempt still waits for a connection, the
+    context ends there, with no error: the attempt has sent nothing, and can be
+    made with the new one.
 
     There is one for each (domain, http2, verify_ssl), so callers that opt out
     of TLS verification get a separate client from the secure default.
@@ -172,35 +231,23 @@ def _domain_client(
     False explicitly for scraping targets with malformed certs; see
     `_create_insecure_ssl_context` for the security trade-off.
     """
-    pool = owner.domain_clients
-    key = _client_key(domain, http2, verify_ssl)
-    pooled = pool.get(key)
-    if pooled is None:
-        owner.check_open()
-        pooled = pool[key] = _PooledClient(httpx.AsyncClient(
-            verify=(_create_secure_ssl_context() if verify_ssl
-                    else _create_insecure_ssl_context()),
-            timeout=60,
-            follow_redirects=True,
-            http2=http2,
-            limits=_LIMITS,
-            proxy=owner.proxy,
-        ))
-    client = _with_cookies(pooled.client, jar)
-    pooled.calls += 1
-    _close_idle_clients(owner)
+    pool, key = owner.domain_clients, _client_key(domain, http2, verify_ssl)
+    pooled = _pooled_client(owner, key, http2, verify_ssl)
+    waiting = asyncio.timeout_at(None)
     try:
-        yield client
+        async with waiting:
+            pooled.attempts[waiting] = False
+            _close_idle_clients(owner)
+            yield _with_cookies(pooled.client, jar), _watch(owner, key, pooled, waiting)
+    except TimeoutError:
+        if not waiting.expired():
+            raise
     finally:
-        pooled.calls -= 1
+        pooled.attempts.pop(waiting, None)
         pooled.last_used = time.monotonic()
+        pooled.given_back.set()
         if pool.get(key) is pooled:
             pool[key] = pool.pop(key)  # last: the pool goes by last use
-        elif not pooled.calls:
-            # Taken out and closed during the call: an attempt made after that
-            # has opened a connection again, and nobody else would close it.
-            # Not `pooled.client`: httpx does nothing the second time.
-            owner.in_background(client.aclose())
 
 
 def _close_idle_clients(owner: _Owner) -> None:
@@ -211,11 +258,11 @@ def _close_idle_clients(owner: _Owner) -> None:
     domain never asked again would keep them for ever, one socket each.
     """
     pool = owner.domain_clients
-    while (key := next((k for k, p in pool.items() if not p.calls), None)) is not None:
+    while (key := next((k for k, p in pool.items() if not p.attempts), None)) is not None:
         if (len(pool) <= _MAX_DOMAIN_CLIENTS
                 and time.monotonic() - pool[key].last_used < _KEEPALIVE_SECONDS):
             break
-        owner.in_background(pool.pop(key).client.aclose())
+        owner.retire(key)
 
 
 @asynccontextmanager
@@ -239,39 +286,43 @@ async def close_domain_client(url: str, http2: Optional[bool] = None) -> None:
     Closes every cached variant (verify on/off) for the requested protocol(s);
     if http2 is None, both h1 and h2 variants are closed. The cookies kept with
     `keep_cookies=True` stay until `close_shared_client`. An attempt in progress
-    ends as it does there: httpx would forget a connection that is being made.
+    ends as it does there.
     """
-    owner = _req_loop_state()
-    pool = owner.domain_clients
     protocols = ("h1", "h2") if http2 is None else ("h2" if http2 else "h1",)
     prefixes = tuple(f"{_extract_domain(url)}:{protocol}:" for protocol in protocols)
-    owner.end([limit for limit, key in owner.limits.items() if key.startswith(prefixes)])
-    closings = [owner.in_background(pool.pop(key).client.aclose()) for key in list(pool) if key.startswith(prefixes)]
-    if closings:
+    if closings := _req_loop_state().close_domain_clients(prefixes):
         await asyncio.wait(closings)
 
 
-def _when_tls_fails(pool: Dict[str, _PooledClient], key: str) -> Callable[..., Coroutine[Any, Any, None]]:
-    """The `trace` that httpcore calls at each step, for a call that uses the
-    client `key`. It does what httpcore, up to 1.0.9, the last, does not when the
-    TLS handshake fails:
+def _watch(
+    owner: _Owner, key: str, pooled: _PooledClient, waiting: asyncio.Timeout,
+) -> Callable[..., Coroutine[Any, Any, None]]:
+    """The `trace` that httpcore calls at each step of an attempt with `pooled`,
+    the client `key`, from when it is given a connection. It does what httpcore,
+    up to 1.0.9, the last, does not when the TLS handshake fails:
 
     - it closes the connection, that a cancellation leaves open;
-    - through a proxy, the connection keeps its place in the client for ever, and
-      after 20 no call would have one: the client is taken out of `pool`. The
-      calls that are using it go on, and the last one closes it.
+    - through a proxy, the connection keeps its place in the client for ever, one
+      of 20. When half are lost the client is replaced, and the attempts that
+      still wait for a connection go to the new one.
     """
-    pooled = pool.get(key)
     connection: Any = None
 
     async def trace(event: str, info: Dict[str, Any]) -> None:
         nonlocal connection
+        if pooled.attempts.get(waiting) is False:
+            pooled.attempts[waiting] = True
+            waiting.reschedule(None)  # if it was about to go to another client, it does not
         layer, _, step = event.partition(".")
         if step == "connect_tcp.complete":
             connection = info["return_value"]
         elif step == "start_tls.failed":
-            if layer != "connection" and pool.get(key) is pooled:
-                pool.pop(key, None)
+            pooled.lost += layer != "connection"
+            if pooled.lost >= _MAX_LOST_CONNECTIONS and owner.domain_clients.get(key) is pooled:
+                owner.retire(key)
+                for attempt, connected in pooled.attempts.items():
+                    if not connected:
+                        attempt.reschedule(asyncio.get_running_loop().time())
             await connection.aclose()
 
     return trace
@@ -371,11 +422,19 @@ async def _request_httpx(
     if domain is None:
         domain = _extract_domain(url)
     key = _client_key(domain, http2, verify_ssl)
-    with _domain_client(owner, domain, jar, http2, verify_ssl) as client:
-        request_kwargs["extensions"] = {"trace": _when_tls_fails(owner.domain_clients, key)}
+    _pooled_client(owner, key, http2, verify_ssl)  # now: a proxy that cannot be one is not a failed attempt
+
+    async def send() -> Response:
+        while True:  # again if the client was replaced before it had sent anything
+            async with _domain_client(owner, domain, jar, http2, verify_ssl) as (client, trace):
+                return await _stream_with_body_cap(
+                    client, method, url, params, {**request_kwargs, "extensions": {"trace": trace}}, max_body_bytes)
+
+    closings = owner.closings
+    try:
         return await _with_retry(
             owner,
-            lambda: _stream_with_body_cap(client, method, url, params, request_kwargs, max_body_bytes),
+            send,
             method=method,
             url=url,
             errors=(httpx.HTTPError, OSError, *_PERMANENT_ERRORS),
@@ -384,6 +443,11 @@ async def _request_httpx(
             total_timeout=total_timeout,
             client=key,
         )
+    finally:
+        # The closing may have been the last: what this call opened after it
+        # would stay open.
+        if owner.closings != closings and key in owner.domain_clients and not owner.domain_clients[key].attempts:
+            owner.retire(key)
 
 
 async def _response_or_none(

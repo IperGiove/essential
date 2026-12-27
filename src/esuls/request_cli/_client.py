@@ -17,8 +17,8 @@ _DEFAULT_RETRY = Retry()
 _REQUESTS = {"httpx": _request_httpx, "cffi": _request_cffi, "playwright": _request_playwright}
 _PROXY_SCHEMES = {
     "httpx": ("http", "https", "socks5", "socks5h"),
-    "cffi": ("http", "https", "socks4", "socks4a", "socks5", "socks5h"),
-    "playwright": ("http", "https", "socks4", "socks5"),
+    "cffi": ("http", "https", "socks", "socks4", "socks4a", "socks5", "socks5h"),
+    "playwright": ("http", "https", "socks", "socks4", "socks5"),
 }
 
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from typing import Union, Optional, Dict, Any
+from urllib.parse import unquote_to_bytes
 import json
 from loguru import logger
 
@@ -16,8 +17,8 @@ from ._response import (
     _missing,
 )
 from ._retry import _DEFAULT_TOTAL_TIMEOUT, Retry, _or_none, _with_retry
-from ._state import _Owner, _req_loop_state
-from ._url import _check_url, _with_params
+from ._state import _Owner, _req_loop_state, _take_cookies
+from ._url import _check_url, _split_proxy, _with_params
 
 
 def _get_session_cffi(owner: _Owner, verify_ssl: bool) -> Any:
@@ -43,15 +44,22 @@ def _get_session_cffi(owner: _Owner, verify_ssl: bool) -> Any:
                 except Exception as e:
                     raise exceptions.RequestException(f"answer that cannot be read: {e!r}") from e
 
+        # Or a redirect could go on by FTP.
+        options: Dict[CurlOpt, Union[str, bytes]] = {CurlOpt.PROTOCOLS_STR: "http,https"}
+        proxy = None
+        if owner.proxy:
+            proxy, user, password = _split_proxy(owner.proxy)
+            if user or password:
+                options[CurlOpt.PROXYUSERNAME] = unquote_to_bytes(user)
+                options[CurlOpt.PROXYPASSWORD] = unquote_to_bytes(password)
         owner.cffi_sessions[verify_ssl] = Session(
             impersonate="chrome",
             timeout=30,
             verify=verify_ssl,
             discard_cookies=True,
             curl_infos=[CurlInfo.COOKIELIST],
-            # Or a redirect could go on by FTP.
-            curl_options={CurlOpt.PROTOCOLS_STR: "http,https"},
-            proxy=owner.proxy,
+            curl_options=options,
+            proxy=proxy,
         )
     return owner.cffi_sessions[verify_ssl]
 
@@ -83,31 +91,37 @@ async def _request_cffi(
         from curl_cffi.requests.cookies import Cookies, CurlMorsel
     except ImportError:
         raise _missing("curl_cffi", "scraping")
-    jar = Cookies()
-    if keep_cookies:
-        jar = owner.cookies.setdefault(("cffi", verify_ssl), jar)
+    # The cookies kept, by name, domain and path, as curl lists them.
+    jar: Dict[tuple, CurlMorsel] = owner.cookies.setdefault(("cffi", verify_ssl), {}) if keep_cookies else {}
 
     async def send() -> Response:
         # At each attempt: the one before may have been closed in the meantime.
         session = _get_session_cffi(owner, verify_ssl)
-        sent = Cookies(jar)
-        sent.update(cookies)
+        sent = dict(jar)
+        given = Cookies()
+        given.update_cookies_from_curl(list(sent.values()))
+        given.update(cookies)
         cffi_resp = await session.request(
             method=method,
             url=_with_params(url, params),
             headers=headers,
-            cookies=sent,
+            cookies=given,
             json=json_data,
             data=data,
             timeout=timeout_request,
         )
         if not cffi_resp.status_code:
             raise exceptions.SessionClosed("Session closed during the request.")
+        left = {}
         for line in cffi_resp.infos[CurlInfo.COOKIELIST]:
             try:
-                jar.update_cookies_from_curl([CurlMorsel.from_curl_format(line)])
+                # Without the mark of HttpOnly, that curl_cffi does not give back.
+                cookie = CurlMorsel.from_curl_format(line.removeprefix(b"#HttpOnly_"))
             except UnicodeDecodeError:
                 logger.debug(f"cookie that is not utf-8, ignored - {url}")
+            else:
+                left[cookie.name, cookie.hostname, cookie.path] = cookie
+        _take_cookies(jar, sent, left)
 
         content = cffi_resp.content
         _check_size(len(content), max_body_bytes, url)
