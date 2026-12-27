@@ -679,7 +679,9 @@ asyncio.run(hits.close())
 | `close()` | The writes of the same event loop, a `transaction()` too | No limit |
 | | Those in progress of the other event loops | 30 s, then a warning: the file is still open |
 
-After the 30 s it is `OperationalError`, `database is locked`, and nothing has been written.
+After the 30 s it is `OperationalError`, `database is locked`, and nothing has been written. Only if
+your code has held the event loop past them, and the file is free when it lets it go, the writes that
+are not a `save`, a `delete` or an `update_fields` without an expression go on, late.
 `save` with `skip_errors=True` gives `False`, but at the first use of its table it raises too. The
 event loop is free meanwhile. For a shorter limit use `asyncio.timeout()`.
 
@@ -692,7 +694,7 @@ A write, a batch or a `transaction()` is in the file whole, or not at all.
 | A cancellation or `asyncio.timeout()` while the call waits for its turn | Nothing of it |
 | The same inside a `transaction()` | Nothing of the block |
 | The same while a write, or the end of a block, is being saved | **Perhaps all of it**, though the call raised `CancelledError` or `TimeoutError` |
-| The same just after: a write that ends lets the other tasks run, every 10 ms or so, and it may come then | **All of it**, though the call raised the same. Nothing if the write had failed: its error, or the `False` of `skip_errors=True`, is not told |
+| The same just after: a write that ends lets the other tasks run, every 10 ms or so, and it may come then | **All of it**, though the call raised the same. Nothing if the write had failed: its error, or the `False` of `skip_errors=True`, is not told. With `conn=` the call tells how it went, and the cancellation [comes later](#known-limits) |
 | Ctrl-C under `asyncio.run()` | It cancels the task: as above |
 | The process dies, also `kill -9` | Every write that had returned |
 | A power cut, with `synchronous="NORMAL"`, the default | The last writes may be gone, though they had returned |
@@ -929,6 +931,7 @@ either: a set or a tuple comes back as a list, a `Decimal | float` as text.
 |---|---|---|
 | A `save`, a `delete` or an `update_fields` without an expression that had to wait, and about every 10 ms any write, could be written before a `save_batch`, an `update_many`, a `transaction()` or any other write called earlier, or after one called later: on the same row the older value stayed | In the [order of the calls](#loops-threads-processes). So it waits for all those before it, and they count in [its 30 s](#how-long-a-call-can-wait) | No option |
 | A `save`, a `delete`, an `update_fields`, or an `update_many` or `delete_many` of one row, that waited for nobody and raised `CancelledError`, was not in the file: as when an `asyncio.timeout()` ends a loop of them | [It is](#what-a-cancellation-a-crash-or-a-power-cut-leaves), as a `save_batch` or a `save_each` nearly always was | No option: look, or make it one that can be repeated |
+| A loop of calls that all fail, for an object of another class, an unknown column, an empty list, or, with `conn=`, for any error, held the program to its end: no other task ran, and no `asyncio.timeout()` could end it | It [lets them run](#what-holds-the-event-loop) every 10 ms or so, as one of calls that succeed: they may change what your loop looks at, and a timeout or a cancellation may end it halfway | No option |
 
 ### From 0.34.2
 

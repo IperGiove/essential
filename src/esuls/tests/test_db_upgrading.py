@@ -9,6 +9,7 @@ on 0.28.4, and the CHECK, the UUID, the primary key and the rows a block adds on
 too.
 
 Rows proved elsewhere:
+- a loop of calls that all fail: test_db_steps.py;
 - the order of the writes, what a `save` waits for, and what is in the file of one that is
   cancelled: test_db_write_order.py;
 - `save` that raises, and `skip_errors=True`: test_db_save_errors.py;

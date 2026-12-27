@@ -6,6 +6,7 @@ import contextvars
 import random
 import sqlite3
 import threading
+import time
 from dataclasses import dataclass, field
 
 import pytest
@@ -161,6 +162,37 @@ async def test_a_cancellation_that_comes_in_the_step_of_a_write_that_failed(
     await db.close()
 
 
+@pytest.mark.parametrize("skip_errors", [False, True])
+@pytest.mark.parametrize("then", ["a write", "the end", "a wait"])
+async def test_with_conn_it_tells_how_it_went_and_is_cancelled_later(tmp_path, skip_errors, then):
+    db = await _open(tmp_path)
+    told = []
+
+    async def _work():
+        async with db.transaction() as conn:
+            await db.save(_Row("k", 2), conn=conn)
+            db_cli._yielded.t = 0.0
+            try:
+                told.append(await db.save(_Row("j", -1), conn=conn, skip_errors=skip_errors))
+            except Exception as e:
+                told.append(type(e).__name__)
+            if then == "a write":
+                await db.save(_Row("k", 3), conn=conn)
+                told.append("written")
+            elif then == "a wait":
+                await asyncio.sleep(1)
+                told.append("waited")
+        told.append("ended")
+    db_cli._yielded.t = db_cli.monotonic()
+    task = _call(_work())
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert told == [False if skip_errors else "IntegrityError"]
+    assert (await db.get_by_id("k")).n == 1
+    await db.close()
+
+
 @pytest.mark.parametrize("name", _WRITES)
 async def test_a_cancellation_that_comes_in_that_step(tmp_path, name):
     """The write is in the file, and says that it was cancelled. A block has not begun."""
@@ -267,6 +299,25 @@ async def test_a_save_waits_for_those_before_it_and_they_count_in_its_30_s(tmp_p
     go.set()
     await block
     assert (await db.get_by_id("k")).n == 1
+    await db.close()
+
+
+@pytest.mark.parametrize("name", _WRITES)
+async def test_past_its_30_s_if_the_loop_stood_still(tmp_path, monkeypatch, name):
+    """The point writes give up, the others go on: they have the file before they look at the
+    time."""
+    db = await _open(tmp_path)
+    async with _held_by_another_program(db):
+        monkeypatch.setattr(db_cli, "_WRITE_LOCK_TIMEOUT", 0.2)
+        write = _call(_WRITES[name](db, 2))
+        await asyncio.sleep(0.01)
+        time.sleep(0.25)
+    if name in _POINT:
+        with pytest.raises(Exception, match="database is locked"):
+            await write
+    else:
+        await write
+    assert (await db.get_by_id("k")).n == (1 if name in _POINT else 2)
     await db.close()
 
 
