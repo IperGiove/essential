@@ -39,7 +39,8 @@ table declared it without the alias, when a UNIQUE had the value already, or, fo
 half of the texts were in quotes.
 
 Now those rows are written first, in the same transaction: once, 2 to 6 s on 2 million rows, less than
-0.35.0 took where it did it right. If a CHECK of the table refuses the new default, it stays as it is.
+0.35.0 took where it did it right. If a CHECK on the field refuses the new
+default, that of when it was a `str` for example, the default stays as it is, and a warning says so.
 
 **A file already hit**: the values in the rows are right, only the index is not. This version makes the
 indexes of the table again when the check that follows its first use finds it, as for a `bool` with an

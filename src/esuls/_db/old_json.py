@@ -20,6 +20,7 @@ from sqlalchemy.engine import Connection, Dialect
 
 from .common import _B64_PREFIX
 from .connections import _dbapi_of
+from .tables import _checks_written
 from .threads import _own_thread_to_the_end
 from .values import _unquoted
 
@@ -276,7 +277,7 @@ def _convert_old_json(conn: Connection, wanted: dict[tuple[str, str], tuple[str,
             logger.warning(
                 f"{names}: {quoted} of {values} values are quoted text, or JSON that "
                 f"esuls up to 0.28 wrote; left as they are. If they are JSON: "
-                + "; ".join(f'UPDATE "{t}" SET "{c}" = json_extract("{c}", \'$\') WHERE '
+                + "; ".join(f'UPDATE OR ABORT "{t}" SET "{c}" = json_extract("{c}", \'$\') WHERE '
                             f"{_old_json_where(c, kind)}" for t, c, _ in group)
             )
             continue
@@ -304,9 +305,26 @@ def _convert_old_json(conn: Connection, wanted: dict[tuple[str, str], tuple[str,
         if left or same:
             logger.warning(
                 f"{names}: {left + same} values stored as JSON by esuls up to 0.28 stay so: "
-                f"{left} the type cannot read, {same} a UNIQUE index holds already"
+                f"{left} the type cannot read, {same} a UNIQUE or a CHECK of the table refuses"
             )
     return total
+
+
+def _check_that_refuses(dbapi: sqlite3.Connection, table: str, ddl: str, column: str,
+                        old: str, new: str) -> str:
+    """The CHECK of the table that takes `old` in `column` and not `new`, the other columns
+    being NULL, or "": of when the field had another type. It would refuse each new row."""
+    names = [r[1] for r in dbapi.execute(f'PRAGMA table_xinfo("{table}")')]
+
+    def _takes(check: str, value: str) -> bool:
+        if value[0] != "X":             # with the affinity of the column, for `v IN (0, 1)`
+            value = f"CAST({value} AS TEXT)"
+        row = ", ".join(f'{value if name.lower() == column.lower() else "NULL"} AS "{name}"'
+                        for name in names)
+        return dbapi.execute(
+            f'SELECT {check} IS NOT FALSE FROM (SELECT {row}) AS "{table}"').fetchone()[0]
+    return next((check for check in _checks_written(ddl)
+                 if _takes(check, old) and not _takes(check, new)), "")
 
 
 def _change_default(conn: Connection, table: str, col: Column, old: str, new: str) -> None:
@@ -330,21 +348,19 @@ def _change_default(conn: Connection, table: str, col: Column, old: str, new: st
     wanted = [(*r[:4], new, *r[5:]) if r[1].lower() == column.lower() else r for r in _columns()]
     dbapi.execute("SAVEPOINT esuls_default")
     try:
+        if check := _check_that_refuses(dbapi, table, ddl, column, old, new):
+            raise sqlite3.IntegrityError(f"CHECK {check} refuses {new}")
+        # Each with its OR: without, the ON CONFLICT of a constraint decides, and REPLACE
+        # deletes the row that has the value already.
         with _keys_and_triggers_off(dbapi):
-            if kind == "bool":
-                # In SQL alone, nearly all of them. Not if a CHECK refuses it, of when the
-                # field was a str: it would refuse the default too, in every new row.
-                try:
-                    dbapi.execute(
-                        f'UPDATE "{table}" SET "{column}" = {new} WHERE "{column}" = {old}')
-                except sqlite3.IntegrityError as e:     # or a UNIQUE has the value already
-                    if e.sqlite_errorname == "SQLITE_CONSTRAINT_CHECK":
-                        raise
+            if kind == "bool":          # in SQL alone, nearly all of them
+                dbapi.execute(
+                    f'UPDATE OR IGNORE "{table}" SET "{column}" = {new} WHERE "{column}" = {old}')
             if kind != "str":           # whose quotes may be its own
                 _convert_old_json(conn, {(table.lower(), column.lower()): (kind, col.type)})
             # What is left, as it is.
-            left = dbapi.execute(
-                f'UPDATE "{table}" SET "{column}" = "{column}" WHERE "{column}" = {old}').rowcount
+            left = dbapi.execute(f'UPDATE OR ABORT "{table}" SET "{column}" = "{column}" '
+                                 f'WHERE "{column}" = {old}').rowcount
         if left and kind == "str" and any(
                 r[3].lower() == column.lower()
                 for r in dbapi.execute(f'PRAGMA foreign_key_list("{table}")')):

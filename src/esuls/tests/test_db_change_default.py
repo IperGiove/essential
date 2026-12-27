@@ -37,7 +37,9 @@ TYPES = {
     # The quotes may be of the text itself: the rows keep them.
     "str": (NewType("Code", str), "EUR", '"EUR"', "EUR"),
 }
-each_type = pytest.mark.parametrize("type_, value, old, now", TYPES.values(), ids=TYPES)
+# How each kind is treated: rewritten in SQL, by its type, left as it is.
+KINDS = {name: TYPES[name] for name in ("bool", "Decimal", "str")}
+each_kind = pytest.mark.parametrize("type_, value, old, now", KINDS.values(), ids=KINDS)
 
 
 @pytest.fixture
@@ -123,10 +125,13 @@ USES = {
 }
 
 
-@each_type
-@pytest.mark.parametrize("listed", [False, True])
-@pytest.mark.parametrize("use", USES.values(), ids=USES)
-async def test_a_row_older_than_the_column(path, type_, value, old, now, use, listed):
+@pytest.mark.parametrize("name, use, listed", [
+    *((name, use, False) for use in USES for name in KINDS),
+    *((name, "an index", False) for name in TYPES if name not in KINDS),
+    *((name, "an index", True) for name in KINDS)])
+async def test_a_row_older_than_the_column(path, name, use, listed):
+    type_, value, old, now = TYPES[name]
+    use = USES[use]
     _added(path, old, "INSERT INTO t (id, k, v) VALUES ('null', '', NULL)",
            *(sql.format(old=old) for sql in use), listed=listed)
     older = _run(path, "SELECT count(*) FROM t")[0][0] - 1
@@ -154,7 +159,7 @@ async def test_a_row_older_than_the_column(path, type_, value, old, now, use, li
     _is_sound(path)
 
 
-@each_type
+@each_kind
 async def test_a_value_that_a_unique_holds_already(path, said, type_, value, old, now):
     """The row stays as it is, and so does what it reads: it had changed under the index, to
     the same as another."""
@@ -170,21 +175,83 @@ async def test_a_value_that_a_unique_holds_already(path, said, type_, value, old
         (5 if type(value) is str else 1,)]
 
 
-@pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 53), reason="SQLite adds no CHECK to a table")
-async def test_a_check_that_refuses_the_new_default(path, said):
-    """The CHECK of when the field was a `str`: a class without the field writes the default, and
+@pytest.mark.parametrize("clause", ["REPLACE", "IGNORE", "FAIL", "ROLLBACK"])
+async def test_the_conflict_clause_of_a_table_takes_no_row(path, clause):
+    """An UPDATE without an OR follows it: REPLACE deleted the other row, ROLLBACK undid the
+    caller's block. In all that esuls rewrites: a default, old JSON, dates not in UTC."""
+    values = {**KINDS, "datetime": (datetime, datetime(2026, 1, 1, 9, tzinfo=UTC),
+                                    "2026-01-01T10:00:00+01:00", "2026-01-01T09:00:00+00:00")}
+    rows, tables = {}, {}
+    _run(path, "CREATE TABLE _esuls_old_json (tbl TEXT, col TEXT)")
+    for name, (type_, value, old, now) in values.items():
+        for n, constraint in enumerate([
+                f"\"v\" TEXT DEFAULT '{old}', UNIQUE (k, v) ON CONFLICT {clause}",
+                f"\"v\" TEXT DEFAULT '{old}', CHECK (v <> '{now}' OR k <> 'x') ON CONFLICT {clause}",
+                f"\"v\" TEXT NOT NULL ON CONFLICT {clause} DEFAULT '{old}', UNIQUE (k, v) ON CONFLICT {clause}"]):
+            table = f"{name}_{n}"
+            rows[table] = [("a", "x", old), ("b", "y" if n == 1 else "x", str(now)), ("c", "z", old)]
+            tables[table] = _class(type_, value)
+            _run(path, f"CREATE TABLE {table} (id TEXT NOT NULL ON CONFLICT {clause} PRIMARY KEY "
+                 f"ON CONFLICT {clause}, k TEXT NOT NULL ON CONFLICT {clause}, {constraint})",
+                 *(f"INSERT INTO {table} VALUES {row}" for row in rows[table]))
+    Other = _class(int, 0)
+    async with contextlib.AsyncExitStack() as stack:
+        other = await stack.enter_async_context(AsyncDB(path, "other", Other))
+        dbs = [await stack.enter_async_context(AsyncDB(path, table, Row)) for table, Row in tables.items()]
+        async with other.transaction() as conn:
+            await other.save(Other("1"), conn=conn)
+            for db in dbs:
+                await db.count()
+        for db in dbs:
+            await db.count()
+            if db._datetimes_fixed:
+                await db._datetimes_fixed
+        assert await other.count() == 1
+    for table, before in rows.items():
+        left = _run(path, f"SELECT id, k, v FROM {table} NOT INDEXED ORDER BY id")
+        assert left[:2] == before[:2] and [row[:2] for row in left] == [row[:2] for row in before], table
+    _is_sound(path)
+
+
+async def test_the_sql_that_a_warning_suggests_takes_no_row(path, said):
+    _run(path, 'CREATE TABLE t (id TEXT NOT NULL PRIMARY KEY, k TEXT, "v" TEXT, UNIQUE (v) ON CONFLICT REPLACE)',
+         """INSERT INTO t VALUES ('a', '', '"x"'), ('b', '', 'x'), ('c', '', 'y'), ('d', '', 'z')""",
+         "CREATE TABLE _esuls_old_json (tbl TEXT, col TEXT)", "INSERT INTO _esuls_old_json VALUES ('t', 'v')")
+    async with AsyncDB(path, "t", _class(NewType("Code", str), "")) as db:
+        assert await db.count() == 4
+    sql = next(line for line in said if "If they are JSON: " in line).split("If they are JSON: ")[1]
+    with pytest.raises(sqlite3.IntegrityError):
+        _run(path, sql)
+    assert _run(path, "SELECT count(*) FROM t") == [(4,)]
+
+
+with_checks = pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 53), reason="SQLite adds no CHECK to a table")
+
+
+@with_checks
+@each_kind
+@pytest.mark.parametrize("rows", [0, 5])
+async def test_a_check_that_refuses_the_new_default(path, said, rows, type_, value, old, now):
+    """The CHECK of when the field was another: a class without the field writes the default, and
     could write no more."""
-    _added(path, "true", "CREATE INDEX i ON t (v)", "ALTER TABLE t ADD CHECK (v IN ('true', 'false'))")
-    async with AsyncDB(path, "t", _class(bool, True)) as db:
-        assert [r.v for r in await db.find()] == [True] * 5
-    assert _default(path) == "'true'" and "CHECK constraint failed" in " ".join(said)
+    _added(path, old, "CREATE INDEX i ON t (v)", f"ALTER TABLE t ADD CHECK (k <> '' AND v IN ('{old}', 'x'))",
+           *([] if rows else ["DELETE FROM t"]))
+    async with AsyncDB(path, "t", _class(type_, value)) as db:
+        assert len(await db.find()) == rows
+        if db._datetimes_fixed:
+            await db._datetimes_fixed
+    assert _default(path) == f"'{old}'"
+    said = " ".join(said)
+    assert "CHECK (k <> '' AND v IN (" in said and "UNIQUE index" not in said
     _run(path, "INSERT INTO t (id, k) VALUES ('new', 'new')")
     _is_sound(path)
 
 
-@pytest.mark.skipif(sqlite3.sqlite_version_info < (3, 53), reason="SQLite adds no CHECK to a table")
-async def test_a_check_that_takes_it(path):
-    _added(path, "true", "CREATE INDEX i ON t (v)", "ALTER TABLE t ADD CHECK (v <> '')")
+@with_checks
+@pytest.mark.parametrize("check", [
+    "v IN (0, 1, 'true')", "v IN ('0', '1', 'true')", "t.v <> ''", "k IS NOT NULL AND v <> ''", "id <> k || 1e-5"])
+async def test_a_check_that_takes_it(path, check):
+    _added(path, "true", "CREATE INDEX i ON t (v)", f"ALTER TABLE t ADD CHECK ({check})")
     async with AsyncDB(path, "t", _class(bool, True)) as db:
         assert await db.count(v=True) == 5
     assert _default(path) == "1"
