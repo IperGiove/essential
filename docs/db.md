@@ -896,9 +896,6 @@ either: a set or a tuple comes back as a list, a `Decimal | float` as text.
   up to 0.28; the log says so) is compared as a number, but for `=`, `neq`, `in` and `not_in`: they
   look at the text, and a `10` that something else wrote in a `float` is not found by `x=10`, which
   looks for `10.0`. Rebuild the column.
-- On a table with such a column, an `AsyncDB` of one class, then one of another class, then one of the
-  first again, in one program: the last does not see that the column is TEXT, and a `False` comes
-  back `True`. Make one object per table and keep it, or rebuild the column.
 - `sum` and `avg` of a `float` column with both infinities are `None`.
 - `update_many({"n_1": ...}, n=3)` raises `CompileError`: a column with the name of another
   and `_1`. Write the filter as `n__in=[3]`.
@@ -912,7 +909,15 @@ either: a set or a tuple comes back as a list, a `Decimal | float` as text.
 
 ## Upgrading
 
+### From 0.35.0
+
+| Before | Now | For the old behaviour |
+|---|---|---|
+| On a table with a `bool`, `int` or `float` in a [TEXT column](#known-limits), an `AsyncDB` of one class, then one of another, then one of the first again: the last read a `False` as `True`, and compared numbers as text, in the filters of a `delete_many` too | What the class declares, whichever class had the table before | Nothing |
+
 ### From 0.34.2
+
+Those above, and this.
 
 | Before | Now | For the old behaviour |
 |---|---|---|

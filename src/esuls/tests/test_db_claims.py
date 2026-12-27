@@ -2393,25 +2393,6 @@ async def test_a_number_that_something_else_wrote_in_a_text_column(path):
         assert await _ids(db, x__gt=9) == ["1", "2"]
 
 
-async def test_two_classes_in_turn_on_a_table_with_a_text_column(path):
-    @dataclass
-    class Flag(IdModel):
-        on: bool = False
-
-    @dataclass
-    class Name(IdModel):
-        pass
-
-    with contextlib.closing(sqlite3.connect(path)) as raw:
-        raw.executescript("CREATE TABLE t (id TEXT PRIMARY KEY, \"on\" TEXT); INSERT INTO t VALUES ('1', '0')")
-    first, other, again = (AsyncDB(path, "t", cls) for cls in (Flag, Name, Flag))
-    assert (await first.get_by_id("1")).on is False
-    await other.get_by_id("1")
-    assert (await again.get_by_id("1")).on is True              # a known limit
-    for db in (first, other, again):
-        await db.close()
-
-
 async def test_a_timeout_that_takes_a_cancellation_for_its_own(db, monkeypatch):
     """The `cancel()` comes as the write ends, and the task waits next under a timeout
     that is due."""

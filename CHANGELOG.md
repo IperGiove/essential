@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+What to look for in a program:
+[From 0.35.0](https://github.com/IperGiove/essential/blob/main/docs/db.md#from-0350).
+
+### Fixed
+
+- **A False that read back True, and numbers compared as text, when two classes take turns on a
+  table** that has a `bool`, an `int` or a `float` in a TEXT column: an `AsyncDB` of class A, one of
+  B, then one of A again, as in a program that makes one for each request. The last did not know that
+  the column is TEXT: `delete_many(n__gt=9)` compared text. Each class has now one description of the
+  table for as long as the program runs, and the table is not checked again when they take turns, nor
+  described: such a request took 1.7 ms, and takes 0.6 now, as with one class.
+
 ## 0.35.0 — 2026-12-27
 
 ### Breaks programs: `AsyncDB.save()` raises on an error

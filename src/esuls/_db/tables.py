@@ -70,27 +70,37 @@ def _literal_type(tp: Any) -> type | None:
 def _shared_table(file: _File, table_name: str, schema_class: type) -> tuple[MetaData, Table]:
     """The MetaData of the file and this schema's Table inside it.
 
-    The same class again gives the Table already there. A different one on the same
-    table, as when a dataclass has gained a column, replaces it: the newest
-    declaration says what the caller wants, and the live table is brought to it.
+    The same class again gives the same Table, for as long as the file is known: what the
+    check of the table finds is written there (`_read_numbers_from_text`), and is not looked
+    for again (`_Opened.ready`). A different one on the same table, as when a dataclass has
+    gained a column, takes its place in the MetaData: the newest declaration says what the
+    caller wants, and the live table is brought to it. Even with the same columns: `index`
+    and `unique` are in the Table's indexes.
     """
     with _db_state_guard:
-        metadata = file.metadata
-        existing = metadata.tables.get(table_name)
-        if existing is not None:
-            if file.owners.get(table_name) is schema_class:
-                return metadata, existing
-            # Even with the same columns: `index` and `unique` are in the Table's
-            # indexes, and with the old Table a new one would never be created.
-            logger.debug(
-                f"table {table_name!r} on {file.path} re-declared by "
-                f"{schema_class.__name__}; the previous declaration is replaced"
-            )
-            metadata.remove(existing)
-
-        table = _table_from_schema(metadata, table_name, schema_class)
-        file.owners[table_name] = schema_class
+        metadata, of_class = file.metadata, file.tables.setdefault(schema_class, {})
+        table = of_class.get(table_name)
+        if table is None:
+            existing = metadata.tables.get(table_name)
+            if existing is not None:
+                logger.debug(
+                    f"table {table_name!r} on {file.path} re-declared by "
+                    f"{schema_class.__name__}; the previous declaration is replaced"
+                )
+                metadata.remove(existing)
+            table = of_class[table_name] = _table_from_schema(metadata, table_name, schema_class)
+        else:
+            _hold(metadata, table)
         return metadata, table
+
+
+def _hold(metadata: MetaData, table: Table) -> None:
+    """Have the MetaData hold this Table, in place of another of the same name."""
+    current = metadata.tables.get(table.name)
+    if current is not table:
+        if current is not None:
+            metadata.remove(current)
+        metadata._add_table(table.name, table.schema, table)
 
 
 def _was_json_until_0_28(ftype: Any, sa_type: TypeEngine[Any]) -> str | None:
