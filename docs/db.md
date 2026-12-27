@@ -331,8 +331,9 @@ block sees the file as the first that read it found it, and a write raises `Oper
 `sqlalchemy.exc.InvalidRequestError`, and the block goes on with the file it was reading. Other ways
 to end it are not refused: the end of a `with conn.begin():` of yours, a
 `conn.run_sync(lambda c: c.commit())`, a `commit()` or an `executescript()` of the connection of
-`sqlite3` under it. After one of those the next `conn.execute()` raises that error: no block reads a
-newer file. To read it open another block. `conn.begin_nested()` can be used. `find` and the other
+`sqlite3` under it. After one of those the next `conn.execute()` raises that error. But if you also
+begin a transaction there, as with `executescript("BEGIN")`, nothing notices, and the block reads a
+newer file. To read one open another block. `conn.begin_nested()` can be used. `find` and the other
 methods do not use the connection: they see what was written since.
 `await conn.execute(...)` takes `text("...")` with `:name` parameters, or the
 statements of SQLAlchemy, and gives an SQLAlchemy result. The values are those in
@@ -845,8 +846,8 @@ asyncio.run(main())
 - The files in one folder have the same migrations, and one that fails on a file makes it unusable. For
   an index write `DROP INDEX IF EXISTS`, as the warning does. `DROP CONSTRAINT` has nothing like it,
   and a table that is not there cannot be rebuilt: read first
-  `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'`, and do nothing if it gives
-  no row, or one without that UNIQUE or CHECK.
+  `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users' COLLATE NOCASE`, and do
+  nothing if it gives no row, or one without that UNIQUE or CHECK.
 - There is no way back but another migration.
 - `list_migrations()` is a use of the file as the others: if it is the first it runs them, and all
   are `"applied": True`; one added later is `False` as long as it waits. To look only,
@@ -940,7 +941,7 @@ either: a set or a tuple comes back as a list, a `Decimal | float` as text.
 | On a table with a `bool`, `int` or `float` in a [TEXT column](#known-limits), an `AsyncDB` of one class, then one of another, then one of the first again: the last read a `False` as `True`, and compared numbers as text, in the filters of a `delete_many` too | What the class declares, whichever class had the table before | Nothing |
 | With `synchronous="FULL"`, what `conn.commit()` had saved in a block that then raised, or was cancelled, had no fsync until a later write: a power cut could undo it | The block ends after that fsync, a cancelled one too | No option |
 | An index, a `unique`, a `__unique_together__` or a CHECK taken out of the class stayed in the table, and nothing said so. Nor of a UNIQUE or a CHECK of a table made by hand that the class does not declare, nor, with two classes on one table, of what only the other declares | A [warning](#when-the-dataclass-changes) at the first use, and `RuntimeError` with `strict_schema=True`: **a program that has it may not start** | Declare it, in each class of the table, or drop it in a migration as the warning says; or leave `strict_schema` out |
-| A CHECK given as text with a `:word` in it, as `CHECK (tag <> ':x')`, on a table made by 0.26 to 0.30, which wrote `CHECK (tag <> 'NULL')`: the right one was added beside it, and only an info line said so | The wrong one has that warning, and `RuntimeError` with `strict_schema=True`, though the class has not changed | Rebuild the table without it; or leave `strict_schema` out |
+| A CHECK given as text with a `:word` in it, as `CHECK (tag <> ':x')` (not with a letter, a digit, a `_` or a `:` before it, nor a `:` after), on a table made by 0.26 to 0.30, which wrote `CHECK (tag <> 'NULL')`: with SQLite 3.53 or later the right one was added beside it, and only an info line said so | The wrong one has that warning, and `RuntimeError` with `strict_schema=True`, though the class has not changed | Rebuild the table without it; or leave `strict_schema` out |
 | `transaction(read_only=True)` accepted `conn.commit()`, `conn.rollback()` and a `COMMIT`, an `END` or a `ROLLBACK` in SQL, and read a newer file after them, and after a `with conn.begin():` | `sqlalchemy.exc.InvalidRequestError`: from them, and from the first `conn.execute()` after a `with conn.begin():`. [See above](#sql-of-your-own) | Take them out; to read what was written since, end the block and open another |
 
 ### From 0.34.2

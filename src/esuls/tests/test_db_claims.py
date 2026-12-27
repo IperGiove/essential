@@ -696,6 +696,12 @@ async def test_a_read_only_block_is_not_ended_early(db, end):
             assert await _count() == 1
         with pytest.raises(sa_exc.InvalidRequestError):
             await _count()
+    async with db.transaction(read_only=True) as conn:
+        assert await _count() == 1
+        await db.save(_Row("2"))
+        assert await _count() == 1
+        conn.connection.dbapi_connection.executescript("BEGIN")     # which commits first
+        assert await _count() == 2
 
 
 async def test_sql_gives_the_values_of_the_file(path):
@@ -2305,15 +2311,15 @@ async def test_a_migration_and_the_other_files_of_its_folder(tmp_path, looks):
     Checked = make_dataclass("Row", [("n", int, 0)], bases=(IdModel,),
                              namespace={"__table_constraints__": [CheckConstraint("n < 10", name="few")]})
     Row = make_dataclass("Row", [("n", int, 0)], bases=(IdModel,))
-    for name, table, cls in ("a", "users", Checked), ("b", "users", Row), ("c", "others", Row):
+    for name, table, cls in ("a", "Users", Checked), ("b", "users", Row), ("c", "others", Row):
         async with AsyncDB(tmp_path / f"{name}.db", table, cls) as db:
             await db.count()
     drop = 'await conn.execute(text("ALTER TABLE users DROP CONSTRAINT few"))'
     _migration(tmp_path, 1, drop if not looks else f"""there = (await conn.execute(text(
-        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users'"))).scalar()
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'users' COLLATE NOCASE"))).scalar()
     if there and "few" in there:
         {drop}""")
-    for name, table in ("a", "users"), ("b", "users"), ("c", "others"):
+    for name, table in ("a", "Users"), ("b", "users"), ("c", "others"):
         async with AsyncDB(tmp_path / f"{name}.db", table, Row, strict_schema=True) as db:
             for _ in range(2):
                 if looks or name == "a":

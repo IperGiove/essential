@@ -22,8 +22,9 @@ second, which with `strict_schema=True` raises. Declare it in both, or give `str
 first only.
 
 A class that has not changed gives no new line on a table made by any version from 0.4.0 on, but for
-one case: a CHECK given as text with a `:word` in it, as `CHECK (tag <> ':x')`. From 0.26.0 to 0.30.0
-the table got `CHECK (tag <> 'NULL')` in its place, which since refuses that word, and is told now.
+one case: a CHECK given as text with a `:word` in it, as `CHECK (tag <> ':x')`; not with a letter, a
+digit, a `_` or a `:` before it, nor a `:` after. From 0.26.0 to 0.30.0 the table got
+`CHECK (tag <> 'NULL')` in its place, which since refuses that word, and is told now.
 
 ### Fixed
 
