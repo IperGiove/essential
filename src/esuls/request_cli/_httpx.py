@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache, partial
 from http.cookiejar import Cookie, CookieJar
-from typing import Union, Optional, Dict, Any, AsyncContextManager
+from typing import Union, Optional, Dict, Any, AsyncContextManager, cast
 from urllib.parse import unquote
 import asyncio
 import copy
@@ -29,7 +29,8 @@ from ._response import (
 )
 from ._retry import _DEFAULT_TOTAL_TIMEOUT, Retry, _or_none, _with_retry
 from ._state import _Owner, _req_loop_state
-from ._url import _check_url, _extract_domain, _split_proxy, _with_params
+from ._turns import _seconds_apart, _Turns
+from ._url import _check_url, _extract_domain, _site, _split_proxy, _with_params
 
 # Errors that no new attempt can solve: a redirect to "ftp://" or in a loop, a
 # URL that `_check_url` lets through and httpx2 does not, a redirect to
@@ -242,12 +243,13 @@ def _close_idle_clients(owner: _Owner) -> None:
 @asynccontextmanager
 async def _through(proxy: Optional[str], owner: _Owner) -> AsyncIterator[_Owner]:
     """`owner` or, for a call with a `proxy`, one that lasts as long as the call,
-    with the same cookies."""
+    with the same cookies, and the same turns for `rate_limit`."""
     if not proxy:
         yield owner
         return
     once = _Owner(proxy)
     once.cookies = owner.cookies
+    once.turns = owner.turns
     try:
         yield once
     finally:
@@ -290,6 +292,33 @@ def _watch(
                         attempt.reschedule(asyncio.get_running_loop().time())
 
     return trace
+
+
+def _at_a_distance(
+    client: httpx2.AsyncClient, trace: Callable[..., Coroutine[Any, Any, None]], turns: _Turns, site: str, apart: float,
+) -> Callable[..., Coroutine[Any, Any, None]]:
+    """The `trace` for an attempt with a `rate_limit`: it holds the request, when it has its
+    connection, until it is `apart` seconds after the last one to the site. httpcore2 gives a
+    connection that is being made to many requests, for HTTP/2; if it is not, they all get another, and
+    together. Not a redirect, that is part of its attempt.
+
+    Not in HTTP/2, where a request already has its number when httpcore2 calls the trace: if it waited
+    there, another could take the same one.
+    """
+    requests = 0
+
+    async def begins(_: httpx2.Request) -> None:
+        nonlocal requests
+        requests += 1
+
+    async def at_a_distance(event: str, info: Dict[str, Any]) -> None:
+        await trace(event, info)
+        if (event == "http11.send_request_headers.started" and requests == 1
+                and info["request"].method != b"CONNECT"):  # it asks a proxy for the way to the site
+            await turns.write(site, apart)
+
+    client.event_hooks = {"request": [begins]}
+    return at_a_distance
 
 
 async def _stream_with_body_cap(
@@ -344,6 +373,7 @@ async def _request_httpx(
     http2: bool = True,
     max_body_bytes: Optional[int] = _DEFAULT_MAX_BODY_BYTES,
     total_timeout: Optional[float] = _DEFAULT_TOTAL_TIMEOUT,
+    rate_limit: Optional[float] = None,
 ) -> Response:
     """A request with the clients of `owner`; a RequestError if there is no
     response.
@@ -357,6 +387,7 @@ async def _request_httpx(
     download the same oversize response.
     """
     _check_url(url)
+    apart = _seconds_apart(rate_limit)
     jar = _AsciiCookieJar()
     if keep_cookies:
         jar = owner.cookies.setdefault(("httpx", verify_ssl), jar)
@@ -381,6 +412,8 @@ async def _request_httpx(
     async def send() -> Response:
         while True:  # again if the client was replaced before it had sent anything
             async with _domain_client(owner, domain, jar, http2, verify_ssl) as (client, trace):
+                if apart is not None:
+                    trace = _at_a_distance(client, trace, owner.turns, _site(url), apart)
                 return await _stream_with_body_cap(
                     client, method, url, params, {**request_kwargs, "extensions": {"trace": trace}}, max_body_bytes)
 
@@ -395,6 +428,8 @@ async def _request_httpx(
             is_permanent=lambda e: isinstance(e, _PERMANENT_ERRORS),
             retry=retry,
             total_timeout=total_timeout,
+            rate_limit=rate_limit,
+            at_once=cast(int, _LIMITS.max_connections),
             client=key,
         )
     finally:
@@ -450,7 +485,8 @@ class AsyncRequest(AsyncContextManager['AsyncRequest']):
     The cookies received are kept for the next calls, as in a browser: it is
     the client for a site with a login.
 
-    Client-level config (verify_ssl, http2) is set at construction time.
+    Client-level config (verify_ssl, http2) is set at construction time, and
+    `rate_limit`: how many requests per second go to each site, at most.
     Passing `proxy` to a per-request call creates a one-shot client for
     that call; the persistent instance client is unaffected, but the cookies
     are the same.
@@ -460,12 +496,15 @@ class AsyncRequest(AsyncContextManager['AsyncRequest']):
         self,
         verify_ssl: bool = True,
         http2: bool = True,
+        rate_limit: Optional[float] = None,
     ) -> None:
         # Default: full TLS verification. Pass verify_ssl=False explicitly
         # only for scraping targets with malformed/self-signed certs —
         # MUST NOT be used on routes that carry credentials.
         self._verify_ssl = verify_ssl
         self._http2 = http2
+        _seconds_apart(rate_limit)  # a wrong one is an error here
+        self._rate_limit = rate_limit
         self._owner = _Owner()
 
     async def request(
@@ -557,6 +596,7 @@ class AsyncRequest(AsyncContextManager['AsyncRequest']):
             http2=self._http2,
             max_body_bytes=max_body_bytes,
             total_timeout=total_timeout,
+            rate_limit=self._rate_limit,
         )
 
     async def __aenter__(self) -> 'AsyncRequest':
@@ -598,6 +638,7 @@ async def make_request(
     retry_post: bool = False,
     keep_cookies: bool = False,
     total_timeout: Optional[float] = _DEFAULT_TOTAL_TIMEOUT,
+    rate_limit: Optional[float] = None,
 ) -> Optional[Response]:
     """Execute an HTTP request via a per-domain pooled client (or a one-shot
     client when `proxy` is set). Retry/backoff/skip-pattern semantics are
@@ -622,6 +663,11 @@ async def make_request(
     `exception_sleep` is how many seconds pass between attempts, doubled each
     time after a 429, or what the server asks with `Retry-After` if it is
     more; None for what it asks, or 2, 4, 8, then 10.
+
+    `rate_limit` is how many requests per second go to the site, at most, of all
+    the calls that pass it in this event loop: 50 is one every 20 ms, and 0.2 one
+    every 5 s. With it no more than 20 are in progress. The wait counts in
+    `total_timeout`.
 
     The cookies received are sent again within the call, after a redirect or a
     retry, and then forgotten: calls for different users do not mix. With
@@ -665,4 +711,5 @@ async def make_request(
         http2=http2,
         max_body_bytes=max_body_bytes,
         total_timeout=total_timeout,
+        rate_limit=rate_limit,
     )

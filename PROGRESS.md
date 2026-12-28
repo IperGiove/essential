@@ -5,7 +5,8 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
 ## In progress
 - Requests on httpx2, after 0.38.0, branch `httpx2`: behaviour under load, with the load tests of `speed-request` (a
   store, its transport for httpx is not for merging); more than 20 connections for an `AsyncRequest` on many sites; a GET
-  sent again if its connection had just been closed. Then `rate_limit`, done on its branch, to be carried over.
+  sent again if its connection had just been closed; with `rate_limit` it must keep its distance,
+  and `_at_a_distance` makes it wait if it is sent again below httpx2, in the transport.
 - Audit of `request_cli/`, `download_icon.py` and the HTTP part of `probe/`: bugs, speed (measured), Python quality
   (ruff and mypy, that CI runs on the database layer only). Candidates listed in `.audit/candidates-*.md` of the main
   checkout, none reproduced yet for icon and probe; the discovery on `request_cli/` is still to do.

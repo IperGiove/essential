@@ -19,6 +19,8 @@ from ._retry import _DEFAULT_TOTAL_TIMEOUT, Retry, _or_none, _with_retry
 from ._state import _Owner, _req_loop_state, _take_cookies
 from ._url import _check_url, _split_proxy, _with_params
 
+_MAX_REQUESTS = 10  # at once, of a session
+
 
 def _get_session_cffi(owner: _Owner, verify_ssl: bool) -> Any:
     """The AsyncSession of `owner`, made the first time.
@@ -59,6 +61,7 @@ def _get_session_cffi(owner: _Owner, verify_ssl: bool) -> Any:
             curl_infos=[CurlInfo.COOKIELIST],
             curl_options=options,
             proxy=proxy,
+            max_clients=_MAX_REQUESTS,
         )
     return owner.cffi_sessions[verify_ssl]
 
@@ -79,6 +82,7 @@ async def _request_cffi(
     verify_ssl: bool = True,
     max_body_bytes: Optional[int] = _DEFAULT_MAX_BODY_BYTES,
     total_timeout: Optional[float] = _DEFAULT_TOTAL_TIMEOUT,
+    rate_limit: Optional[float] = None,
 ) -> Response:
     """A request with the session of `owner`; a RequestError if there is no response."""
     _check_url(url)
@@ -143,6 +147,8 @@ async def _request_cffi(
         is_permanent=is_permanent,
         retry=retry,
         total_timeout=total_timeout,
+        rate_limit=rate_limit,
+        at_once=_MAX_REQUESTS,
     )
 
 
@@ -166,6 +172,7 @@ async def make_request_cffi(
     retry_post: bool = False,
     keep_cookies: bool = False,
     total_timeout: Optional[float] = _DEFAULT_TOTAL_TIMEOUT,
+    rate_limit: Optional[float] = None,
 ) -> Optional[Response]:
     """HTTP client using curl_cffi for browser TLS impersonation.
 
@@ -178,6 +185,7 @@ async def make_request_cffi(
     `retry_status_codes`; POST and PATCH only with `retry_post=True`. `params`
     are added to the query of `url` in the same way too. `timeout_request` is
     for each attempt, `total_timeout` for the whole call; None for no limit.
+    `rate_limit`, requests per second to the site, is shared with `make_request`.
 
     The cookies received are forgotten at the end of the call, as in
     `make_request`. With `keep_cookies=True` they are kept, and so are those
@@ -210,4 +218,5 @@ async def make_request_cffi(
         verify_ssl=verify_ssl,
         max_body_bytes=max_body_bytes,
         total_timeout=total_timeout,
+        rate_limit=rate_limit,
     ), force_response)

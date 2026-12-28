@@ -11,6 +11,7 @@ from ._playwright import _request_playwright
 from ._response import _DEFAULT_MAX_BODY_BYTES, FileData, Headers, HttpMethod, JsonType, Response
 from ._retry import _DEFAULT_TOTAL_TIMEOUT, Retry
 from ._state import _Owner
+from ._turns import _seconds_apart
 from ._url import _check_proxy
 
 _DEFAULT_RETRY = Retry()
@@ -65,6 +66,9 @@ class Client:
     `retry` says what is repeated. `total_timeout` is how many seconds a request
     can last, waits and attempts included, None for no limit; `timeout_request`
     is for one attempt, and by default it is 60, 30 or 15 by kind.
+    `rate_limit` is how many requests per second go to each site, at most: 50 is
+    one every 20 ms, and 0.2 one every 5 s. With it no more than 20 are in progress
+    for a site, 10 with "cffi". The wait counts in `total_timeout`.
     `verify_ssl=False` accepts any certificate: never with secrets.
     """
 
@@ -79,16 +83,19 @@ class Client:
         timeout_request: Optional[float] = None,
         total_timeout: Optional[float] = _DEFAULT_TOTAL_TIMEOUT,
         max_body_bytes: Optional[int] = _DEFAULT_MAX_BODY_BYTES,
+        rate_limit: Optional[float] = None,
     ) -> None:
         if kind not in _REQUESTS:
             raise ValueError(f"kind must be one of {', '.join(_REQUESTS)}, not {kind!r}")
         if proxy is not None:
             _check_proxy(proxy, _PROXY_SCHEMES[kind])
+        _seconds_apart(rate_limit)  # a wrong one is an error here
         self.kind = kind
         self._request = _REQUESTS[kind]
         self._takes = RequestOptions.__optional_keys__ & inspect.signature(self._request).parameters.keys()
         self._options: Dict[str, Any] = {
-            "verify_ssl": verify_ssl, "retry": retry, "total_timeout": total_timeout, "max_body_bytes": max_body_bytes}
+            "verify_ssl": verify_ssl, "retry": retry, "total_timeout": total_timeout, "max_body_bytes": max_body_bytes,
+            "rate_limit": rate_limit}
         if kind == "httpx":
             self._options["http2"] = http2
         elif not http2:
@@ -100,6 +107,8 @@ class Client:
     async def request(self, url: str, method: HttpMethod = "GET", **options: Unpack[RequestOptions]) -> Response:
         """Make a request, repeated as `retry` says."""
         if wrong := options.keys() - self._takes:
+            if of_all := wrong & self._options.keys():
+                raise TypeError(f"{', '.join(sorted(of_all))}: for the constructor of the client, not for a request")
             raise TypeError(f"a client of kind {self.kind} does not take {', '.join(sorted(wrong))}")
         given: Dict[str, Any] = {**self._options, **options}
         _check_type("method", method, str)

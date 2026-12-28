@@ -10,6 +10,7 @@ import weakref
 from loguru import logger
 
 from ._errors import ClientClosedError
+from ._turns import _Turns
 
 if TYPE_CHECKING:
     from ._httpx import _PooledClient
@@ -42,7 +43,8 @@ class _Owner:
         # Of the attempts in progress, that a closing ends, with the key of the
         # httpx2 client, "" if it has none.
         self.limits: dict[asyncio.Timeout, str] = {}
-        self.pauses: set[asyncio.Timeout] = set()   # between two attempts: only closing for good does
+        self.pauses: set[asyncio.Timeout] = set()   # between two attempts, or before: only closing for good does
+        self.turns = _Turns()  # a closing does not forget when the last requests went
         # What has to be finished, with the key of the httpx2 client it closes, or "".
         self.background: dict[asyncio.Task, str] = {}
         self.closed = False
