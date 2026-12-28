@@ -5,7 +5,7 @@ import re
 from typing import Optional
 from urllib.parse import urlsplit
 
-import httpx
+import httpx2
 
 from ._http import ProbeOptions, Session
 from .report import ProbeReport
@@ -17,7 +17,7 @@ async def check_headers(
     target: str,
     options: Optional[ProbeOptions] = None,
     *,
-    client: Optional[httpx.AsyncClient] = None,
+    client: Optional[httpx2.AsyncClient] = None,
 ) -> ProbeReport:
     options = options or ProbeOptions()
     report = ProbeReport(target=target)

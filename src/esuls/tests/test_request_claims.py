@@ -7,7 +7,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
-import httpx
+import httpx2
 import pytest
 
 from esuls.request_cli import (
@@ -148,7 +148,7 @@ async def test_a_circular_json_data_raises(client, server):
 @every
 async def test_an_httpx_url_raises(client, server):
     with pytest.raises(TypeError, match="url"):
-        await client(httpx.URL(server.url))
+        await client(httpx2.URL(server.url))
 
 
 @pytest.mark.parametrize("client", [make_request, _async_request, make_request_cffi],

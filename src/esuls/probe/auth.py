@@ -7,7 +7,7 @@ import uuid
 from typing import Optional
 from urllib.parse import urlencode
 
-import httpx
+import httpx2
 
 from ._http import ProbeOptions, Session
 from .ratelimit import FORWARDING_HEADERS, is_loopback_host
@@ -24,7 +24,7 @@ async def check_auth(
     target: str,
     options: Optional[ProbeOptions] = None,
     *,
-    client: Optional[httpx.AsyncClient] = None,
+    client: Optional[httpx2.AsyncClient] = None,
     path: str = "/login",
     method: str = "POST",
     user_field: str = "username",

@@ -17,6 +17,7 @@ esuls-probe full    https://example.com --json -o report.json
 - [Reading a report](#reading-a-report)
 - [A full run](#a-full-run)
 - [From Python](#from-python)
+- [Upgrading from 0.37](#upgrading-from-037)
 - [Upgrading from 0.35](#upgrading-from-035)
 
 ## Before probing a host
@@ -136,7 +137,7 @@ two codings one over the other) is kept as it arrived:
 if it really is compressed, what a check looks for in that body is not found,
 while statuses and headers are read as usual. Next to `gzip` or `deflate`, a name
 that is no HTTP coding (`none`, `utf-8`, `identity`) is ignored. A `client` of your own that has already
-read the body (an event hook, a mock transport) has decoded it with httpx,
+read the body (an event hook, a mock transport) has decoded it with httpx2,
 without this bound.
 
 ## Reading a report
@@ -254,13 +255,24 @@ The functions are `check_` and the name of the command. Each takes the target,
 | `check_email` | `selectors`, `check_open_relay`, `mx_port` |
 | `check_dns` | |
 
-The HTTP checks also take `client`, an `httpx.AsyncClient` to use instead of
+The HTTP checks also take `client`, an `httpx2.AsyncClient` to use instead of
 their own. `run_full_probe` takes `checks`, `client`, the arguments of
 `check_ratelimit` with the prefix `ratelimit_` and those of `check_auth` with
 `auth_` (`ratelimit_path`, `auth_max_attempts`, `auth_user_field`, ...),
 `wordlist`, `extensions`, `recursive`, `depth`, `ports`, `banner`, `selectors`
 and `tls_port` (the `port` of `check_tls`). It does not take the `path` of
 `check_cors`, `plaintext_auth`, `check_open_relay` or `mx_port`.
+
+## Upgrading from 0.37
+
+The probe is on httpx2, that Pydantic goes on with: httpcore, which httpx is
+built on, is no longer released.
+
+| Before | Now | For the old behaviour |
+|---|---|---|
+| `client` was an `httpx.AsyncClient` | An `httpx2.AsyncClient`, that takes the same arguments | |
+| The certificates were checked against those of certifi | Against those of the system. A site that has one of your company's is no longer a failure, and `tls` already did so | `SSL_CERT_FILE` in the environment, with the path that `python -m certifi` prints |
+| Of `NO_PROXY`, `10.0.0.0/8`, `*.example.com` and `[::1]` were not understood | They are followed | Take them out of `NO_PROXY` |
 
 ## Upgrading from 0.35
 

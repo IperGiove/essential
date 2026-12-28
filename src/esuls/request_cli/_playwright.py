@@ -454,7 +454,7 @@ async def make_request_playwright(
     navigator.webdriver is false. A script that looks for a browser without a
     window still finds it, by its plugins or its WebGL.
 
-    Use when httpx/curl_cffi return empty shells from Angular SPAs or
+    Use when httpx2/curl_cffi return empty shells from Angular SPAs or
     JS-heavy sites. Same Response shape as the other clients.
 
     `wait_seconds` upper-bounds the post-DOMContentLoaded wait for

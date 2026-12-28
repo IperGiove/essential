@@ -17,7 +17,7 @@ if TYPE_CHECKING:
 
 
 class _Owner:
-    """What some calls share, all of the same event loop: httpx, curl_cffi and
+    """What some calls share, all of the same event loop: httpx2, curl_cffi and
     Playwright cannot be used from another.
 
     Closing takes everything out in one step, before anything else can run: a
@@ -31,7 +31,7 @@ class _Owner:
 
     def __init__(self, proxy: Optional[str] = None) -> None:
         self.proxy = proxy
-        # The httpx clients for the next attempts, from the least recently used.
+        # The httpx2 clients for the next attempts, from the least recently used.
         self.domain_clients: dict[str, _PooledClient] = {}
         self.closings = 0  # of those clients: a call can tell if there was one meanwhile
         self.cffi_sessions: dict[bool, Any] = {}            # by verify_ssl
@@ -40,10 +40,10 @@ class _Owner:
         # unverified connection is not sent on the others.
         self.cookies: dict[tuple[str, bool], Any] = {}
         # Of the attempts in progress, that a closing ends, with the key of the
-        # httpx client, "" if it has none.
+        # httpx2 client, "" if it has none.
         self.limits: dict[asyncio.Timeout, str] = {}
         self.pauses: set[asyncio.Timeout] = set()   # between two attempts: only closing for good does
-        # What has to be finished, with the key of the httpx client it closes, or "".
+        # What has to be finished, with the key of the httpx2 client it closes, or "".
         self.background: dict[asyncio.Task, str] = {}
         self.closed = False
 

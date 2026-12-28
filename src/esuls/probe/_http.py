@@ -2,7 +2,7 @@
 
 Probing needs raw status codes, NO redirect following, NO retries on 4xx/5xx
 and exact request headers. ``esuls.request_cli`` (AsyncRequest/make_request)
-follows redirects and retries by design, so the probe talks to ``httpx``
+follows redirects and retries by design, so the probe talks to ``httpx2``
 directly (the ``http`` extra already provides it).
 """
 from __future__ import annotations
@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 from urllib.parse import urlsplit
 
-import httpx
+import httpx2
 
 DEFAULT_USER_AGENT = "esuls-probe/1 (self-assessment)"
 # `timeout` bounds each connect and read, so a response that drips a byte at a
@@ -39,7 +39,7 @@ class ProbeOptions:
 class Resp:
     url: str
     status: int
-    headers: httpx.Headers
+    headers: httpx2.Headers
     body: bytes
     size: int                                # Content-Length if sent, else len(body)
 
@@ -52,10 +52,10 @@ class Resp:
 _CODINGS = {"gzip", "x-gzip", "deflate", "compress", "x-compress", "br", "zstd"}
 
 
-async def _read_body(r: httpx.Response, max_bytes: int) -> bytes:
+async def _read_body(r: httpx2.Response, max_bytes: int) -> bytes:
     """The first `max_bytes` of the body, inflated if it is one layer of gzip or deflate.
 
-    The server chooses Content-Encoding, and httpx would expand a whole network
+    The server chooses Content-Encoding, and httpx2 would expand a whole network
     chunk at once (64 KB of gzip can be 64 MB): anything else is kept as it arrived."""
     codings = r.headers.get_list("content-encoding", split_commas=True)
     codings = [c.strip().lower() for c in codings]
@@ -88,7 +88,7 @@ async def _read_body(r: httpx.Response, max_bytes: int) -> bytes:
             if len(body) >= max_bytes:
                 break
     except zlib.error as e:
-        raise httpx.DecodingError(str(e)) from e
+        raise httpx2.DecodingError(str(e)) from e
     return bytes(body[:max_bytes])
 
 
@@ -99,12 +99,12 @@ def normalize_target(target: str) -> str:
     return target.rstrip("/")
 
 
-def new_client(options: ProbeOptions) -> httpx.AsyncClient:
-    return httpx.AsyncClient(
+def new_client(options: ProbeOptions) -> httpx2.AsyncClient:
+    return httpx2.AsyncClient(
         follow_redirects=False,
         verify=not options.insecure,
         timeout=options.timeout,
-        limits=httpx.Limits(max_connections=max(options.concurrency, 1) * 2),
+        limits=httpx2.Limits(max_connections=max(options.concurrency, 1) * 2),
     )
 
 
@@ -112,7 +112,7 @@ class Session:
     """Counts requests, applies options, never raises on transport errors."""
 
     def __init__(self, target: str, options: Optional[ProbeOptions] = None,
-                 client: Optional[httpx.AsyncClient] = None) -> None:
+                 client: Optional[httpx2.AsyncClient] = None) -> None:
         self.target = normalize_target(target)
         self.options = options or ProbeOptions()
         self._client = client
@@ -172,7 +172,7 @@ class Session:
                 return Resp(url, r.status_code, r.headers, body, size)
         except Exception as e:  # noqa: BLE001 - probing must never abort on one URL
             self.failures += 1
-            if isinstance(e, (TimeoutError, httpx.TimeoutException)):
+            if isinstance(e, (TimeoutError, httpx2.TimeoutException)):
                 self.timeouts += 1
             if len(self.errors) < 5:
                 self.errors.append(f"{method} {url}: {type(e).__name__}: {e}")

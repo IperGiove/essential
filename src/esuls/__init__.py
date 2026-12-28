@@ -4,14 +4,14 @@ esuls - Utility library for async database operations, HTTP requests, and parall
 The public API is a LAZY facade (PEP 562): only the async helpers and the config
 loader are imported eagerly. The rest loads on first access: the DB layer, as
 SQLAlchemy is more than half of the time that ``from esuls import make_request``
-would take, and the OPTIONAL surfaces (HTTP/scraping via httpx/curl_cffi/
+would take, and the OPTIONAL surfaces (HTTP/scraping via httpx2/curl_cffi/
 playwright, PDF tooling, icon download). So ``from esuls import AsyncDB`` never
 drags in the ~170 MB scraping stack, and a consumer installs only the features it
 uses::
 
     pip install esuls              # core: DB + async utils
     pip install 'esuls[config]'    # + OmegaConf config loader
-    pip install 'esuls[http]'      # + make_request (httpx)
+    pip install 'esuls[http]'      # + make_request (httpx2)
     pip install 'esuls[scraping]'  # + curl_cffi / playwright transports
     pip install 'esuls[pdf]'       # + PDF metadata/inspection + esuls-pdf CLI
     pip install 'esuls[pdf-sign]'  # + cryptographic PDF signature validation
@@ -58,7 +58,7 @@ _LAZY = {
     "discover_migrations": ("db_cli", None),
     "utcnow":              ("db_cli", None),
     "db_cli":              ("db_cli", None),
-    # HTTP client (httpx transport)
+    # HTTP client (httpx2 transport)
     "AsyncRequest":            ("request_cli", "http"),
     "make_request":            ("request_cli", "http"),
     "Response":                ("request_cli", "http"),

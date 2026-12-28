@@ -107,7 +107,7 @@ def _make_streaming_mock_client(
     encoding: str = "utf-8",
     headers: Optional[Dict[str, str]] = None,
 ):
-    """Mock httpx.AsyncClient whose .stream(...) yields a one-chunk response.
+    """Mock httpx2.AsyncClient whose .stream(...) yields a one-chunk response.
 
     Returns (mock_client, captured) — `captured` accumulates one dict per
     call with the stream kwargs, so tests can assert the per-call payload
@@ -150,7 +150,7 @@ def _make_streaming_mock_client(
 
 
 def _make_failing_mock_client(exc: BaseException):
-    """Mock httpx.AsyncClient whose .stream(...) raises on enter."""
+    """Mock httpx2.AsyncClient whose .stream(...) raises on enter."""
     def fake_stream(method, url, **kwargs):
         class _CM:
             async def __aenter__(self):
@@ -314,7 +314,7 @@ async def test_make_request_cffi_error():
 
 
 def _make_mock_client(status_code=200, body=b"ok", text=None):
-    """Build a MagicMock httpx.AsyncClient that records stream() kwargs.
+    """Build a MagicMock httpx2.AsyncClient that records stream() kwargs.
 
     Back-compat shim over `_make_streaming_mock_client` so the existing
     AsyncRequest tests don't need to know that the transport surface is
@@ -334,7 +334,7 @@ async def test_async_request_per_call_headers_cookies():
     mock_client, captured = _make_mock_client()
 
     with patch(
-        "esuls.request_cli._httpx.httpx.AsyncClient",
+        "esuls.request_cli._httpx.httpx2.AsyncClient",
         return_value=mock_client,
     ):
         async with AsyncRequest() as req:
@@ -374,7 +374,7 @@ async def test_async_request_proxy_uses_one_shot_client():
         return one_shot_client if kwargs["proxy"] else persistent_client
 
     with patch(
-        "esuls.request_cli._httpx.httpx.AsyncClient",
+        "esuls.request_cli._httpx.httpx2.AsyncClient",
         side_effect=fake_constructor,
     ):
         req = AsyncRequest()
@@ -409,7 +409,7 @@ async def test_async_request_no_retry_status_codes():
     mock_client, _ = _make_mock_client(status_code=404, body=b"nf", text="nf")
 
     with patch(
-        "esuls.request_cli._httpx.httpx.AsyncClient",
+        "esuls.request_cli._httpx.httpx2.AsyncClient",
         return_value=mock_client,
     ):
         async with AsyncRequest() as req:
@@ -438,7 +438,7 @@ async def test_async_request_jitter_applied():
     mock_client, _ = _make_mock_client(status_code=500, body=b"err", text="err")
 
     with patch(
-        "esuls.request_cli._httpx.httpx.AsyncClient",
+        "esuls.request_cli._httpx.httpx2.AsyncClient",
         return_value=mock_client,
     ), patch(
         "esuls.request_cli._retry._apply_jitter",
@@ -462,7 +462,7 @@ async def test_async_request_jitter_applied():
 
 async def test_async_request_persistent_client_reused():
     """Across many .request() calls without proxy, the same persistent
-    httpx client is reused (the whole point of AsyncRequest)."""
+    httpx2 client is reused (the whole point of AsyncRequest)."""
     mock_client, captured = _make_mock_client()
 
     constructed = []
@@ -472,7 +472,7 @@ async def test_async_request_persistent_client_reused():
         return mock_client
 
     with patch(
-        "esuls.request_cli._httpx.httpx.AsyncClient",
+        "esuls.request_cli._httpx.httpx2.AsyncClient",
         side_effect=constructor,
     ):
         async with AsyncRequest() as req:

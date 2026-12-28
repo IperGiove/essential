@@ -4,7 +4,7 @@ from __future__ import annotations
 import uuid
 from typing import Optional
 
-import httpx
+import httpx2
 
 from ._http import ProbeOptions, Resp, Session
 from .report import ProbeReport
@@ -35,7 +35,7 @@ async def check_cors(
     target: str,
     options: Optional[ProbeOptions] = None,
     *,
-    client: Optional[httpx.AsyncClient] = None,
+    client: Optional[httpx2.AsyncClient] = None,
     path: str = "/",
 ) -> ProbeReport:
     options = options or ProbeOptions()

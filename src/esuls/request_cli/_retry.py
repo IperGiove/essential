@@ -129,7 +129,7 @@ async def _with_retry(
     - Between attempts it sleeps what `Retry` says. Every sleep is jittered.
     - It all lasts `total_timeout` seconds at most, None for no limit: an
       attempt still running is cancelled, and a wait that would end later is
-      not started. The timeouts of the clients are not enough: that of httpx is
+      not started. The timeouts of the clients are not enough: that of httpx2 is
       for each read, and a server that sends a byte at a time never ends. The
       response is then the last there was, even if an attempt after it had none.
     - If `owner`, or that client, is closed, the attempt in progress ends like one that lost its

@@ -1,4 +1,4 @@
-"""The httpx client: `make_request` and `AsyncRequest`."""
+"""The httpx2 client: `make_request` and `AsyncRequest`."""
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable, Coroutine
@@ -15,8 +15,7 @@ import json
 import ssl
 import time
 from loguru import logger
-import httpx
-import idna
+import httpx2
 
 from ._response import (
     _DEFAULT_MAX_BODY_BYTES,
@@ -33,16 +32,16 @@ from ._state import _Owner, _req_loop_state
 from ._url import _check_url, _extract_domain, _split_proxy, _with_params
 
 # Errors that no new attempt can solve: a redirect to "ftp://" or in a loop, a
-# URL that `_check_url` lets through and httpx does not, a redirect to
+# URL that `_check_url` lets through and httpx2 does not, a redirect to
 # port 99999 (the ExceptionGroup, from the library that opens the connection).
 _PERMANENT_ERRORS = (
-    httpx.UnsupportedProtocol, httpx.TooManyRedirects, httpx.InvalidURL, idna.IDNAError, ExceptionGroup,
+    httpx2.UnsupportedProtocol, httpx2.TooManyRedirects, httpx2.InvalidURL, ExceptionGroup,
 )
 
 # Seconds a connection stays open without being used, and so its client: after
 # them it has none left to use again.
 _KEEPALIVE_SECONDS = 30.0
-_LIMITS = httpx.Limits(
+_LIMITS = httpx2.Limits(
     max_connections=20,
     max_keepalive_connections=10,
     keepalive_expiry=_KEEPALIVE_SECONDS,
@@ -98,7 +97,7 @@ def _create_insecure_ssl_context() -> ssl.SSLContext:
 
 
 class _AsciiCookieJar(CookieJar):
-    """httpx raises an error when it has to send back any other cookie."""
+    """httpx2 raises an error when it has to send back any other cookie."""
 
     def set_cookie(self, cookie: Cookie) -> None:
         if f"{cookie.name}{cookie.value}".isascii():
@@ -109,16 +108,16 @@ class _AsciiCookieJar(CookieJar):
 class _PooledClient:
     """A client of an owner. Each attempt takes it from the pool and gives it back:
     once it is not there any more, no attempt begins with it."""
-    client: httpx.AsyncClient
+    client: httpx2.AsyncClient
     last_used: float = field(default_factory=time.monotonic)
     # Those that have it, and whether they have been given a connection: one that
     # was not has sent nothing.
     attempts: dict[asyncio.Timeout, bool] = field(default_factory=dict)
     given_back: asyncio.Event = field(default_factory=asyncio.Event)
-    lost: int = 0           # connections that httpcore counts and nobody can use
+    lost: int = 0           # connections that httpcore2 counts and nobody can use
 
     async def close(self) -> None:
-        """Out of the pool, when the attempts that have it are over: httpx forgets
+        """Out of the pool, when the attempts that have it are over: httpx2 forgets
         a connection that is being made."""
         while self.attempts:
             self.given_back.clear()
@@ -126,10 +125,10 @@ class _PooledClient:
         await self.client.aclose()
 
 
-def _with_cookies(client: httpx.AsyncClient, jar: CookieJar) -> httpx.AsyncClient:
+def _with_cookies(client: httpx2.AsyncClient, jar: CookieJar) -> httpx2.AsyncClient:
     """The same client, connections and proxies included, with `jar` for cookies.
 
-    httpx keeps in the client the cookies it receives, and needs to: a site can
+    httpx2 keeps in the client the cookies it receives, and needs to: a site can
     set one and redirect to the page that wants it. But the pooled client is of
     every call to that domain, and one would be sent the cookies of another.
     """
@@ -142,20 +141,20 @@ def _client_key(domain: str, http2: bool, verify_ssl: bool) -> str:
     return f"{domain}:{'h2' if http2 else 'h1'}:{'v' if verify_ssl else 'nv'}"
 
 
-def _httpx_proxy(proxy: Union[str, httpx.URL, httpx.Proxy, None]) -> Union[httpx.URL, httpx.Proxy, None]:
-    """A proxy URL as httpx wants it, with the credentials apart. The error for
-    one that cannot be is of the type httpx has for it, with a text of ours:
-    that of httpx repeats what is wrong, "host:80:user:password" too."""
+def _httpx_proxy(proxy: Union[str, httpx2.URL, httpx2.Proxy, None]) -> Union[httpx2.URL, httpx2.Proxy, None]:
+    """A proxy URL as httpx2 wants it, with the credentials apart. The error for
+    one that cannot be is of the type httpx2 has for it, with a text of ours:
+    that of httpx2 repeats what is wrong, "host:80:user:password" too."""
     if not isinstance(proxy, str):
         return proxy
     server, user, password = _split_proxy(proxy)
     error: Callable[[str], Exception]
     try:
-        made = httpx.Proxy(server, auth=(unquote(user), unquote(password)) if user or password else None)
+        made = httpx2.Proxy(server, auth=(unquote(user), unquote(password)) if user or password else None)
         f"{user}{password}".encode()  # as in `_check_proxy`
         return made
-    except httpx.InvalidURL:
-        error = httpx.InvalidURL
+    except httpx2.InvalidURL:
+        error = httpx2.InvalidURL
     except UnicodeEncodeError:
         error = partial(UnicodeEncodeError, "utf-8", "?", 0, 1)
     except ValueError:
@@ -168,7 +167,7 @@ def _pooled_client(owner: _Owner, key: str, http2: bool, verify_ssl: bool) -> _P
     pooled = owner.domain_clients.get(key)
     if pooled is None:
         owner.check_open()
-        pooled = owner.domain_clients[key] = _PooledClient(httpx.AsyncClient(
+        client = httpx2.AsyncClient(
             verify=(_create_secure_ssl_context() if verify_ssl
                     else _create_insecure_ssl_context()),
             timeout=60,
@@ -176,7 +175,10 @@ def _pooled_client(owner: _Owner, key: str, http2: bool, verify_ssl: bool) -> _P
             http2=http2,
             limits=_LIMITS,
             proxy=_httpx_proxy(owner.proxy),
-        ))
+        )
+        # The sites see the header that httpx sent: a new one is another client for them.
+        client.headers["Accept-Encoding"] = client.headers["Accept-Encoding"].replace(", zstd", "")
+        pooled = owner.domain_clients[key] = _PooledClient(client)
     return pooled
 
 
@@ -187,7 +189,7 @@ async def _domain_client(
     jar: CookieJar,
     http2: bool = True,
     verify_ssl: bool = True,
-) -> AsyncIterator[tuple[httpx.AsyncClient, Callable[..., Coroutine[Any, Any, None]]]]:
+) -> AsyncIterator[tuple[httpx2.AsyncClient, Callable[..., Coroutine[Any, Any, None]]]]:
     """The HTTP client of `owner` for a domain, for one attempt, with `jar` for
     cookies, and the `trace` to give to its request. It is not closed until the
     attempt leaves the context.
@@ -269,39 +271,29 @@ async def close_domain_client(url: str, http2: Optional[bool] = None) -> None:
 def _watch(
     owner: _Owner, key: str, pooled: _PooledClient, waiting: asyncio.Timeout,
 ) -> Callable[..., Coroutine[Any, Any, None]]:
-    """The `trace` that httpcore calls at each step of an attempt with `pooled`,
-    the client `key`, from when it is given a connection. It does what httpcore,
-    up to 1.0.9, the last, does not when the TLS handshake fails:
-
-    - it closes the connection, that a cancellation leaves open;
-    - through a proxy, the connection keeps its place in the client for ever, one
-      of 20. When half are lost the client is replaced, and the attempts that
-      still wait for a connection go to the new one.
+    """The `trace` that httpcore2 calls at each step of an attempt with `pooled`,
+    the client `key`, from when it is given a connection. In httpcore2 2.18.3,
+    through a proxy, a connection whose TLS handshake fails keeps its place in the
+    client for ever, one of 20. When half are lost the client is replaced, and the
+    attempts that still wait for a connection go to the new one.
     """
-    connection: Any = None
-
     async def trace(event: str, info: Dict[str, Any]) -> None:
-        nonlocal connection
         if pooled.attempts.get(waiting) is False:
             pooled.attempts[waiting] = True
             waiting.reschedule(None)  # if it was about to go to another client, it does not
-        layer, _, step = event.partition(".")
-        if step == "connect_tcp.complete":
-            connection = info["return_value"]
-        elif step == "start_tls.failed":
-            pooled.lost += layer != "connection"
+        if event == "proxy.start_tls.failed":
+            pooled.lost += 1
             if pooled.lost >= _MAX_LOST_CONNECTIONS and owner.domain_clients.get(key) is pooled:
                 owner.retire(key)
                 for attempt, connected in pooled.attempts.items():
                     if not connected:
                         attempt.reschedule(asyncio.get_running_loop().time())
-            await connection.aclose()
 
     return trace
 
 
 async def _stream_with_body_cap(
-    client: httpx.AsyncClient,
+    client: httpx2.AsyncClient,
     method: HttpMethod,
     url: str,
     params: Optional[Dict[str, Any]],
@@ -368,7 +360,7 @@ async def _request_httpx(
     jar = _AsciiCookieJar()
     if keep_cookies:
         jar = owner.cookies.setdefault(("httpx", verify_ssl), jar)
-    sent = httpx.Headers(headers or None)  # any mapping, or pairs: a dict would keep one of two with the same name
+    sent = httpx2.Headers(headers or None)  # any mapping, or pairs: a dict would keep one of two with the same name
     if add_user_agent:
         sent["User-Agent"] = _USER_AGENT
     request_kwargs = {
@@ -399,7 +391,7 @@ async def _request_httpx(
             send,
             method=method,
             url=url,
-            errors=(httpx.HTTPError, OSError, *_PERMANENT_ERRORS),
+            errors=(httpx2.HTTPError, OSError, *_PERMANENT_ERRORS),
             is_permanent=lambda e: isinstance(e, _PERMANENT_ERRORS),
             retry=retry,
             total_timeout=total_timeout,
@@ -450,7 +442,7 @@ async def _response_or_none(
 class AsyncRequest(AsyncContextManager['AsyncRequest']):
     """Context manager for HTTP requests with a long-lived pooled client.
 
-    Use AsyncRequest when you want one persistent httpx.AsyncClient across
+    Use AsyncRequest when you want one persistent httpx2.AsyncClient across
     many request calls (avoids the per-call client setup of make_request).
     Per-call values for headers, cookies, proxy, etc. are honoured: pass
     them to `.request()` and they apply to that call only.

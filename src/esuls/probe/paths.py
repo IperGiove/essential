@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from importlib import resources
 from typing import Iterable, Optional, Sequence
 
-import httpx
+import httpx2
 
 from ..utils import run_parallel
 from ._http import ProbeOptions, Resp, Session
@@ -94,7 +94,7 @@ async def check_paths(
     target: str,
     options: Optional[ProbeOptions] = None,
     *,
-    client: Optional[httpx.AsyncClient] = None,
+    client: Optional[httpx2.AsyncClient] = None,
     wordlist: Optional[Iterable[str]] = None,
     extensions: Sequence[str] = (),
     recursive: bool = False,

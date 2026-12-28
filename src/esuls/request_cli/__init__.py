@@ -8,7 +8,7 @@ and closes them). Import from here: the modules inside are private.
 # curl_cffi and playwright are the heavy, OPTIONAL transports
 # (browser TLS impersonation / JS rendering). They are imported
 # lazily inside the functions that use them, so importing this package — and the
-# httpx-only `make_request` path — never pulls the ~170 MB scraping stack.
+# httpx2-only `make_request` path — never pulls the ~170 MB scraping stack.
 # Install them with `pip install 'esuls[scraping]'`.
 from ._cffi import make_request_cffi
 from ._client import Client

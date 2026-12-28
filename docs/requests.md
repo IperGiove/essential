@@ -12,6 +12,7 @@ response. All take `http://` and `https://` URLs.
 - [Cookies and sessions](#cookies-and-sessions)
 - [Limits](#limits)
 - [Parameters](#parameters)
+- [Upgrading from 0.37](#upgrading-from-037)
 - [Upgrading from 0.35](#upgrading-from-035)
 - [Upgrading from 0.34](#upgrading-from-034)
 - [Upgrading from 0.33](#upgrading-from-033)
@@ -46,7 +47,7 @@ A `Response` has `status_code`, `text`, `content` (bytes), `json()`, `headers`
 (names in lowercase) and `url` (after redirects). `text` is made from `content`
 when you first read it: for an image or a PDF, read only `content`.
 
-`make_request` and `AsyncRequest` tell the site they are `python-httpx`. With
+`make_request` and `AsyncRequest` tell the site they are `python-httpx2`. With
 `add_user_agent=True` they say Chrome, which is enough for a site that reads only
 the `User-Agent`. The connection and the other headers stay those of Python: a
 site that compares them sees that it is not Chrome. Then use `make_request_cffi`,
@@ -131,7 +132,7 @@ async def main():
         try:
             await client.get("http://127.0.0.1:1/", retry=Retry(attempts=1))
         except NetworkError as error:
-            reason = error.__cause__    # the error of httpx
+            reason = error.__cause__    # the error of httpx2
     assert "ConnectError" in repr(reason)
 
 asyncio.run(main())
@@ -141,7 +142,7 @@ The first parameter is the kind, the same until the end:
 
 | `Client(...)` | Same as | Install |
 |---|---|---|
-| `"httpx"`, the default | `make_request` | `esuls[http]` |
+| `"httpx"`, the default: the library is httpx2 | `make_request` | `esuls[http]` |
 | `"cffi"` | `make_request_cffi` | `esuls[scraping]` |
 | `"playwright"` | `make_request_playwright` | `esuls[scraping]`, then `playwright install chromium` |
 
@@ -529,9 +530,9 @@ Pass `url` first and everything else by name. **R** `make_request`,
 - `make_request_cffi` may rewrite percent-encoding that is not needed (`%41`
   becomes `A`).
 
-**Secrets**: the standard `logging` of httpx, at INFO, prints the whole URL,
+**Secrets**: the standard `logging` of httpx2, at INFO, prints the whole URL,
 `params` included. Silence it with
-`logging.getLogger("httpx").setLevel(logging.WARNING)`, or send the key in a
+`logging.getLogger("httpx2").setLevel(logging.WARNING)`, or send the key in a
 header. esuls's own log lines print `url` as you wrote it, without `params`.
 
 ```python
@@ -540,7 +541,7 @@ import logging
 from esuls import make_request
 from esuls.request_cli import close_shared_client
 
-logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpx2").setLevel(logging.WARNING)
 
 async def main():
     # /echo answers with the query it received
@@ -552,6 +553,31 @@ async def main():
 
 asyncio.run(main())
 ```
+
+## Upgrading from 0.37
+
+`make_request`, `AsyncRequest` and `Client("httpx")` are on httpx2, that Pydantic
+goes on with: httpcore, which httpx is built on, is no longer released. Nothing
+changes in how they are called, and `"httpx"` stays the name of the kind.
+
+**Look first for `getLogger("httpx")`** in your program. The logger is now
+`httpx2`, and those under it `httpcore2`: where only the old one is silenced, the
+URLs are printed again, with the keys in their `params`.
+
+| Before | Now | For the old behaviour |
+|---|---|---|
+| `esuls[http]` installed httpx, httpcore, certifi and sniffio | It installs httpx2 and httpcore2 | If your program imports one of them, install it yourself |
+| `error.__cause__` of a `NetworkError` was an exception of httpx | One of httpx2, with the same name | `except httpx2.ConnectError`: those of httpx no longer catch it |
+| `User-Agent: python-httpx/0.29.0` | `python-httpx2/` and its version. The other headers and their order are the same | `headers={"User-Agent": "python-httpx/0.29.0"}` |
+| With `http2=True` the TLS handshake offered `http/1.1`, then `h2` | `h2`, then `http/1.1`, as browsers do. A site that reads fingerprints sees another one | `http2=False`: nothing changes there |
+| Of a gzip body in several parts, `content` had the first | It has them all | |
+| A gzip body cut short, or followed by something else, was returned as far as it could be read | The attempt failed, as for any body that cannot be read | `headers={"Accept-Encoding": "identity"}`: the site does not compress |
+| A zstd body, sent although nobody had asked for it, was returned compressed | It is decompressed | |
+| A page with `charset=utf-7` was read as UTF-7 | As UTF-8 | `response.content.decode("utf-7")` |
+| Of `NO_PROXY`, `10.0.0.0/8`, `*.example.com` and `[::1]` were not understood, or raised an error | They are followed: these requests do not go through the proxy any more | Take them out of `NO_PROXY` |
+| With `follow_redirects=False`, a redirect to a URL that is not valid was an error | It is the response | |
+| A name such as `xn--ls8h.example` (an emoji) failed at once | It is asked for as any other | |
+| An `https://` proxy was checked with the certificates of certifi | With those of the system, as the sites were already | `SSL_CERT_FILE`, with the path of `certifi.where()`: for the sites too |
 
 ## Upgrading from 0.35
 

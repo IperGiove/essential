@@ -103,7 +103,7 @@ async def main():
 asyncio.run(main())
 ```
 
-Which client to use (httpx, curl_cffi with a browser's TLS fingerprint, Playwright),
+Which client to use (httpx2, curl_cffi with a browser's TLS fingerprint, Playwright),
 `Client` to know why a request failed and to share a login, a proxy or a browser,
 retries, cookies, limits and all the parameters:
 [docs/requests.md](https://github.com/IperGiove/essential/blob/v0.37.0/docs/requests.md).
@@ -139,7 +139,7 @@ utils/
         ├── __init__.py
         ├── utils.py          # Parallel execution utilities
         ├── db_cli.py         # AsyncDB with dataclass schemas
-        └── request_cli/      # HTTP clients: httpx, curl_cffi, Playwright
+        └── request_cli/      # HTTP clients: httpx2, curl_cffi, Playwright
 ```
 
 ### Local Development Installation

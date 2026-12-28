@@ -5,7 +5,7 @@ import socket
 import ssl
 import threading
 
-import httpx
+import httpx2
 import pytest
 from click.testing import CliRunner
 
@@ -16,7 +16,7 @@ from esuls.probe._http import registrable_domain, split_host_port
 
 
 def client_for(handler):
-    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    return httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
 
 
 def free_port():
@@ -112,8 +112,8 @@ def _lockout_app(k, status=429, headers=None):
     def h(req):
         seen["n"] += 1
         if seen["n"] > k:
-            return httpx.Response(status, headers=headers or {})
-        return httpx.Response(200, text="invalid credentials")
+            return httpx2.Response(status, headers=headers or {})
+        return httpx2.Response(200, text="invalid credentials")
     return h, seen
 
 
@@ -130,7 +130,7 @@ async def test_auth_403_after_normal_counts_but_always_403_is_unassessable():
     h, seen = _lockout_app(3, status=403)
     rep = await check_auth("https://site.test", client=client_for(h))
     assert "#4 (403)" in rep.findings[0].title and seen["n"] == 4
-    rep = await check_auth("https://site.test", client=client_for(lambda r: httpx.Response(403)), max_attempts=5)
+    rep = await check_auth("https://site.test", client=client_for(lambda r: httpx2.Response(403)), max_attempts=5)
     assert "could not be assessed" in rep.findings[0].title
 
 
@@ -139,7 +139,7 @@ async def test_auth_lockout_message_in_body():
 
     def h(req):
         n["i"] += 1
-        return httpx.Response(200, text="Account locked, try again later" if n["i"] > 3 else "bad password")
+        return httpx2.Response(200, text="Account locked, try again later" if n["i"] > 3 else "bad password")
     rep = await check_auth("https://site.test", client=client_for(h))
     assert "attempt #4" in rep.findings[0].title and n["i"] == 4
 
@@ -149,7 +149,7 @@ async def test_auth_never_defends_is_medium_and_json_body():
 
     def h(req):
         bodies.append((req.headers["content-type"], req.content))
-        return httpx.Response(401)
+        return httpx2.Response(401)
     rep = await check_auth("https://site.test", client=client_for(h), max_attempts=7,
                            content_type="json", user_field="email")
     (f,) = rep.findings
@@ -159,7 +159,7 @@ async def test_auth_never_defends_is_medium_and_json_body():
 
 
 async def test_auth_loopback_without_xff_is_downgraded():
-    h = lambda r: httpx.Response(401)
+    h = lambda r: httpx2.Response(401)
     rep = await check_auth("http://127.0.0.1:8000", client=client_for(h), max_attempts=4)
     assert rep.findings[0].severity == "info" and "X-Forwarded-For: 203.0.113.7" in rep.findings[0].detail
     rep = await check_auth("http://127.0.0.1:8000", ProbeOptions(headers={"X-Forwarded-For": "203.0.113.7"}),
@@ -367,7 +367,7 @@ async def test_email_skip_on_ip_and_dns_failure_recorded():
 # ── wiring ────────────────────────────────────────────────────────────────
 
 async def test_full_skips_tls_on_plain_http_and_email_on_ip():
-    h = lambda r: httpx.Response(404, text="nf")
+    h = lambda r: httpx2.Response(404, text="nf")
     rep = await run_full_probe("http://127.0.0.1:%d" % free_port(), client=client_for(h), wordlist=["a"],
                                ratelimit_requests=3, ports=[free_port()], auth_max_attempts=2,
                                options=ProbeOptions(timeout=2))
@@ -402,8 +402,8 @@ def _bucket_app(limit=40):
         by_ip[ip] = by_ip.get(ip, 0) + 1
         seen.append((req.url.path, ip))
         if by_ip[ip] > limit:
-            return httpx.Response(429)
-        return httpx.Response(200, text="ok") if req.url.path in ("/", "/login") else httpx.Response(404, text="nf")
+            return httpx2.Response(429)
+        return httpx2.Response(200, text="ok") if req.url.path in ("/", "/login") else httpx2.Response(404, text="nf")
     return h, seen
 
 

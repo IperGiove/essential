@@ -4,7 +4,7 @@ from __future__ import annotations
 import uuid
 from typing import Optional
 
-import httpx
+import httpx2
 
 from ._http import ProbeOptions, Session
 from .report import ProbeReport
@@ -17,7 +17,7 @@ async def check_methods(
     target: str,
     options: Optional[ProbeOptions] = None,
     *,
-    client: Optional[httpx.AsyncClient] = None,
+    client: Optional[httpx2.AsyncClient] = None,
 ) -> ProbeReport:
     options = options or ProbeOptions()
     report = ProbeReport(target=target)

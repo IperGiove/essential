@@ -7,7 +7,7 @@ from urllib.parse import unquote_plus, urlparse, urlsplit
 import json
 import re
 
-import httpx
+import httpx2
 
 from ._errors import InvalidURLError
 
@@ -66,9 +66,9 @@ def _check_proxy(proxy: str, schemes: Collection[str]) -> None:
     try:
         proxy.encode()  # not possible with a lone surrogate, as os.environ gives for a byte that is not UTF-8
         parts = urlsplit(server)
-        httpx.URL(server)  # refuses "http://host:80\n", as in a line of a file
+        httpx2.URL(server)  # refuses "http://host:80\n", as in a line of a file
         good = parts.scheme in schemes and parts.hostname and parts.port != 0
-    except (ValueError, httpx.InvalidURL):
+    except (ValueError, httpx2.InvalidURL):
         good = False
     if not good:
         raise ValueError(f"proxy must be a URL as http://host:port, with a scheme among {', '.join(schemes)}")
@@ -88,6 +88,6 @@ def _with_params(url: str, params: Optional[Dict[str, Any]]) -> str:
     parts = urlsplit(url)
     kept = [pair for pair in parts.query.split("&")
             if pair and unquote_plus(pair.partition("=")[0]) not in given]
-    if added := str(httpx.QueryParams(given)):  # "" for an empty list
+    if added := str(httpx2.QueryParams(given)):  # "" for an empty list
         kept.append(added)
     return parts._replace(query="&".join(kept)).geturl()

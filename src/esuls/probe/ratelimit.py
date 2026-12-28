@@ -5,7 +5,7 @@ import ipaddress
 from collections import Counter
 from typing import Optional
 
-import httpx
+import httpx2
 
 from ..utils import run_parallel
 from ._http import ProbeOptions, Resp, Session, host_of
@@ -29,7 +29,7 @@ async def check_ratelimit(
     target: str,
     options: Optional[ProbeOptions] = None,
     *,
-    client: Optional[httpx.AsyncClient] = None,
+    client: Optional[httpx2.AsyncClient] = None,
     path: str = "/",
     method: str = "GET",
     data: Optional[str] = None,

@@ -191,7 +191,7 @@ async def test_a_proxy_that_answers_wrong_does_not_show_the_password(who, answer
 
 async def check_nothing_shows_it(who, proxy, caplog, url="http://site.test/"):
     """Neither the exceptions, with those they come from, nor any line of the
-    log: ours, and that of httpx and httpcore."""
+    log: ours, and that of httpx2 and httpcore2."""
     shown = []
     caplog.set_level(logging.DEBUG)
     ours = logger.add(shown.append, level="TRACE", format="{message}")

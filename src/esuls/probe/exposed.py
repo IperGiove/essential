@@ -12,7 +12,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Callable, Optional
 
-import httpx
+import httpx2
 
 from ..utils import run_parallel
 from ._http import ProbeOptions, Resp, Session
@@ -207,7 +207,7 @@ async def check_exposed(
     target: str,
     options: Optional[ProbeOptions] = None,
     *,
-    client: Optional[httpx.AsyncClient] = None,
+    client: Optional[httpx2.AsyncClient] = None,
 ) -> ProbeReport:
     options = options or ProbeOptions()
     report = ProbeReport(target=target)

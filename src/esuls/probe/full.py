@@ -5,7 +5,7 @@ import dataclasses
 import ipaddress
 from typing import Iterable, Optional, Sequence
 
-import httpx
+import httpx2
 
 from ._http import ProbeOptions, new_client, normalize_target
 from .auth import check_auth
@@ -71,7 +71,7 @@ async def run_full_probe(
     target: str,
     options: Optional[ProbeOptions] = None,
     *,
-    client: Optional[httpx.AsyncClient] = None,
+    client: Optional[httpx2.AsyncClient] = None,
     wordlist: Optional[Iterable[str]] = None,
     extensions: Sequence[str] = (),
     recursive: bool = False,
@@ -96,9 +96,9 @@ async def run_full_probe(
     """A check that raises is recorded as an error; the others still run."""
     options = options or ProbeOptions()
     report = ProbeReport(target=normalize_target(target))
-    pooled: Optional[httpx.AsyncClient] = None
+    pooled: Optional[httpx2.AsyncClient] = None
 
-    def web() -> httpx.AsyncClient:
+    def web() -> httpx2.AsyncClient:
         """The caller's client, or the shared one with no cookies of earlier checks."""
         nonlocal pooled
         if client is not None:

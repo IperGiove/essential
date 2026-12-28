@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+The requests and the probe are on httpx2, that Pydantic goes on with, in place of httpx: httpcore, which
+httpx is built on, is no longer released, and some of its faults lose calls or stop the event loop.
+What to look for in a program, first of all for `logging.getLogger("httpx")`:
+[requests](https://github.com/IperGiove/essential/blob/main/docs/requests.md#upgrading-from-037),
+[probe](https://github.com/IperGiove/essential/blob/main/docs/probe.md#upgrading-from-037).
+
+- `esuls[http]` installs `httpx2[http2]`, no longer httpx, httpcore, certifi and sniffio.
+- What a site sees changes in two things: the `User-Agent`, `python-httpx2/` and its version, and with
+  `http2=True` the order of the protocols in the TLS handshake.
+
 ## 0.37.0 — 2026-12-27
 
 What to look for in a program:

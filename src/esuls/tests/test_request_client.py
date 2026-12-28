@@ -607,11 +607,11 @@ async def test_closing_twice(server):
 def test_a_client_loads_only_what_it_uses():
     code = """
 import sys
-heavy = ("httpx", "curl_cffi", "playwright")
+heavy = ("httpx2", "curl_cffi", "playwright")
 import esuls
 assert not [m for m in heavy if m in sys.modules]
 esuls.Client("cffi"), esuls.Retry(), esuls.RequestError
-assert [m for m in heavy if m in sys.modules] == ["httpx"]
+assert [m for m in heavy if m in sys.modules] == ["httpx2"]
 """
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr

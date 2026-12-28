@@ -219,13 +219,6 @@ def test_lazy_symbols_resolve_when_their_extra_is_installed():
     assert esuls.download_icon is not None            # icons
 
 
-def test_the_http_extra_installs_sniffio():
-    """We do not use it: httpcore tries to import it four times in each request,
-    and if it is not there each of them searches the whole sys.path, a quarter of
-    the time of a call. anyio does not bring it any more."""
-    import sniffio  # noqa: F401
-
-
 def test_lazy_access_caches_on_the_module():
     # First access goes through __getattr__ and writes the value into globals();
     # the attribute must then exist as a plain module global.

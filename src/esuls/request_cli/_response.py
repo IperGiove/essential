@@ -17,7 +17,7 @@ _SUCCESS_STATUS_RANGE = range(200, 300)
 
 # Default cap on response body size. Servers (or attacker-controlled URLs
 # fed to make_request via user input) can otherwise hand us a multi-GB
-# response that httpx will load fully into memory. 100 MB covers normal
+# response that httpx2 will load fully into memory. 100 MB covers normal
 # HTML/JSON/PDF/icon payloads with headroom; callers that legitimately
 # need larger downloads pass `max_body_bytes` explicitly (None = unlimited).
 _DEFAULT_MAX_BODY_BYTES = 100 * 1024 * 1024

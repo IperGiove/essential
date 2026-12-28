@@ -9,7 +9,7 @@ from compression import zstd
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import httpx
+import httpx2
 import pytest
 
 from esuls.probe import ProbeOptions, check_auth, check_exposed, run_full_probe
@@ -361,14 +361,14 @@ async def test_exposed_reads_a_plain_file_that_claims_to_be_zstd():
     assert [f.title for f in rep.findings] == ["Exposed environment file (.env)"]
 
 
-async def test_fetch_reports_a_corrupt_body_as_httpx_does():
+async def test_fetch_reports_a_corrupt_body_as_httpx2_does():
     r, errors = await fetched("gzip", b"not gzip at all")
     assert r is None and ": DecodingError: " in errors[0]
 
 
 async def test_fetch_asks_only_for_the_codings_it_decodes():
     with serving(not_found) as (url, seen):
-        async with httpx.AsyncClient(headers={"Accept-Encoding": "br, zstd"}) as client:
+        async with httpx2.AsyncClient(headers={"Accept-Encoding": "br, zstd"}) as client:
             async with Session(url, client=client) as s:
                 await s.fetch("/")
         async with Session(url, ProbeOptions(headers={"accept-encoding": "identity"})) as s:
@@ -423,11 +423,10 @@ async def test_fetch_reuses_the_connection_after_a_chunked_gzip_body():
     assert len({conn for conn, _, _ in seen}) == 1
 
 
-async def test_fetch_reads_the_first_member_of_a_gzip_body_as_httpx_does():
-    wire = gzip.compress(b"first ") + gzip.compress(b"second")
-    r, _ = await fetched("gzip", wire)
-    assert r.body == httpx.Response(200, headers={"Content-Encoding": "gzip"},
-                                    content=iter([wire])).read() == b"first "
+async def test_fetch_reads_the_first_member_of_a_gzip_body():
+    """httpx2 reads them all: here what follows the first is not waited for, nor kept."""
+    r, _ = await fetched("gzip", gzip.compress(b"first ") + gzip.compress(b"second"))
+    assert r.body == b"first "
 
 
 @pytest.mark.parametrize("coding, pack", [

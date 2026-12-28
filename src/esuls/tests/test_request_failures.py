@@ -7,6 +7,7 @@ only by their text; without it those tests are skipped.
 import asyncio
 import gc
 import os
+import socket
 import subprocess
 import sys
 from collections.abc import Mapping
@@ -15,6 +16,7 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
+import httpx2
 import pytest
 import pytest_asyncio
 from loguru import logger
@@ -95,13 +97,18 @@ async def test_a_url_that_only_the_library_refuses(client, chromium, warnings):
 
 
 @on_httpx
-async def test_a_name_that_is_not_international(client, server, warnings):
-    """httpx finds out late, with an exception of another library; also after
-    a redirect, that is up to the server."""
-    server.reply = lambda request: (302, ["Location: http://xn--.invalid/"], b"")
-    assert await client("http://xn--.invalid/", **AGAIN) is None
-    assert await client(server.url, **AGAIN) is None
-    assert len(server.requests) == 1 and len(warnings) == 2
+async def test_a_name_that_the_rules_for_international_ones_refuse(client, server, monkeypatch):
+    """Some are in use, as those with an emoji: they are asked for as any other."""
+    real, asked = socket.getaddrinfo, []
+
+    def resolver(host, *args, **kwargs):
+        asked.append(host if isinstance(host, str) else host.decode())
+        return real("127.0.0.1", *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolver)
+    url = server.url.replace("127.0.0.1", "xn--ls8h.test")
+    assert (await client(url, **AGAIN)).status_code == 200
+    assert "xn--ls8h.test" in asked and server.requests[0].headers["host"].startswith("xn--ls8h.test:")
 
 
 @every
@@ -162,6 +169,16 @@ async def test_headers_that_are_not_a_dict(client, server, headers, sent, add_us
     await client(server.url, headers=headers, add_user_agent=add_user_agent)
     assert server.requests[0].headers["x-a"] == sent
     assert (server.requests[0].headers["user-agent"] == _USER_AGENT) is add_user_agent
+
+
+@on_httpx
+async def test_the_headers_that_a_site_sees(client, server):
+    """It can tell the clients by them. If a new httpx2 changes them, somebody has to know."""
+    await client(server.url)
+    assert list(server.requests[0].headers.items()) == [
+        ("host", server.url.removeprefix("http://").rstrip("/")), ("accept", "*/*"),
+        ("accept-encoding", "gzip, deflate"), ("connection", "keep-alive"),
+        ("user-agent", f"python-httpx2/{httpx2.__version__}")]
 
 
 @every
@@ -266,7 +283,7 @@ async def test_everything_is_closed_during_the_call(client, server, during_the_w
 
 @clients(make_request, make_request_cffi)
 async def test_a_call_that_waits_for_a_place_when_everything_is_closed(client, server):
-    """httpx makes 20 requests at a time for a domain, curl_cffi 10: the place
+    """httpx2 makes 20 requests at a time for a domain, curl_cffi 10: the place
     the others wait for is never freed in a client that has been closed."""
     server.answers = [DRIP]
     calls = [asyncio.create_task(client(server.url, max_attempt=1)) for _ in range(25)]
@@ -292,7 +309,7 @@ def open_sockets():
 async def test_a_call_that_ends_while_it_connects(client, server, tls):
     """After each step of the event loop: it ends at once, and with no help from
     the garbage collector its socket is closed. anyio lost the end of the call
-    or the socket, httpcore the socket when it was in the TLS handshake."""
+    or the socket, httpcore2 the socket when it was in the TLS handshake."""
     server.answers = [DRIP]
     url = await server.listen(tls)
     wrong = {}
@@ -325,9 +342,8 @@ async def test_a_call_that_ends_while_it_connects(client, server, tls):
 @pytest.mark.parametrize("failure", ["silent", "not tls"])
 @pytest.mark.parametrize("who", ["Client", "AsyncRequest", "make_request"])
 async def test_a_proxy_that_fails_does_not_stop_the_calls_after(server, monkeypatch, who, failure):
-    """httpcore never gives back the place, one of 20, of a tunnel whose TLS
-    handshake failed, and leaves its socket open if a cancellation ended it. A
-    call in progress on the same client gets to its end."""
+    """httpcore2 never gives back the place, one of 20, of a tunnel whose TLS
+    handshake failed. A call in progress on the same client gets to its end."""
     tunnel = Tunnel(urlsplit(await server.listen(tls=True)).port)
     proxy = await tunnel.listen()
     for name in ("NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy", "https_proxy", "HTTPS_PROXY"):
@@ -444,7 +460,7 @@ async def test_a_client_that_was_replaced_is_closed_when_its_attempts_are_over(s
     assert await soon(lambda: len(server.requests) == 2)
     tunnel.failure = "not tls"
     assert await asyncio.gather(*[ask() for _ in range(10)]) == [None] * 10
-    assert tunnel.connections == 2
+    assert await soon(lambda: tunnel.connections == 2)
     server.hold.set()
     assert [(await call).status_code for call in good] == [200, 200]
     assert await soon(lambda: tunnel.connections == 0)

@@ -83,7 +83,7 @@ async def _request_cffi(
     """A request with the session of `owner`; a RequestError if there is no response."""
     _check_url(url)
     if json_data is not None:
-        json.dumps(json_data, allow_nan=False)  # raises as httpx does: curl_cffi would send NaN
+        json.dumps(json_data, allow_nan=False)  # raises as httpx2 does: curl_cffi would send NaN
     try:
         from curl_cffi import CurlError, CurlInfo
         from curl_cffi.requests import exceptions
@@ -169,7 +169,7 @@ async def make_request_cffi(
 ) -> Optional[Response]:
     """HTTP client using curl_cffi for browser TLS impersonation.
 
-    Falls back to this when standard httpx is blocked by TLS fingerprinting
+    Falls back to this when standard httpx2 is blocked by TLS fingerprinting
     (Cloudflare, Wix, Akamai, etc.). Returns the same Response object as
     make_request for drop-in compatibility.
 
