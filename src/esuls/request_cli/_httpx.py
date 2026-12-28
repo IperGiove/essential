@@ -286,7 +286,7 @@ def _watch(
     """The `trace` that httpcore2 calls at each step of an attempt with `pooled`,
     the client `key`, from when it is given a connection. In httpcore2 2.18.3,
     through a proxy, a connection whose TLS handshake fails keeps its place in the
-    client for ever, one of 20. When half are lost the client is replaced, and the
+    client for ever. When ten are lost the client is replaced, and the
     attempts that still wait for a connection go to the new one.
     """
     async def trace(event: str, info: Dict[str, Any]) -> None:

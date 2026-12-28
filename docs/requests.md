@@ -451,10 +451,12 @@ has, for itself alone, the limits of `make_request`, `make_request_cffi` or
 
 - `make_request`: 20 connections for each domain.
 - `AsyncRequest`: 20 connections for each site, and 80 in all. If more than three
-  are open at the same time, those after the third have 20 in all: together they
-  must not open all the files that a process can have.
+  are open at the same time, those after the third have 20 in all, until they are
+  closed, also if the others are closed before: together they must not open all
+  the files that a process can have.
 - With both, a call that waits longer than `timeout_request` for a connection
-  fails that attempt.
+  fails that attempt. With HTTP/2 one connection carries many calls: those beyond
+  what the site takes at once wait as long as it answers the others.
 - `make_request_cffi`: 10 requests with `verify_ssl=True`, and 10 more with
   `False`.
 - `make_request_playwright`: no limit.
