@@ -810,6 +810,9 @@ def held(monkeypatch):
     monkeypatch.setattr(db_cli, "_register_decimal_sql", _traced)
     for part in checkpoints, fsync, writes:
         monkeypatch.setattr(part, "monotonic", lambda: now[0])
+    # `writes` notes there, by this clock, when the loop had a step: on a machine just started that is
+    # ahead of the real one, and the next tests got none. So it is put back.
+    monkeypatch.setattr(db_cli._yielded, "t", db_cli._yielded.t)
     monkeypatch.setattr(db_cli, "_SYNC_FRAMES", 10**9)
 
     async def _held(call, *verbs, of=""):
