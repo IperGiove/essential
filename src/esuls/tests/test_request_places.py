@@ -186,3 +186,15 @@ def test_an_event_loop_after_another():
     with pytest.raises(TimeoutError):
         asyncio.run(stopped_in_the_middle())
     asyncio.run(many_calls())
+
+
+async def test_with_a_rate_limit_a_site_where_many_redirect_has_20_connections():
+    async with (sites(10) as (server, urls), sites(hold=asyncio.Event()) as (place, [url]),
+                AsyncRequest(rate_limit=1000) as client):
+        server.reply = lambda request: (302, [f"Location: {url}"], b"")
+        calls = [asked(client, other) for other in urls * 10]
+        await soon(lambda: len(server.requests) == 100 and len(place.requests) >= 20)
+        await asyncio.sleep(0.1)
+        assert (place.connections, len(place.requests)) == (20, 20)
+        place.hold.set()
+        assert all(await asyncio.gather(*calls))

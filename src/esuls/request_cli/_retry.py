@@ -5,6 +5,7 @@ from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
 from datetime import timezone
 from email.utils import parsedate_to_datetime
+from functools import partial
 from typing import Optional, Union
 import asyncio
 import math
@@ -15,6 +16,8 @@ from loguru import logger
 from ._errors import InvalidURLError, NetworkError, RequestError, TotalTimeoutError
 from ._response import _SUCCESS_STATUS_RANGE, Response
 from ._state import _Owner
+from ._turns import _seconds_apart
+from ._url import _site
 
 # Answers that can change when the same request is sent again: a timeout, a
 # rate limit, a server in trouble. Any other (404, 403, a redirect that was not
@@ -84,17 +87,18 @@ def _retry_after(response: Response) -> float:
     return wait if 0 < wait < math.inf else 0
 
 
-async def _pause(owner: _Owner, seconds: float) -> None:
-    """Between two attempts. If `owner` is closed for good, it ends with a
-    ClientClosedError."""
+async def _pause(owner: _Owner, wait: Callable[[], Awaitable[None]], deadline: Optional[float] = None) -> None:
+    """Between two attempts, or before one. If `owner` is closed for good, it ends
+    with a ClientClosedError; at `deadline`, with a TimeoutError."""
     owner.check_open()
-    limit = asyncio.timeout_at(None)
+    limit = asyncio.timeout_at(deadline)
     try:
         async with limit:
             owner.pauses.add(limit)
-            await asyncio.sleep(seconds)
+            await wait()
     except TimeoutError:
         owner.check_open()
+        raise
     finally:
         owner.pauses.discard(limit)
 
@@ -109,13 +113,16 @@ async def _with_retry(
     is_permanent: Callable[[Exception], bool],
     retry: Retry,
     total_timeout: Optional[float],
+    rate_limit: Optional[float],
+    at_once: int,
     client: str = "",
 ) -> Response:
     """The response of the last attempt, whatever its status; a RequestError if
     it had none.
 
     `send` makes one attempt, with what belongs to `owner`, and `client` is the
-    key of the one it uses, if it is of a domain.
+    key of the one it uses, if it is of a domain. `at_once` is how many attempts
+    to a site its client can send together.
 
     - Repeated: `errors`, those of the network, except the ones no attempt can
       solve, that `is_permanent` recognizes; the statuses in
@@ -127,6 +134,9 @@ async def _with_retry(
       or here, and is raised.
     - POST and PATCH are sent once, whatever happens, unless `retry_post`.
     - Between attempts it sleeps what `Retry` says. Every sleep is jittered.
+    - With a `rate_limit` each attempt waits its turn, one of so many per second to
+      the site of `url` for all those that share the turns of `owner`, and no more
+      than `at_once` are in progress.
     - It all lasts `total_timeout` seconds at most, None for no limit: an
       attempt still running is cancelled, and a wait that would end later is
       not started. The timeouts of the clients are not enough: that of httpx2 is
@@ -135,6 +145,8 @@ async def _with_retry(
     - If `owner`, or that client, is closed, the attempt in progress ends like one that lost its
       connection; if it is for good, it all ends with a ClientClosedError.
     """
+    apart = _seconds_apart(rate_limit)
+    site = "" if apart is None else _site(url)
     clock = asyncio.get_running_loop().time
     deadline = None if total_timeout is None else clock() + total_timeout
     attempts = retry.attempts
@@ -145,11 +157,8 @@ async def _with_retry(
     failed: Optional[Response] = None
     error: Optional[Exception] = None
 
-    def out_of_time(attempt: int, wait: float = 0) -> Response:
-        message = (
-            f"Gave up at attempt {attempt + 1}/{attempts}: total_timeout={total_timeout}s "
-            f"{f'would be over before the next one, in {wait:.0f}s' if wait else 'is over'} - {url}"
-        )
+    def out_of_time(attempt: int, why: str = "is over") -> Response:
+        message = f"Gave up at attempt {attempt + 1}/{attempts}: total_timeout={total_timeout}s {why} - {url}"
         if failed is None:
             raise TotalTimeoutError(message) from error
         # A warning: a caller that asked for many attempts would not know why
@@ -158,6 +167,12 @@ async def _with_retry(
         return failed
 
     for attempt in range(attempts):
+        if apart is not None:
+            try:
+                await _pause(owner, partial(owner.turns.enter, site, apart, at_once, deadline), deadline)
+            except TimeoutError as e:
+                why = f"would be over before its turn, in {e.args[0]:.0f}s" if e.args else "is over before its turn"
+                return out_of_time(attempt, f"{why}, with rate_limit={rate_limit}")
         last = attempt + 1 == attempts
         delay = _WAITS[min(attempt, len(_WAITS) - 1)] if retry.exception_sleep is None else retry.exception_sleep
         limit = asyncio.timeout_at(deadline)
@@ -198,11 +213,13 @@ async def _with_retry(
                 delay = asked if retry.exception_sleep is None else max(asked, delay)
         finally:
             owner.limits.pop(limit, None)
+            if apart is not None:
+                owner.turns.leave(site)
 
         wait = _apply_jitter(delay, retry.jitter)
         if deadline is not None and clock() + wait >= deadline:
-            return out_of_time(attempt, wait)
-        await _pause(owner, wait)
+            return out_of_time(attempt, f"would be over before the next one, in {wait:.0f}s")
+        await _pause(owner, partial(asyncio.sleep, wait))
 
     raise NetworkError(f"No attempt was made: {attempts} asked - {url}")
 

@@ -9,6 +9,12 @@ What to look for in a program:
   200 sites that answer in 50-200 ms take 2.7 s and took 7.2, with https 4.6 s and 19; there the event loop stopped
   for 5.7 s, now for 0.4. One site sees no more connections than before. With more than three `AsyncRequest` open at
   the same time, those after the third have 20 connections, as before.
+- `rate_limit`, in `make_request`, `make_request_cffi`, `make_request_playwright`, `Client` and `AsyncRequest`: at
+  most so many requests per second to each site, evenly spaced, and no more than 20 in progress, 10 with curl_cffi.
+  With httpx and HTTP/1.1 they are sent at that distance; with HTTP/2, curl_cffi and Playwright they start at it, and
+  some can arrive together as a connection is made. By default there is no limit, as before.
+  1000 calls at once to a site that takes 50 per second lost 574 of them, and with `rate_limit=45` none, in 23 s:
+  [Requests per second](https://github.com/IperGiove/essential/blob/main/docs/requests.md#requests-per-second).
 
 ## 0.38.0 — 2026-12-28
 

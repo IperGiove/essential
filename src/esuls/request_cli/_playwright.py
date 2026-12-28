@@ -22,6 +22,8 @@ _REDIRECT_STATUS_RANGE = range(300, 400)
 _CLOSE_SECONDS = 5
 # Seconds a browser has to show that it still answers.
 _ANSWER_SECONDS = 5
+# Pages of a site open at once, with a `rate_limit`: the browser has no limit.
+_MAX_PAGES = 20
 # How the errors that no new attempt can solve end, before the URL. ERR_ABORTED
 # is not one: it is for "ftp://", but for a 204 and other things too.
 _PERMANENT_REASONS = (
@@ -275,6 +277,7 @@ async def _request_playwright(
     verify_ssl: bool = True,
     max_body_bytes: Optional[int] = None,
     total_timeout: Optional[float] = _DEFAULT_TOTAL_TIMEOUT,
+    rate_limit: Optional[float] = None,
 ) -> Response:
     """A page of the browser of `owner`; a RequestError if there is no response."""
     _check_url(url)
@@ -425,6 +428,8 @@ async def _request_playwright(
             is_permanent=_is_permanent,
             retry=retry,
             total_timeout=total_timeout,
+            rate_limit=rate_limit,
+            at_once=_MAX_PAGES,
         )
     finally:
         # Out of the attempt, that the end of the time and a closing cancel:
@@ -446,6 +451,7 @@ async def make_request_playwright(
     jitter: float = 0.1,
     retry_status_codes: list[int] | None = None,
     total_timeout: Optional[float] = _DEFAULT_TOTAL_TIMEOUT,
+    rate_limit: Optional[float] = None,
 ) -> Optional[Response]:
     """Playwright client for JS-rendered pages.
 
@@ -468,7 +474,8 @@ async def make_request_playwright(
     Fails like the other clients: None, or an exception for a mistake in the
     call. Retried like them too: network errors, a browser that crashes or
     hangs, 408, 429, 5xx and `retry_status_codes`. The whole call lasts
-    `total_timeout` seconds at most; None for no limit.
+    `total_timeout` seconds at most; None for no limit. `rate_limit`, pages per
+    second of the site, is shared with `make_request`.
     """
     return await _or_none(_request_playwright(
         _req_loop_state(),
@@ -484,4 +491,5 @@ async def make_request_playwright(
         timeout_request=timeout_request,
         wait_seconds=wait_seconds,
         total_timeout=total_timeout,
+        rate_limit=rate_limit,
     ), force_response)

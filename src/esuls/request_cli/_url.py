@@ -18,6 +18,12 @@ def _extract_domain(url: str) -> str:
     return f"{parsed.scheme}://{parsed.netloc}"
 
 
+def _site(url: str) -> str:
+    """Scheme, host and port, however they are written; without the credentials."""
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.hostname}:{parts.port or (443 if parts.scheme == 'https' else 80)}"
+
+
 def _check_url(url: str) -> None:
     """Raise InvalidURLError if `url` is not of http or https, with a host.
 

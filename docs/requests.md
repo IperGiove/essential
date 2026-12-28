@@ -177,6 +177,7 @@ win over those of the client.
 | `timeout_request` | 60, 30, 15 by kind | x | Seconds for one attempt, see [Limits](#limits) |
 | `total_timeout` | 300 | x | Seconds for the whole request, or `None` |
 | `max_body_bytes` | 100 MB | x | Or `None`. `"playwright"` checks it when the page is ready |
+| `rate_limit` | `None` | | Requests per second to each site, see [Requests per second](#requests-per-second) |
 
 `Retry` has `attempts` (3), `exception_sleep` (`None`), `jitter`,
 `retry_status_codes`, `no_retry_status_codes`, `retry_post` and `skip_response`.
@@ -457,6 +458,8 @@ has, for itself alone, the limits of `make_request`, `make_request_cffi` or
 - `make_request_cffi`: 10 requests with `verify_ssl=True`, and 10 more with
   `False`.
 - `make_request_playwright`: no limit.
+- With `rate_limit`, no more than 20 to a site, see
+  [Requests per second](#requests-per-second).
 
 ```python
 import asyncio
@@ -482,7 +485,75 @@ ends: it closes the clients, the sessions and the browser of that loop, and
 forgets the cookies of `keep_cookies=True`. `AsyncRequest` closes itself.
 `close_domain_client(url)` closes the pooled client of one domain. With either,
 an attempt in progress ends as if its connection was lost, and is repeated like
-after a network error; a call that waits between two attempts goes on.
+after a network error; a call that waits between two attempts, or for its turn with
+`rate_limit`, goes on.
+
+### Requests per second
+
+`rate_limit=50` starts at most 50 requests per second to each site, one every 20 ms;
+`0.2` is one every 5 s. Without it many calls at once go as fast as the site answers.
+Pass it for a site that says how many it takes, or that answers 429: of 1000 calls at
+once to one that takes 50 per second, half were lost after their 3 attempts; with
+`rate_limit=45` none, in 23 s. Stay a little under what the site takes, as not all the
+requests need the same time to get there.
+
+It is a parameter of the three functions, and of `Client(rate_limit=)` and
+`AsyncRequest(rate_limit=)`, not of their requests.
+
+```python
+import asyncio
+import time
+from esuls import Client
+
+async def main():
+    async with Client(rate_limit=50, total_timeout=None) as client:
+        began = time.monotonic()
+        pages = await asyncio.gather(
+            *[client.get(f"https://api.example.com/users/{i}") for i in range(1, 21)])
+        assert time.monotonic() - began >= 19 / 50    # the last one is 19 distances after the first
+    assert [page.status_code for page in pages] == [200] * 20
+
+asyncio.run(main())
+```
+
+- **Evenly**: never two start together, also after a time without requests. With httpx and
+  HTTP/1.1 they are not sent together either: one that had to wait for its connection keeps its
+  distance from the last one sent. For the others see "What can still arrive together", below.
+  Those that wait go in the order in which they came; one that is cancelled leaves its place
+  to the next.
+- **A little fewer than asked**: from a server on the same computer, 44 per second for 45, about
+  90 for 100 and 380 for 500. Fewer still if the site closes every connection and they do not
+  take all the same time: with 0.2 to 0.4 s for each, 4 for 5 and 13 for 15.
+- **What counts**: each attempt, the repeated ones too. A redirect is part of its attempt and
+  goes at once, also to another site: if every page has one, the site gets twice as many. In a
+  browser a page is one, whatever it loads.
+- **A site** is the scheme, the host and the port: `https://example.com`, `http://example.com`,
+  `https://www.example.com` and `https://example.com:8443` are four. It does not matter how they
+  are written: `https://Example.com` and `https://user:password@example.com:443` are the first one.
+- **Who shares it**: the calls of the same `Client` or `AsyncRequest`; of the functions, all
+  the calls in the event loop that pass it, whichever the function. With a proxy or without. If
+  they pass different values, that of a call says how long after the request before it goes; a
+  site without requests for a minute, or for the longest distance asked for it, is forgotten,
+  and one that then asks for a longer distance goes at once. There is one queue for the functions:
+  a `make_request_cffi` that waits, as 10 are in progress, stops a `make_request` behind it too.
+  Two clients, two event loops or two programs do not know of each other: to give a site
+  50 per second, pass 25 to each.
+- **`total_timeout`** (300 s) counts the wait too, `timeout_request` does not. A call whose turn
+  would come after it ends at once, like one whose `Retry-After` does not fit. 1000 calls at
+  once with `rate_limit=2` take 500 s, and 400 of them would end so: pass `total_timeout=None`,
+  or 600.
+- **20 at once**: with `rate_limit` at most 20 attempts to a site are in progress, 10 with
+  `make_request_cffi` and `Client("cffi")`. The others wait, and a site that hangs and then
+  answers again gets them at their distance, not all together. So a slow site gets less than
+  you ask: with answers of 1 s 20 requests per second, whatever the `rate_limit`, with HTTP/2
+  too. And of the calls to a site that never answers, 20 at a time fail after
+  `timeout_request`, until `total_timeout` ends the others.
+- **What can still arrive together**: with HTTP/2, curl_cffi and Playwright the distance is
+  between the moments in which the requests start, and those that then wait for the same thing go
+  when it is there: the first connection to a site of HTTP/2, 20 at most, a connection of
+  curl_cffi, 10, or Chromium that is starting, 20. With `rate_limit=45` and 0.3 s to connect they
+  were 20 with HTTP/2, and 10 with curl_cffi. If a site does not take them, `http2=False` with
+  httpx keeps the distance from the first one.
 
 ## Parameters
 
@@ -509,6 +580,7 @@ Pass `url` first and everything else by name. **R** `make_request`,
 | `keep_cookies` | `False` | x | | x | | |
 | `timeout_request` | 60, 60, 30, 15 | x | x | x | x | Seconds, see [Limits](#limits) |
 | `total_timeout` | 300 | x | x | x | x | Seconds, or `None` |
+| `rate_limit` | `None` | x | | x | x | Requests per second to the site, see [Requests per second](#requests-per-second). `AsyncRequest(rate_limit=)` |
 | `max_attempt` | 3 | x | x | x | x | |
 | `exception_sleep` | `None` | x | x | x | x | Seconds between attempts, more after a 429. `None`: 2, 4, 8, then 10. See [When a request is repeated](#when-a-request-is-repeated) |
 | `jitter` | 0.1 | x | x | x | x | |
@@ -580,7 +652,7 @@ URLs are printed again, with the keys in their `params`.
 | `error.__cause__` of a `NetworkError` was an exception of httpx | One of httpx2, with the same name | `except httpx2.ConnectError`: those of httpx no longer catch it |
 | `User-Agent: python-httpx/0.29.0` | `python-httpx2/` and its version. The other headers and their order are the same | `headers={"User-Agent": "python-httpx/0.29.0"}` |
 | With `http2=True` the TLS handshake offered `http/1.1`, then `h2` | `h2`, then `http/1.1`, as browsers do. A site that reads fingerprints sees another one | `http2=False`: nothing changes there |
-| With many calls at once to one site, nearly each one had a new connection, and the event loop stopped for seconds: 1000 took 14 to 23 s | They go on the same 20 connections, in 7 s. A site that limits the requests answers 429 sooner: one that takes 50 per second refused 494 of the 1000 for good, and they were 6 | Fewer calls at once: 50 at a time go as they did |
+| With many calls at once to one site, nearly each one had a new connection, and the event loop stopped for seconds: 1000 took 14 to 23 s | They go on the same 20 connections, in 7 s. A site that limits the requests answers 429 sooner: one that takes 50 per second refused 494 of the 1000 for good, and they were 6 | `rate_limit=45` loses none, see [Requests per second](#requests-per-second). Or fewer calls at once: 50 at a time go as they did |
 | With `https://`, `http2=True` and no proxy, a call waited for one of the 20 connections without a limit | After `timeout_request` (60 s) that attempt fails, as with `http://` | A larger `timeout_request`, or fewer calls at once |
 | Many calls at once to an `http://` site seldom used a connection again | They do, as with `https://`: if the site closes it just then, that attempt fails, and a POST has only one | `headers={"Connection": "close"}`: a new connection for each request |
 | Of a gzip body in several parts, `content` had the first | It has them all | |
