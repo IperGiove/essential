@@ -15,8 +15,9 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
   `make_request` 3% and `AsyncRequest` 9% slower per call than before the owner; socks5 proxies with httpx (no `socksio`
   in the extras, a socket left open, httpcore's debug log shows the password); a proxy of the environment that is
   written wrong: the errors show its password.
-- Faults of httpcore 1.0.9 to look for in httpcore2: a call cancelled as its connection is made leaves it open, or loses
-  one of the 20 places; as an HTTP/2 one begins, the others on it get a raw `ValueError`, or h2's `ProtocolError`.
+- httpcore2 2.18.3, as httpcore 1.0.9: calls cancelled as the first connection to an https site is made, with `http2=True`,
+  leave it open also once the client is closed (5 to 17 for 300 calls to 5 sites). To look for there: a place of the 20
+  lost; as an HTTP/2 connection begins, a raw `ValueError` for the others on it, or h2's `ProtocolError`.
 - Audit, `download_icon.py`: a name with `../` from the URL; image checks on the event loop.
 - Audit, `probe/`: with an `X-Forwarded-For` of the user, `full` can give two checks the same address
   (`_xff_for_checks`); `headers` looks for the redirect to https on port 80, whatever port the URL names.

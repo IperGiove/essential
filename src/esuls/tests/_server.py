@@ -5,13 +5,16 @@ import ssl
 import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import lru_cache
+from urllib.parse import parse_qs, urlsplit
 
 DROP = 0  # the server closes the connection without answering
 DRIP = -1  # it answers 200, and sends the body a byte at a time, without end
 
 
-def _own_certificate() -> ssl.SSLContext:
-    """A certificate that nobody signed."""
+@lru_cache
+def _own_certificate(protocol: str) -> ssl.SSLContext:
+    """A certificate that nobody signed, for a server that speaks `protocol`."""
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec
@@ -30,6 +33,7 @@ def _own_certificate() -> ssl.SSLContext:
         file.write(pem)
         file.flush()
         context.load_cert_chain(file.name)
+    context.set_alpn_protocols([protocol])
     return context
 
 
@@ -43,16 +47,20 @@ class Request:
 @dataclass
 class Server:
     """Answers with the statuses in `answers`, one per request, the last one
-    for ever; or with what `reply` returns: status, header lines, body."""
+    for ever; or with what `reply` returns: status, header lines, body. A `wait`
+    in the query of a request is how many seconds its answer takes."""
 
     answers: list[int] = field(default_factory=lambda: [200])
     body: bytes = b"{}"
     reply: Callable[[Request], tuple[int, list[str], bytes]] | None = None
-    hold: asyncio.Event | None = None  # the requests that arrive are answered once it is set
+    hold: asyncio.Event | asyncio.Barrier | None = None  # the requests that arrive are answered after its `wait()`
+    handshake: float = 0      # seconds before that of TLS begins
+    hangs_up: float | None = None  # seconds after an answer it closes the connection, that it had not said
     requests: list[Request] = field(default_factory=list)
     url: str = ""
     connections: int = 0      # open now
     accepted: int = 0         # opened so far
+    protocol = "http/1.1"
     _listeners: list = field(default_factory=list)
 
     @property
@@ -61,13 +69,28 @@ class Server:
 
     async def listen(self, tls: bool = False) -> str:
         """Listen on one more port, for a client one more domain; its URL."""
-        listener = await asyncio.start_server(self._handle, "127.0.0.1", 0, ssl=_own_certificate() if tls else None)
+        certificate = _own_certificate(self.protocol) if tls else None
+
+        async def slow_handshake(reader, writer) -> None:
+            await asyncio.sleep(self.handshake)
+            await writer.start_tls(certificate)
+            await self._handle(reader, writer)
+
+        slow = tls and self.handshake
+        listener = await asyncio.start_server(
+            slow_handshake if slow else self._handle, "127.0.0.1", 0, backlog=1024, ssl=None if slow else certificate)
         self._listeners.append(listener)
         return f"http{'s' if tls else ''}://127.0.0.1:{listener.sockets[0].getsockname()[1]}/"
 
     def close(self) -> None:
         for listener in self._listeners:
             listener.close()
+
+    async def _wait(self, request: Request) -> None:
+        if self.hold is not None:
+            await self.hold.wait()
+        for seconds in parse_qs(urlsplit(request.target).query).get("wait", []):
+            await asyncio.sleep(float(seconds))
 
     def _answer(self, request: Request) -> tuple[int, list[str], bytes]:
         if self.reply is not None:
@@ -88,8 +111,7 @@ class Server:
                     headers[name] = f"{headers[name]}, {value}" if name in headers else value
                 await reader.readexactly(int(headers.get("content-length", 0)))
                 self.requests.append(request := Request(method, target, headers))
-                if self.hold is not None:
-                    await self.hold.wait()
+                await self._wait(request)
                 status, extra, body = self._answer(request)
                 if status == DROP:
                     break
@@ -102,9 +124,58 @@ class Server:
                 writer.write("\r\n".join([f"HTTP/1.1 {status} X", *extra, f"Content-Length: {len(body)}",
                                           "", ""]).encode("latin1") + body)
                 await writer.drain()
+                if self.hangs_up is not None:
+                    await asyncio.sleep(self.hangs_up)
+                    break
         except (asyncio.IncompleteReadError, ConnectionError):
             pass
         finally:
+            self.connections -= 1
+            writer.close()
+
+
+@dataclass
+class Http2Server(Server):
+    """The same in HTTP/2, with TLS: a connection carries many requests at once,
+    `streams` at most."""
+
+    streams: int = 100
+    protocol = "h2"
+
+    async def _handle(self, reader, writer) -> None:
+        from h2.config import H2Configuration
+        from h2.connection import H2Connection
+        from h2.events import RequestReceived
+        from h2.settings import SettingCodes, Settings
+
+        async def answer(stream: int, request: Request) -> None:
+            await self._wait(request)
+            status, extra, body = self._answer(request)
+            http2.send_headers(stream, [(":status", str(status)), *(line.lower().split(": ", 1) for line in extra)])
+            http2.send_data(stream, body, end_stream=True)
+            writer.write(http2.data_to_send())
+
+        http2 = H2Connection(H2Configuration(client_side=False, header_encoding="latin1"))
+        http2.local_settings = Settings(
+            client=False, initial_values={SettingCodes.MAX_CONCURRENT_STREAMS: self.streams})
+        http2.initiate_connection()
+        self.connections += 1
+        self.accepted += 1
+        answers = []
+        try:
+            writer.write(http2.data_to_send())
+            while data := await reader.read(65536):
+                for event in http2.receive_data(data):
+                    if isinstance(event, RequestReceived):
+                        headers = dict(event.headers)
+                        self.requests.append(request := Request(headers[":method"], headers[":path"], headers))
+                        answers.append(asyncio.create_task(answer(event.stream_id, request)))
+                writer.write(http2.data_to_send())
+        except ConnectionError:
+            pass
+        finally:
+            for task in answers:
+                task.cancel()
             self.connections -= 1
             writer.close()
 
@@ -120,7 +191,7 @@ class Tunnel:
     accepted: int = 0
 
     async def listen(self) -> str:
-        self._listener = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        self._listener = await asyncio.start_server(self._handle, "127.0.0.1", 0, backlog=1024)
         return f"http://127.0.0.1:{self._listener.sockets[0].getsockname()[1]}"
 
     def close(self) -> None:
