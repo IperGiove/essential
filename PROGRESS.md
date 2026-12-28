@@ -19,7 +19,7 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
   written wrong: the errors show its password.
 - httpcore2 2.18.3, as httpcore 1.0.9: calls cancelled as the first connection to an https site is made, with `http2=True`,
   leave it open also once the client is closed (5 to 17 for 300 calls to 5 sites). To look for there: a place of the 20
-  lost; as an HTTP/2 connection begins, a raw `ValueError` for the others on it, or h2's `ProtocolError`.
+  lost; as an HTTP/2 connection begins, a raw `ValueError` for the others on it (h2's `ProtocolError` is repeated).
 - Audit, `download_icon.py`: a name with `../` from the URL; image checks on the event loop.
 - Audit, `probe/`: with an `X-Forwarded-For` of the user, `full` can give two checks the same address
   (`_xff_for_checks`); `headers` looks for the redirect to https on port 80, whatever port the URL names.

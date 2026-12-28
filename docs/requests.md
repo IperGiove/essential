@@ -639,6 +639,7 @@ asyncio.run(main())
 |---|---|---|
 | An `AsyncRequest` had 20 connections in all, whatever the sites | 20 for each site, and 80 in all for the first three that are open at the same time. One site sees no more of them than before; a server that has many sites can see 80 | `asyncio.Semaphore(20)` around the calls |
 | 50 `AsyncRequest` with all their connections in use stayed within 1024 open files, the usual `ulimit -n` | 41 do. Beyond, some calls fail with `ConnectError` | Fewer at the same time, or a higher `ulimit -n` |
+| A call could raise `h2.exceptions.ProtocolError`, if another was cancelled as it began their HTTP/2 connection | It is repeated, as after any failure of the network | |
 
 ## Upgrading from 0.37
 

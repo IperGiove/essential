@@ -8,6 +8,7 @@ test_request_cookies.py, test_the_proxy_of_the_environment_is_used.
 """
 import asyncio
 from contextlib import asynccontextmanager
+from itertools import count
 from types import SimpleNamespace
 
 import pytest
@@ -21,7 +22,8 @@ from esuls.request_cli import (
     make_request_cffi,
 )
 from esuls.request_cli._state import _req_loop_state
-from esuls.tests._server import DRIP
+from esuls.tests._run_load import sites
+from esuls.tests._server import DRIP, Http2Server
 
 
 def pooled():
@@ -177,3 +179,19 @@ async def test_https_goes_through_the_proxy_of_the_environment(server, client, m
     server.answers = [403]
     assert await client("https://site.test/page", max_attempt=1) is None
     assert [(r.method, r.target) for r in server.requests] == [("CONNECT", "site.test:443")]
+
+
+async def test_a_cancelled_call_does_not_stop_the_others_on_its_http2_connection():
+    """Cancelled as it begins the connection, after no step of the event loop, then after one, two...
+    httpcore2 closes it, and gives an error of h2 to a call that waited for it."""
+    async with sites(tls=True, kind=Http2Server) as (_, [url]):
+        for steps in count():
+            async with AsyncRequest(verify_ssl=False) as client:
+                first, *others = [asyncio.create_task(client.request(url, exception_sleep=0.001)) for _ in range(5)]
+                for _ in range(steps):
+                    await asyncio.sleep(0)
+                first.cancel()
+                assert all(await asyncio.gather(*others)), steps
+                if not (await asyncio.wait([first]))[0].pop().cancelled():
+                    break
+        assert steps > 10
