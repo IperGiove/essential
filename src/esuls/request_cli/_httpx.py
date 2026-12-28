@@ -17,6 +17,7 @@ import time
 from loguru import logger
 import httpx2
 
+from ._places import _MAX_CONNECTIONS, _Sites, _Turn
 from ._response import (
     _DEFAULT_MAX_BODY_BYTES,
     _SUCCESS_STATUS_RANGE,
@@ -41,11 +42,6 @@ _PERMANENT_ERRORS = (
 # Seconds a connection stays open without being used, and so its client: after
 # them it has none left to use again.
 _KEEPALIVE_SECONDS = 30.0
-_LIMITS = httpx2.Limits(
-    max_connections=20,
-    max_keepalive_connections=10,
-    keepalive_expiry=_KEEPALIVE_SECONDS,
-)
 # A client that has lost so many of its connections, see `_watch`, is replaced.
 _MAX_LOST_CONNECTIONS = 10
 # Clients kept for the domains used last; those of the attempts in progress can be more.
@@ -115,6 +111,7 @@ class _PooledClient:
     attempts: dict[asyncio.Timeout, bool] = field(default_factory=dict)
     given_back: asyncio.Event = field(default_factory=asyncio.Event)
     lost: int = 0           # connections that httpcore2 counts and nobody can use
+    sites: Optional[_Sites] = None  # of an `AsyncRequest`: it has one client for all
 
     async def close(self) -> None:
         """Out of the pool, when the attempts that have it are over: httpx2 forgets
@@ -123,6 +120,8 @@ class _PooledClient:
             self.given_back.clear()
             await self.given_back.wait()
         await self.client.aclose()
+        if self.sites is not None:
+            self.sites.close()
 
 
 def _with_cookies(client: httpx2.AsyncClient, jar: CookieJar) -> httpx2.AsyncClient:
@@ -167,18 +166,23 @@ def _pooled_client(owner: _Owner, key: str, http2: bool, verify_ssl: bool) -> _P
     pooled = owner.domain_clients.get(key)
     if pooled is None:
         owner.check_open()
+        sites = _Sites() if key.startswith(":") and not owner.proxy else None  # no domain, many calls
         client = httpx2.AsyncClient(
             verify=(_create_secure_ssl_context() if verify_ssl
                     else _create_insecure_ssl_context()),
             timeout=60,
             follow_redirects=True,
             http2=http2,
-            limits=_LIMITS,
+            limits=httpx2.Limits(
+                max_connections=sites.connections if sites else _MAX_CONNECTIONS,
+                max_keepalive_connections=10,
+                keepalive_expiry=_KEEPALIVE_SECONDS,
+            ),
             proxy=_httpx_proxy(owner.proxy),
         )
         # The sites see the header that httpx sent: a new one is another client for them.
         client.headers["Accept-Encoding"] = client.headers["Accept-Encoding"].replace(", zstd", "")
-        pooled = owner.domain_clients[key] = _PooledClient(client)
+        pooled = owner.domain_clients[key] = _PooledClient(client, sites=sites)
     return pooled
 
 
@@ -208,15 +212,21 @@ async def _domain_client(
     pool, key = owner.domain_clients, _client_key(domain, http2, verify_ssl)
     pooled = _pooled_client(owner, key, http2, verify_ssl)
     waiting = asyncio.timeout_at(None)
+    client, turn = _with_cookies(pooled.client, jar), None
+    if pooled.sites is not None:
+        turn = _Turn(pooled.sites)
+        client.event_hooks = {"request": [turn.begins]}
     try:
         async with waiting:
             pooled.attempts[waiting] = False
             _close_idle_clients(owner)
-            yield _with_cookies(pooled.client, jar), _watch(owner, key, pooled, waiting)
+            yield client, _watch(owner, key, pooled, waiting, turn)
     except TimeoutError:
         if not waiting.expired():
             raise
     finally:
+        if turn is not None:
+            turn.ends()
         pooled.attempts.pop(waiting, None)
         pooled.last_used = time.monotonic()
         pooled.given_back.set()
@@ -269,7 +279,7 @@ async def close_domain_client(url: str, http2: Optional[bool] = None) -> None:
 
 
 def _watch(
-    owner: _Owner, key: str, pooled: _PooledClient, waiting: asyncio.Timeout,
+    owner: _Owner, key: str, pooled: _PooledClient, waiting: asyncio.Timeout, turn: Optional[_Turn],
 ) -> Callable[..., Coroutine[Any, Any, None]]:
     """The `trace` that httpcore2 calls at each step of an attempt with `pooled`,
     the client `key`, from when it is given a connection. In httpcore2 2.18.3,
@@ -281,6 +291,8 @@ def _watch(
         if pooled.attempts.get(waiting) is False:
             pooled.attempts[waiting] = True
             waiting.reschedule(None)  # if it was about to go to another client, it does not
+        if turn is not None:
+            turn.sees(event)
         if event == "proxy.start_tls.failed":
             pooled.lost += 1
             if pooled.lost >= _MAX_LOST_CONNECTIONS and owner.domain_clients.get(key) is pooled:

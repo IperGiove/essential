@@ -3,14 +3,15 @@
 Open items only, at most 60 lines. Rewrite, never prepend; a closed item is deleted (git log keeps it).
 
 ## In progress
-- Requests on httpx2, after 0.38.0, branch `httpx2`: behaviour under load, with the load tests of `speed-request` (a
-  store, its transport for httpx is not for merging); more than 20 connections for an `AsyncRequest` on many sites; a GET
-  sent again if its connection had just been closed. Then `rate_limit`, done on its branch, to be carried over.
+- Requests, the version after 0.38.0: an `AsyncRequest` with 80 connections, done on branch `httpx2`, and `rate_limit`,
+  being carried over on branch `rate-httpx2`: the two are to be merged.
 - Audit of `request_cli/`, `download_icon.py` and the HTTP part of `probe/`: bugs, speed (measured), Python quality
   (ruff and mypy, that CI runs on the database layer only). Candidates listed in `.audit/candidates-*.md` of the main
   checkout, none reproduced yet for icon and probe; the discovery on `request_cli/` is still to do.
 
 ## Next steps
+- Requests under load, for a version of its own (what is known: `.audit/httpx2.md`; tests in branch `speed-request`): a GET
+  sent again if its connection had just been closed; a queue longer than `timeout_request` on a site that answers.
 - Audit, `request_cli/`: redirects to a URL that cannot be requested are not treated alike in every client;
   `make_request` 3% and `AsyncRequest` 9% slower per call than before the owner; socks5 proxies with httpx (no `socksio`
   in the extras, a socket left open, httpcore's debug log shows the password); a proxy of the environment that is

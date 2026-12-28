@@ -49,7 +49,7 @@ async def test_sites_that_never_answer_do_not_stop_the_others():
 
 
 async def test_an_https_site_that_never_answers_does_not_stop_the_others_of_an_async_request():
-    """It has 20 connections for all, and the calls to that site wait for one only."""
+    """The calls to that site wait for one connection only."""
     async with sites(hold=asyncio.Event()) as (_, [silent]), sites(5, tls=True) as (_, urls):
         result = await run("beside", silent=[silent.replace("http:", "https:")], urls=urls * 4, calls=40,
                            kind="AsyncRequest", verify_ssl=False)
@@ -85,8 +85,24 @@ async def test_many_calls_at_once_do_not_stop_the_event_loop():
             assert nobody_failed(result) and result.stop < 2 * usual.stop, (result, usual)
 
 
+async def test_an_async_request_does_not_have_20_calls_in_progress_only():
+    """600 calls of 0.5 s to 100 sites: 20 at a time would be 15 s."""
+    async with sites(100) as (_, urls):
+        result = await run("bursts", urls=[url + "?wait=0.5" for url in urls], domains=100, calls=6,
+                           kind="AsyncRequest")
+        assert nobody_failed(result) and result.files < 120 and result.seconds < 10, result
+
+
+async def test_an_async_request_on_many_https_sites_does_not_stop_the_event_loop():
+    """1000 calls to 200. If all of them waited in httpcore2, that looks at all at each step, it was 8 s."""
+    async with sites(200, tls=True) as (_, urls):
+        result = await run("bursts", urls=[url + "?wait=0.1" for url in urls], domains=200, calls=5,
+                           kind="AsyncRequest", verify_ssl=False)
+        assert nobody_failed(result) and result.stop < 3, result
+
+
 async def test_many_async_requests_at_once_on_many_sites():
-    """30, with a call to each site: 1800, that are not all in progress."""
+    """30, with a call to each site: 1800, that are not all in progress. Three have 80 connections, the others 20."""
     async with sites(60) as (_, urls):
         result = await run("sessions", urls=[url + "?wait=0.3" for url in urls], owners=30, kind="AsyncRequest")
         assert nobody_failed(result), result

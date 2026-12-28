@@ -20,10 +20,10 @@ async def test_some_clients_that_ask_many_domains():
 
 
 async def test_an_async_request_that_asks_many_domains():
-    """It has 20 connections in all."""
+    """5 at a time, with 10 calls each: it keeps no more than 10 of the connections that end."""
     async with sites(40) as (_, urls):
         result = await run("bursts", urls=urls, domains=5, calls=10, kind="AsyncRequest")
-        assert nobody_failed(result) and result.files < 50, result
+        assert nobody_failed(result) and result.files < 90, result
 
 
 async def test_event_loops_in_threads():

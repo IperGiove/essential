@@ -112,11 +112,11 @@ async def test_100_domains_keep_their_client(server, clock):
 
 
 @asynccontextmanager
-async def twenty_busy(server, call, urls):
+async def twenty_busy(server, call, url):
     """20 calls that never get the end of their body; the next one gets 200."""
     server.answers = [DRIP] * 20 + [200]
-    busy = [asyncio.create_task(call(urls[i % len(urls)], max_attempt=1, total_timeout=None))
-            for i in range(20)]
+    busy = [asyncio.create_task(call(url, max_attempt=1, total_timeout=None))
+            for _ in range(20)]
     try:
         await until(lambda: len(server.seen) == 20)
         yield busy
@@ -128,18 +128,18 @@ async def twenty_busy(server, call, urls):
 
 @pytest.fixture(params=["make_request", "AsyncRequest"])
 async def pool(request, server):
-    """A client and where its 20 calls go: one domain, or for AsyncRequest two."""
+    """A client and where its 20 calls go."""
     if request.param == "make_request":
-        yield make_request, [server.url]
+        yield make_request, server.url
     else:
         async with AsyncRequest() as client:
-            yield client.request, [server.url, await server.listen()]
+            yield client.request, server.url
 
 
 async def test_the_21st_call_waits_for_a_connection(server, pool):
-    call, urls = pool
-    async with twenty_busy(server, call, urls) as busy:
-        last = asyncio.create_task(call(urls[0], max_attempt=1, timeout_request=10))
+    call, url = pool
+    async with twenty_busy(server, call, url) as busy:
+        last = asyncio.create_task(call(url, max_attempt=1, timeout_request=10))
         await asyncio.sleep(0.2)
         assert not last.done() and len(server.seen) == 20
         busy[0].cancel()
@@ -148,14 +148,14 @@ async def test_the_21st_call_waits_for_a_connection(server, pool):
 
 
 async def test_the_21st_call_fails_after_timeout_request(server, pool):
-    call, urls = pool
+    call, url = pool
     lines = []
     sink = logger.add(lines.append, level="DEBUG")
     try:
-        async with twenty_busy(server, call, urls):
+        async with twenty_busy(server, call, url):
             start = asyncio.get_running_loop().time()
             async with asyncio.timeout(5):
-                assert await call(urls[0], max_attempt=1, timeout_request=0.3) is None
+                assert await call(url, max_attempt=1, timeout_request=0.3) is None
             assert 0.3 <= asyncio.get_running_loop().time() - start
             assert len(server.seen) == 20
     finally:

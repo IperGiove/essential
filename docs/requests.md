@@ -12,6 +12,7 @@ response. All take `http://` and `https://` URLs.
 - [Cookies and sessions](#cookies-and-sessions)
 - [Limits](#limits)
 - [Parameters](#parameters)
+- [Upgrading from 0.38](#upgrading-from-038)
 - [Upgrading from 0.37](#upgrading-from-037)
 - [Upgrading from 0.35](#upgrading-from-035)
 - [Upgrading from 0.34](#upgrading-from-034)
@@ -447,9 +448,12 @@ limit.
 has, for itself alone, the limits of `make_request`, `make_request_cffi` or
 `make_request_playwright`, by its kind.
 
-- `make_request`: 20 connections for each domain. A call that waits longer than
-  `timeout_request` for one fails that attempt.
-- `AsyncRequest`: 20 connections in all.
+- `make_request`: 20 connections for each domain.
+- `AsyncRequest`: 20 connections for each site, and 80 in all. If more than three
+  are open at the same time, those after the third have 20 in all: together they
+  must not open all the files that a process can have.
+- With both, a call that waits longer than `timeout_request` for a connection
+  fails that attempt.
 - `make_request_cffi`: 10 requests with `verify_ssl=True`, and 10 more with
   `False`.
 - `make_request_playwright`: no limit.
@@ -552,6 +556,13 @@ async def main():
 
 asyncio.run(main())
 ```
+
+## Upgrading from 0.38
+
+| Before | Now | For the old behaviour |
+|---|---|---|
+| An `AsyncRequest` had 20 connections in all, whatever the sites | 20 for each site, and 80 in all for the first three that are open at the same time. One site sees no more of them than before; a server that has many sites can see 80 | `asyncio.Semaphore(20)` around the calls |
+| 50 `AsyncRequest` with all their connections in use stayed within 1024 open files, the usual `ulimit -n` | 41 do. Beyond, some calls fail with `ConnectError` | Fewer at the same time, or a higher `ulimit -n` |
 
 ## Upgrading from 0.37
 

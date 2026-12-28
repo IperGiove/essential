@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+What to look for in a program:
+[From 0.38](https://github.com/IperGiove/essential/blob/main/docs/requests.md#upgrading-from-038).
+
+- An `AsyncRequest` has 20 connections for each site and 80 in all, where it had 20 in all. 1000 calls at once to
+  200 sites that answer in 50-200 ms take 2.7 s and took 7.2, with https 4.6 s and 19; there the event loop stopped
+  for 5.7 s, now for 0.4. One site sees no more connections than before. With more than three `AsyncRequest` open at
+  the same time, those after the third have 20 connections, as before.
+
 ## 0.38.0 — 2026-12-28
 
 The requests and the probe are on httpx2, that Pydantic goes on with, in place of httpx: httpcore, which
