@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.39.0 — 2026-12-29
 
 What to look for in a program:
 [From 0.38](https://github.com/IperGiove/essential/blob/main/docs/requests.md#upgrading-from-038).
