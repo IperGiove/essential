@@ -398,6 +398,7 @@ async def clock(monkeypatch):
     select = loop._selector.select
 
     def jump(timeout):
+        assert timeout is not None, "everybody waits, and nobody is going to wake them"
         if timeout:
             now.seconds += timeout + now.late
         return select(timeout and 0)

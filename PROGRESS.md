@@ -3,10 +3,11 @@
 Open items only, at most 60 lines. Rewrite, never prepend; a closed item is deleted (git log keeps it).
 
 ## In progress
-- Requests on httpx2, after 0.38.0, branch `httpx2`: behaviour under load, with the load tests of `speed-request` (a
-  store, its transport for httpx is not for merging); more than 20 connections for an `AsyncRequest` on many sites; a GET
-  sent again if its connection had just been closed; with `rate_limit` it must keep its distance,
-  and `_at_a_distance` makes it wait if it is sent again below httpx2, in the transport.
+- An `AsyncRequest` with 80 connections, 20 for each site, on branch `many-sites` (with `rate_limit` in it, and h2's
+  `ProtocolError` repeated): not in 0.39.0, rejected twice. Open: `_take` in `_places.py` loses the turn at each
+  `timeout_request`, on a busy HTTP/2 site; sites with few streams that hang slow the others. `.audit/httpx2.md`.
+- Then, in a version of its own (tests in branch `speed-request`, a store): a GET sent again if its connection had just
+  been closed (with `rate_limit` at its distance: below httpx2, in the transport); queues longer than `timeout_request`.
 - Audit of `request_cli/`, `download_icon.py` and the HTTP part of `probe/`: bugs, speed (measured), Python quality
   (ruff and mypy, that CI runs on the database layer only). Candidates listed in `.audit/candidates-*.md` of the main
   checkout, none reproduced yet for icon and probe; the discovery on `request_cli/` is still to do.
