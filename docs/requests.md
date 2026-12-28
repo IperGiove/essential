@@ -485,13 +485,14 @@ ends: it closes the clients, the sessions and the browser of that loop, and
 forgets the cookies of `keep_cookies=True`. `AsyncRequest` closes itself.
 `close_domain_client(url)` closes the pooled client of one domain. With either,
 an attempt in progress ends as if its connection was lost, and is repeated like
-after a network error; a call that waits between two attempts, or for its turn with
-`rate_limit`, goes on.
+after a network error (a POST is not, also if it had its connection and only waited for its distance
+from the one before, with `rate_limit`); a call that waits between two attempts, or for its turn, goes on.
 
 ### Requests per second
 
 `rate_limit=50` starts at most 50 requests per second to each site, one every 20 ms;
-`0.2` is one every 5 s. Without it many calls at once go as fast as the site answers.
+`0.2` is one every 5 s. It is an `int` or a `float`, more than 0. Without it many calls at once go
+as fast as the site answers.
 Pass it for a site that says how many it takes, or that answers 429: of 1000 calls at
 once to one that takes 50 per second, half were lost after their 3 attempts; with
 `rate_limit=45` none, in 23 s. Stay a little under what the site takes, as not all the
@@ -528,8 +529,9 @@ asyncio.run(main())
   goes at once, also to another site: if every page has one, the site gets twice as many. In a
   browser a page is one, whatever it loads.
 - **A site** is the scheme, the host and the port: `https://example.com`, `http://example.com`,
-  `https://www.example.com` and `https://example.com:8443` are four. It does not matter how they
-  are written: `https://Example.com` and `https://user:password@example.com:443` are the first one.
+  `https://www.example.com` and `https://example.com:8443` are four. `https://Example.com` and
+  `https://user:password@example.com:443` are the first one. Write a name always in the same way:
+  `münchen.de` and `xn--mnchen-3ya.de`, or `example.com` and `example.com.`, count as two.
 - **Who shares it**: the calls of the same `Client` or `AsyncRequest`; of the functions, all
   the calls in the event loop that pass it, whichever the function. With a proxy or without. If
   they pass different values, that of a call says how long after the request before it goes; a

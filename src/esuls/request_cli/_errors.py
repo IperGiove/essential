@@ -12,7 +12,8 @@ class NetworkError(RequestError):
 
 
 class TotalTimeoutError(RequestError):
-    """`total_timeout` was over, or would have been before another attempt."""
+    """`total_timeout` was over, or would have been before the next attempt: with a
+    `rate_limit` the first one too, and then nothing was sent."""
 
 
 class BodyTooLargeError(RequestError):
