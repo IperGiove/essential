@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.38.0 — 2026-12-28
 
 The requests and the probe are on httpx2, that Pydantic goes on with, in place of httpx: httpcore, which
 httpx is built on, is no longer released, and some of its faults lose calls or stop the event loop.
@@ -9,6 +9,9 @@ What to look for in a program, first of all for `logging.getLogger("httpx")`:
 [probe](https://github.com/IperGiove/essential/blob/main/docs/probe.md#upgrading-from-037).
 
 - `esuls[http]` installs `httpx2[http2]`, no longer httpx, httpcore, certifi and sniffio.
+- 1000 calls at once to one site take 7 s, and took 23 with http and 14 with https, on 20 connections and not
+  on 621 to 1000; those of one `AsyncRequest` to 200 sites 7 s, and took 20. The event loop stopped for up to
+  9 s, now for less than one. A site that limits the requests per second answers 429 sooner: send it fewer at once.
 - What a site sees changes in two things: the `User-Agent`, `python-httpx2/` and its version, and with
   `http2=True` the order of the protocols in the TLS handshake.
 

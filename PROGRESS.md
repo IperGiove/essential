@@ -3,8 +3,9 @@
 Open items only, at most 60 lines. Rewrite, never prepend; a closed item is deleted (git log keeps it).
 
 ## In progress
-- Requests on httpx2, branch `httpx2`: the library is moved; next its behaviour under load, with the load tests of the
-  branch `speed-request` (a store, its own transport for httpx is not for merging). `rate_limit` comes from its branch.
+- Requests on httpx2, after 0.38.0, branch `httpx2`: behaviour under load, with the load tests of `speed-request` (a
+  store, its transport for httpx is not for merging); more than 20 connections for an `AsyncRequest` on many sites; a GET
+  sent again if its connection had just been closed. Then `rate_limit`, done on its branch, to be carried over.
 - Audit of `request_cli/`, `download_icon.py` and the HTTP part of `probe/`: bugs, speed (measured), Python quality
   (ruff and mypy, that CI runs on the database layer only). Candidates listed in `.audit/candidates-*.md` of the main
   checkout, none reproduced yet for icon and probe; the discovery on `request_cli/` is still to do.
@@ -14,20 +15,13 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
   `make_request` 3% and `AsyncRequest` 9% slower per call than before the owner; socks5 proxies with httpx (no `socksio`
   in the extras, a socket left open, httpcore's debug log shows the password); a proxy of the environment that is
   written wrong: the errors show its password.
-- httpcore 1.0.9, https without a proxy and `http2=True`: of the calls that share a connection being made, one that is
-  cancelled or out of time makes the pool forget it, and no closing closes it. httpx alone does it too; as in 0.34.0.
-- httpcore 1.0.9, a call cancelled at one exact step: as its connection has been made or its answer has ended, one of the
-  20 places is lost until the client is closed; as an HTTP/2 one begins, the others on it get a raw `ValueError`, or
-  h2's `ProtocolError` if that connection is closing. 0.34.1 has both too.
-- httpx connections made faster, on branch `speed-request`, not in 0.36.0: rejected twice, too many open files at 1024.
-  Next try, in the main checkout: `.audit/patches/keepalive-10.diff`, a time limit on `making_room`, tests for sustained
-  load and for many `Client` or `AsyncRequest` kept open (`.audit/pool-scripts`).
+- Faults of httpcore 1.0.9 to look for in httpcore2: a call cancelled as its connection is made leaves it open, or loses
+  one of the 20 places; as an HTTP/2 one begins, the others on it get a raw `ValueError`, or h2's `ProtocolError`.
 - Audit, `download_icon.py`: a name with `../` from the URL; image checks on the event loop.
 - Audit, `probe/`: with an `X-Forwarded-For` of the user, `full` can give two checks the same address
   (`_xff_for_checks`); `headers` looks for the redirect to https on port 80, whatever port the URL names.
 - tests: `_Everywhere` (`conftest.py`, database tests) does not work with pytest 9.2, kept out in `pyproject.toml`;
   `test_many_calls_that_end_together_share_the_check` failed once, a page not closed after 5 s: cause not found.
-- docs/requests.md: `AsyncRequest` has the same endless wait with https and `http2=True` that `make_request` tells of.
 - Known and not fixed: charset of the HTML meta tag ignored; `make_request_cffi` and
   `make_request_playwright` take no `proxy` (`Client` does); `--no-sandbox` always on; httpx drops the caller's
   `cookies=` after a redirect; popups and some workers say `HeadlessChrome`, workers send no `Accept-Language`.

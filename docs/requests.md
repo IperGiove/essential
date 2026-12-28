@@ -448,8 +448,7 @@ has, for itself alone, the limits of `make_request`, `make_request_cffi` or
 `make_request_playwright`, by its kind.
 
 - `make_request`: 20 connections for each domain. A call that waits longer than
-  `timeout_request` for one fails that attempt. With `https://`, `http2=True` and
-  no proxy, the wait begins again each time one is free.
+  `timeout_request` for one fails that attempt.
 - `AsyncRequest`: 20 connections in all.
 - `make_request_cffi`: 10 requests with `verify_ssl=True`, and 10 more with
   `False`.
@@ -570,14 +569,18 @@ URLs are printed again, with the keys in their `params`.
 | `error.__cause__` of a `NetworkError` was an exception of httpx | One of httpx2, with the same name | `except httpx2.ConnectError`: those of httpx no longer catch it |
 | `User-Agent: python-httpx/0.29.0` | `python-httpx2/` and its version. The other headers and their order are the same | `headers={"User-Agent": "python-httpx/0.29.0"}` |
 | With `http2=True` the TLS handshake offered `http/1.1`, then `h2` | `h2`, then `http/1.1`, as browsers do. A site that reads fingerprints sees another one | `http2=False`: nothing changes there |
+| With many calls at once to one site, nearly each one had a new connection, and the event loop stopped for seconds: 1000 took 14 to 23 s | They go on the same 20 connections, in 7 s. A site that limits the requests answers 429 sooner: one that takes 50 per second refused 494 of the 1000 for good, and they were 6 | Fewer calls at once: 50 at a time go as they did |
+| With `https://`, `http2=True` and no proxy, a call waited for one of the 20 connections without a limit | After `timeout_request` (60 s) that attempt fails, as with `http://` | A larger `timeout_request`, or fewer calls at once |
+| Many calls at once to an `http://` site seldom used a connection again | They do, as with `https://`: if the site closes it just then, that attempt fails, and a POST has only one | `headers={"Connection": "close"}`: a new connection for each request |
 | Of a gzip body in several parts, `content` had the first | It has them all | |
 | A gzip body cut short, or followed by something else, was returned as far as it could be read | The attempt failed, as for any body that cannot be read | `headers={"Accept-Encoding": "identity"}`: the site does not compress |
-| A zstd body, sent although nobody had asked for it, was returned compressed | It is decompressed | |
+| A zstd body was returned compressed, also with an `Accept-Encoding: zstd` of yours, unless `zstandard` was installed | It is decompressed: do not do it again. `zstd` is never asked for, unless you do | |
 | A page with `charset=utf-7` was read as UTF-7 | As UTF-8 | `response.content.decode("utf-7")` |
 | Of `NO_PROXY`, `10.0.0.0/8`, `*.example.com` and `[::1]` were not understood, or raised an error | They are followed: these requests do not go through the proxy any more | Take them out of `NO_PROXY` |
 | With `follow_redirects=False`, a redirect to a URL that is not valid was an error | It is the response | |
 | A name such as `xn--ls8h.example` (an emoji) failed at once | It is asked for as any other | |
-| An `https://` proxy was checked with the certificates of certifi | With those of the system, as the sites were already | `SSL_CERT_FILE`, with the path of `certifi.where()`: for the sites too |
+| A name that cannot be (`xn--a.example`) and a redirect to `mailto:` failed at once, with `InvalidURLError` in a `Client` | They are repeated as a network error, `NetworkError` | |
+| An `https://` proxy was checked with the certificates of certifi | With those of the system, as the sites were already | `pip install certifi`, and `SSL_CERT_FILE` with the path of `certifi.where()`: for the sites too |
 
 ## Upgrading from 0.35
 

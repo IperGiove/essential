@@ -271,7 +271,8 @@ built on, is no longer released.
 | Before | Now | For the old behaviour |
 |---|---|---|
 | `client` was an `httpx.AsyncClient` | An `httpx2.AsyncClient`, that takes the same arguments | |
-| The certificates were checked against those of certifi | Against those of the system. A site that has one of your company's is no longer a failure, and `tls` already did so | `SSL_CERT_FILE` in the environment, with the path that `python -m certifi` prints |
+| The URLs were logged by `getLogger("httpx")` | By `getLogger("httpx2")`: silence that one too | |
+| The certificates were checked against those of certifi | Against those of the system. A site that has one of your company's is no longer a failure, and `tls` already did so | `pip install certifi`, and `SSL_CERT_FILE` in the environment with the path that `python -m certifi` prints |
 | Of `NO_PROXY`, `10.0.0.0/8`, `*.example.com` and `[::1]` were not understood | They are followed | Take them out of `NO_PROXY` |
 
 ## Upgrading from 0.35
