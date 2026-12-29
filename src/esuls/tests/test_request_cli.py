@@ -21,6 +21,7 @@ from esuls.request_cli._playwright import _get_playwright_browser
 from esuls.request_cli._retry import _apply_jitter
 from esuls.request_cli._state import _req_loop_state
 from esuls.request_cli._url import _extract_domain
+from esuls.tests._server import Server
 
 
 async def test_response_object():
@@ -313,179 +314,50 @@ async def test_make_request_cffi_error():
     print("  [PASS] make_request_cffi returns None on error")
 
 
-def _make_mock_client(status_code=200, body=b"ok", text=None):
-    """Build a MagicMock httpx2.AsyncClient that records stream() kwargs.
-
-    Back-compat shim over `_make_streaming_mock_client` so the existing
-    AsyncRequest tests don't need to know that the transport surface is
-    `.stream(...)` rather than `.request(...)`. `text` is ignored: the
-    streaming response derives text from `body` via the configured
-    encoding (utf-8), so a caller asking for a specific text body should
-    pass it as `body` bytes.
-    """
-    return _make_streaming_mock_client(status_code=status_code, body=body)
+async def test_async_request_per_call_headers_cookies(server):
+    """REGRESSION: the values of the first call were baked into the client, and
+    those of the next ones ignored."""
+    async with AsyncRequest() as req:
+        for call in ("1", "2"):
+            await req.request(server.url, headers={"X-Call": call}, cookies={"session": call}, max_attempt=1)
+    assert [(r.headers["x-call"], r.headers["cookie"]) for r in server.requests] == [
+        ("1", "session=1"), ("2", "session=2")]
 
 
-async def test_async_request_per_call_headers_cookies():
-    """REGRESSION: AsyncRequest must pass per-call headers/cookies on every
-    call. Pre-fix the values from the FIRST call were baked into the client
-    and subsequent calls' values were silently ignored.
-    """
-    mock_client, captured = _make_mock_client()
+async def test_async_request_proxy_uses_one_shot_client(server):
+    """It is closed after its call, and that of the instance stays open."""
+    proxy = Server()
+    async with AsyncRequest() as req:
+        await req.request(server.url, max_attempt=1)
+        await req.request("http://site.test/", proxy=await proxy.listen(), max_attempt=1)
+        await asyncio.sleep(0.05)
+        assert (server.connections, proxy.connections, proxy.accepted) == (1, 0, 1)
+    assert [r.target for r in proxy.requests] == ["http://site.test/"]
+    proxy.close()
 
-    with patch(
-        "esuls.request_cli._httpx.httpx2.AsyncClient",
-        return_value=mock_client,
-    ):
+
+async def test_async_request_no_retry_status_codes(server):
+    server.answers = [500]
+    async with AsyncRequest() as req:
+        resp = await req.request(
+            server.url, max_attempt=5, no_retry_status_codes=[500], force_response=True, exception_sleep=0)
+    assert resp is not None and resp.status_code == 500
+    assert len(server.requests) == 1
+
+
+async def test_async_request_jitter_applied(server):
+    server.answers = [500]
+    with patch("esuls.request_cli._retry._apply_jitter", wraps=_apply_jitter) as jitter_spy:
         async with AsyncRequest() as req:
-            await req.request(
-                "https://example.com",
-                headers={"X-Call": "1"},
-                cookies={"session": "first"},
-                max_attempt=1, exception_sleep=0, jitter=0,
-            )
-            await req.request(
-                "https://example.com",
-                headers={"X-Call": "2"},
-                cookies={"session": "second"},
-                max_attempt=1, exception_sleep=0, jitter=0,
-            )
-
-    assert captured[0]["headers"] == {"X-Call": "1"}, captured
-    assert captured[0]["cookies"] == {"session": "first"}, captured
-    assert captured[1]["headers"] == {"X-Call": "2"}, captured
-    assert captured[1]["cookies"] == {"session": "second"}, captured
-    print("  [PASS] AsyncRequest applies per-call headers and cookies")
+            await req.request(server.url, max_attempt=2, exception_sleep=0, jitter=0.42)
+    assert [call.args[1] for call in jitter_spy.call_args_list] == [0.42]
 
 
-async def test_async_request_proxy_uses_one_shot_client():
-    """When proxy is given, AsyncRequest creates and closes a one-shot client
-    for that call only — the persistent instance client stays untouched.
-    """
-    persistent_client, _ = _make_mock_client()
-    one_shot_client, captured = _make_mock_client()
-
-    constructed = []
-
-    def fake_constructor(*args, **kwargs):
-        constructed.append(kwargs)
-        # First call: persistent client (no proxy)
-        # Second call: one-shot client (with a proxy)
-        return one_shot_client if kwargs["proxy"] else persistent_client
-
-    with patch(
-        "esuls.request_cli._httpx.httpx2.AsyncClient",
-        side_effect=fake_constructor,
-    ):
-        req = AsyncRequest()
-        # First call uses persistent client (no proxy)
-        await req.request(
-            "https://example.com",
-            max_attempt=1, exception_sleep=0, jitter=0,
-        )
-        # The one-shot must NOT be closed yet (only persistent has run)
-        one_shot_client.aclose.assert_not_called()
-        persistent_client.aclose.assert_not_called()
-
-        # Second call uses one-shot client (proxy set)
-        await req.request(
-            "https://example.com",
-            proxy="http://proxy:8080",
-            max_attempt=1, exception_sleep=0, jitter=0,
-        )
-        # The one-shot is closed after its single use; persistent stays open.
-        one_shot_client.aclose.assert_awaited_once()
-        persistent_client.aclose.assert_not_called()
-
-    # Two AsyncClient instances were constructed
-    assert len(constructed) == 2, constructed
-    assert constructed[0]["proxy"] is None
-    assert constructed[1]["proxy"].url == "http://proxy:8080"
-    print("  [PASS] AsyncRequest with proxy creates and closes a one-shot client")
-
-
-async def test_async_request_no_retry_status_codes():
-    """AsyncRequest must support no_retry_status_codes (was missing pre-refactor)."""
-    mock_client, _ = _make_mock_client(status_code=404, body=b"nf", text="nf")
-
-    with patch(
-        "esuls.request_cli._httpx.httpx2.AsyncClient",
-        return_value=mock_client,
-    ):
-        async with AsyncRequest() as req:
-            resp = await req.request(
-                "https://example.com",
-                max_attempt=5,
-                no_retry_status_codes=[404],
-                force_response=True,
-                exception_sleep=0,
-                jitter=0,
-            )
-
-    assert resp is not None and resp.status_code == 404
-    # Without no_retry_status_codes the loop would have done 5 calls;
-    # with it, it bails out after the first attempt.
-    assert mock_client.stream.call_count == 1, mock_client.stream.call_count
-    print("  [PASS] AsyncRequest honours no_retry_status_codes")
-
-
-async def test_async_request_jitter_applied():
-    """AsyncRequest must apply jitter on retry sleeps (was missing pre-refactor).
-
-    We patch _apply_jitter and assert it gets called with the configured
-    jitter when AsyncRequest retries on a 500.
-    """
-    mock_client, _ = _make_mock_client(status_code=500, body=b"err", text="err")
-
-    with patch(
-        "esuls.request_cli._httpx.httpx2.AsyncClient",
-        return_value=mock_client,
-    ), patch(
-        "esuls.request_cli._retry._apply_jitter",
-        wraps=_apply_jitter,
-    ) as jitter_spy:
-        async with AsyncRequest() as req:
-            await req.request(
-                "https://example.com",
-                max_attempt=2,
-                exception_sleep=0,
-                jitter=0.42,
-            )
-
-    # _apply_jitter is called with (delay, 0.42) at least once on retry sleep.
-    assert any(
-        call.args[1] == 0.42 or call.kwargs.get("jitter") == 0.42
-        for call in jitter_spy.call_args_list
-    ), jitter_spy.call_args_list
-    print("  [PASS] AsyncRequest applies jitter on retry sleeps")
-
-
-async def test_async_request_persistent_client_reused():
-    """Across many .request() calls without proxy, the same persistent
-    httpx2 client is reused (the whole point of AsyncRequest)."""
-    mock_client, captured = _make_mock_client()
-
-    constructed = []
-
-    def constructor(*args, **kwargs):
-        constructed.append(kwargs)
-        return mock_client
-
-    with patch(
-        "esuls.request_cli._httpx.httpx2.AsyncClient",
-        side_effect=constructor,
-    ):
-        async with AsyncRequest() as req:
-            for _ in range(4):
-                await req.request(
-                    "https://example.com",
-                    max_attempt=1, exception_sleep=0, jitter=0,
-                )
-
-    # Only ONE AsyncClient was constructed across 4 calls
-    assert len(constructed) == 1, constructed
-    assert mock_client.stream.call_count == 4
-    print("  [PASS] AsyncRequest reuses the persistent client across calls")
+async def test_async_request_persistent_client_reused(server):
+    async with AsyncRequest() as req:
+        for _ in range(4):
+            await req.request(server.url, max_attempt=1)
+    assert (len(server.requests), server.accepted) == (4, 1)
 
 
 async def test_playwright_browser_refresh_on_dead_process():

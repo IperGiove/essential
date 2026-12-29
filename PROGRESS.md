@@ -3,9 +3,10 @@
 Open items only, at most 60 lines. Rewrite, never prepend; a closed item is deleted (git log keeps it).
 
 ## In progress
-- An `AsyncRequest` with 80 connections, 20 for each site, on branch `many-sites` (with `rate_limit` in it, and h2's
-  `ProtocolError` repeated): not in 0.39.0, rejected twice. Open: `_take` in `_places.py` loses the turn at each
-  `timeout_request`, on a busy HTTP/2 site; sites with few streams that hang slow the others. `.audit/httpx2.md`.
+- An `AsyncRequest` fast on many sites, for 0.40.0, on branch `client-per-site`: one client for each connection
+  (`_sites.py`), 20 for each site and 200 in the process. It waits for its review. `many-sites`, that counted the
+  connections from outside, was rejected three times and is only a store: `.audit/httpx2.md`.
+- h2's errors as failures of the network, for 0.39.1, on branch `h2-error`: approved, CI green; the owner's ok to publish.
 - Then, in a version of its own (tests in branch `speed-request`, a store): a GET sent again if its connection had just
   been closed (with `rate_limit` at its distance: below httpx2, in the transport); queues longer than `timeout_request`.
 - Audit of `request_cli/`, `download_icon.py` and the HTTP part of `probe/`: bugs, speed (measured), Python quality

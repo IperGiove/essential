@@ -3,15 +3,15 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
 from functools import lru_cache, partial
 from http.cookiejar import Cookie, CookieJar
-from typing import Union, Optional, Dict, Any, AsyncContextManager, cast
+from typing import Union, Optional, Dict, Any, AsyncContextManager
 from urllib.parse import unquote
 import asyncio
 import copy
 import io
 import json
+import math
 import ssl
 import time
 from h2.exceptions import ProtocolError
@@ -29,6 +29,7 @@ from ._response import (
     _check_size,
 )
 from ._retry import _DEFAULT_TOTAL_TIMEOUT, Retry, _or_none, _with_retry
+from ._sites import _MAX_CONNECTIONS, _PooledClient, _SiteClient, _SitesOwner
 from ._state import _Owner, _req_loop_state
 from ._turns import _seconds_apart, _Turns
 from ._url import _check_url, _extract_domain, _site, _split_proxy, _with_params
@@ -44,7 +45,7 @@ _PERMANENT_ERRORS = (
 # them it has none left to use again.
 _KEEPALIVE_SECONDS = 30.0
 _LIMITS = httpx2.Limits(
-    max_connections=20,
+    max_connections=_MAX_CONNECTIONS,
     max_keepalive_connections=10,
     keepalive_expiry=_KEEPALIVE_SECONDS,
 )
@@ -106,27 +107,6 @@ class _AsciiCookieJar(CookieJar):
             super().set_cookie(cookie)
 
 
-@dataclass(eq=False)
-class _PooledClient:
-    """A client of an owner. Each attempt takes it from the pool and gives it back:
-    once it is not there any more, no attempt begins with it."""
-    client: httpx2.AsyncClient
-    last_used: float = field(default_factory=time.monotonic)
-    # Those that have it, and whether they have been given a connection: one that
-    # was not has sent nothing.
-    attempts: dict[asyncio.Timeout, bool] = field(default_factory=dict)
-    given_back: asyncio.Event = field(default_factory=asyncio.Event)
-    lost: int = 0           # connections that httpcore2 counts and nobody can use
-
-    async def close(self) -> None:
-        """Out of the pool, when the attempts that have it are over: httpx2 forgets
-        a connection that is being made."""
-        while self.attempts:
-            self.given_back.clear()
-            await self.given_back.wait()
-        await self.client.aclose()
-
-
 def _with_cookies(client: httpx2.AsyncClient, jar: CookieJar) -> httpx2.AsyncClient:
     """The same client, connections and proxies included, with `jar` for cookies.
 
@@ -164,23 +144,27 @@ def _httpx_proxy(proxy: Union[str, httpx2.URL, httpx2.Proxy, None]) -> Union[htt
     raise error("proxy must be a URL as http://host:port or http://user:password@host:port")
 
 
+def _new_client(proxy: Optional[str], http2: bool, verify_ssl: bool) -> httpx2.AsyncClient:
+    client = httpx2.AsyncClient(
+        verify=(_create_secure_ssl_context() if verify_ssl
+                else _create_insecure_ssl_context()),
+        timeout=60,
+        follow_redirects=True,
+        http2=http2,
+        limits=_LIMITS,
+        proxy=_httpx_proxy(proxy),
+    )
+    # The sites see the header that httpx sent: a new one is another client for them.
+    client.headers["Accept-Encoding"] = client.headers["Accept-Encoding"].replace(", zstd", "")
+    return client
+
+
 def _pooled_client(owner: _Owner, key: str, http2: bool, verify_ssl: bool) -> _PooledClient:
     """The client for the next attempt, made if there is none."""
     pooled = owner.domain_clients.get(key)
     if pooled is None:
         owner.check_open()
-        client = httpx2.AsyncClient(
-            verify=(_create_secure_ssl_context() if verify_ssl
-                    else _create_insecure_ssl_context()),
-            timeout=60,
-            follow_redirects=True,
-            http2=http2,
-            limits=_LIMITS,
-            proxy=_httpx_proxy(owner.proxy),
-        )
-        # The sites see the header that httpx sent: a new one is another client for them.
-        client.headers["Accept-Encoding"] = client.headers["Accept-Encoding"].replace(", zstd", "")
-        pooled = owner.domain_clients[key] = _PooledClient(client)
+        pooled = owner.domain_clients[key] = _PooledClient(_new_client(owner.proxy, http2, verify_ssl))
     return pooled
 
 
@@ -219,11 +203,55 @@ async def _domain_client(
         if not waiting.expired():
             raise
     finally:
-        pooled.attempts.pop(waiting, None)
-        pooled.last_used = time.monotonic()
-        pooled.given_back.set()
+        pooled.leaves(waiting)
         if pool.get(key) is pooled:
             pool[key] = pool.pop(key)  # last: the pool goes by last use
+
+
+@asynccontextmanager
+async def _stream_by_site(
+    owner: _SitesOwner, jar: CookieJar, apart: Optional[float], method: str, url: str, *,
+    follow_redirects: bool, timeout: float, **kwargs: Any,
+) -> AsyncIterator[httpx2.Response]:
+    """As `stream` of a client, but each request of a redirect goes with a client for its site."""
+    request: Optional[httpx2.Request] = None
+    redirects = 0
+    while True:  # as in `_domain_client`, again if the client was replaced before it had sent anything
+        waiting = asyncio.timeout_at(None)
+        pooled: Optional[_SiteClient] = None
+        try:
+            async with waiting:
+                pooled = await owner.take(
+                    httpx2.URL(url) if request is None else request.url, waiting, httpx2.Timeout(timeout).pool)
+                _close_idle_clients(owner)
+                client, trace = _with_cookies(pooled.client, jar), _watch(owner, pooled.key, pooled, waiting)
+                if request is None:
+                    request = client.build_request(method, url, timeout=timeout, **kwargs)
+                if apart is not None and not redirects:
+                    trace = _at_a_distance(client, trace, owner.turns, _site(url), apart)
+                request.extensions = {**request.extensions, "trace": trace}
+                # Not the credentials in the URL of a redirect: httpx2 does not send them.
+                response = await client.send(
+                    request, stream=True, follow_redirects=False, **({"auth": httpx2.Auth()} if redirects else {}))
+                try:
+                    if not (follow_redirects and response.has_redirect_location):
+                        yield response
+                        return
+                    if response.next_request is None:
+                        raise httpx2.RemoteProtocolError("Invalid URL in location header", request=request)
+                    if redirects == client.max_redirects:
+                        raise httpx2.TooManyRedirects("Exceeded maximum allowed redirects.", request=request)
+                    await response.aread()
+                    request = response.next_request
+                    redirects += 1
+                finally:
+                    await response.aclose()
+        except TimeoutError:
+            if not waiting.expired():
+                raise
+        finally:
+            if pooled is not None:
+                owner.leave(pooled, waiting)
 
 
 def _close_idle_clients(owner: _Owner) -> None:
@@ -234,8 +262,9 @@ def _close_idle_clients(owner: _Owner) -> None:
     domain never asked again would keep them for ever, one socket each.
     """
     pool = owner.domain_clients
+    most = math.inf if isinstance(owner, _SitesOwner) else _MAX_DOMAIN_CLIENTS  # it has a limit of its own
     while (key := next((k for k, p in pool.items() if not p.attempts), None)) is not None:
-        if (len(pool) <= _MAX_DOMAIN_CLIENTS
+        if (len(pool) <= most
                 and time.monotonic() - pool[key].last_used < _KEEPALIVE_SECONDS):
             break
         owner.retire(key)
@@ -284,6 +313,10 @@ def _watch(
         if pooled.attempts.get(waiting) is False:
             pooled.attempts[waiting] = True
             waiting.reschedule(None)  # if it was about to go to another client, it does not
+        if (isinstance(owner, _SitesOwner) and event.endswith(".send_request_headers.started")
+                and info["request"].method != b"CONNECT"):  # it asks a proxy for the way to the site
+            assert isinstance(pooled, _SiteClient)
+            owner.sees(pooled, http2=event.startswith("http2."))
         if event == "proxy.start_tls.failed":
             pooled.lost += 1
             if pooled.lost >= _MAX_LOST_CONNECTIONS and owner.domain_clients.get(key) is pooled:
@@ -322,21 +355,16 @@ def _at_a_distance(
     return at_a_distance
 
 
-async def _stream_with_body_cap(
-    client: httpx2.AsyncClient,
-    method: HttpMethod,
-    url: str,
-    params: Optional[Dict[str, Any]],
-    request_kwargs: Dict[str, Any],
-    max_body_bytes: Optional[int],
+async def _read_with_body_cap(
+    stream: AsyncContextManager[httpx2.Response], url: str, max_body_bytes: Optional[int],
 ) -> Response:
-    """Issue one request and read its body with a size cap: BodyTooLargeError
-    if it exceeds `max_body_bytes`, either declared via Content-Length or
-    observed during streaming. None for no cap.
+    """The response of `stream`, with its body: BodyTooLargeError if it exceeds
+    `max_body_bytes`, either declared via Content-Length or observed during
+    streaming. None for no cap.
 
-    `params` comes apart from `url`, which is logged: it can hold an API key.
+    `url` is logged: without the `params`, that can hold an API key.
     """
-    async with client.stream(method, _with_params(url, params), **request_kwargs) as resp:
+    async with stream as resp:
         try:
             declared = int(resp.headers.get("content-length") or 0)
         except ValueError:
@@ -408,15 +436,23 @@ async def _request_httpx(
     if domain is None:
         domain = _extract_domain(url)
     key = _client_key(domain, http2, verify_ssl)
-    _pooled_client(owner, key, http2, verify_ssl)  # now: a proxy that cannot be one is not a failed attempt
+    full_url = _with_params(url, params)
+    # Now: a proxy that cannot be one is not a failed attempt.
+    if isinstance(owner, _SitesOwner):
+        owner.prepare()
+    else:
+        _pooled_client(owner, key, http2, verify_ssl)
 
     async def send() -> Response:
+        if isinstance(owner, _SitesOwner):
+            return await _read_with_body_cap(
+                _stream_by_site(owner, jar, apart, method, full_url, **request_kwargs), url, max_body_bytes)
         while True:  # again if the client was replaced before it had sent anything
             async with _domain_client(owner, domain, jar, http2, verify_ssl) as (client, trace):
                 if apart is not None:
                     trace = _at_a_distance(client, trace, owner.turns, _site(url), apart)
-                return await _stream_with_body_cap(
-                    client, method, url, params, {**request_kwargs, "extensions": {"trace": trace}}, max_body_bytes)
+                return await _read_with_body_cap(
+                    client.stream(method, full_url, extensions={"trace": trace}, **request_kwargs), url, max_body_bytes)
 
     closings = owner.closings
     try:
@@ -431,14 +467,16 @@ async def _request_httpx(
             retry=retry,
             total_timeout=total_timeout,
             rate_limit=rate_limit,
-            at_once=cast(int, _LIMITS.max_connections),
+            at_once=_MAX_CONNECTIONS,
             client=key,
         )
     finally:
         # The closing may have been the last: what this call opened after it
         # would stay open.
-        if owner.closings != closings and key in owner.domain_clients and not owner.domain_clients[key].attempts:
-            owner.retire(key)
+        if owner.closings != closings:
+            for key in [key] if not isinstance(owner, _SitesOwner) else list(owner.domain_clients):
+                if key in owner.domain_clients and not owner.domain_clients[key].attempts:
+                    owner.retire(key)
 
 
 async def _response_or_none(
@@ -477,10 +515,10 @@ async def _response_or_none(
 
 
 class AsyncRequest(AsyncContextManager['AsyncRequest']):
-    """Context manager for HTTP requests with a long-lived pooled client.
+    """Context manager for HTTP requests that share connections and cookies.
 
-    Use AsyncRequest when you want one persistent httpx2.AsyncClient across
-    many request calls (avoids the per-call client setup of make_request).
+    It keeps its connections for the next calls: 20 for each site, and 200 in
+    all, or fewer if other AsyncRequest are open in the process.
     Per-call values for headers, cookies, proxy, etc. are honoured: pass
     them to `.request()` and they apply to that call only.
 
@@ -507,7 +545,7 @@ class AsyncRequest(AsyncContextManager['AsyncRequest']):
         self._http2 = http2
         _seconds_apart(rate_limit)  # a wrong one is an error here
         self._rate_limit = rate_limit
-        self._owner = _Owner()
+        self._owner = _SitesOwner(partial(_new_client, None, http2, verify_ssl), http2)
 
     async def request(
         self,

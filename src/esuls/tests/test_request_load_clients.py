@@ -20,10 +20,19 @@ async def test_some_clients_that_ask_many_domains():
 
 
 async def test_an_async_request_that_asks_many_domains():
-    """It has 20 connections in all."""
+    """It has 200 connections in all."""
     async with sites(40) as (_, urls):
         result = await run("bursts", urls=urls, domains=5, calls=10, kind="AsyncRequest")
-        assert nobody_failed(result) and result.files < 50, result
+        assert nobody_failed(result) and result.files < 230, result
+
+
+@pytest.mark.parametrize("load, owners", [("sessions", 48), ("bursts", 90)])
+async def test_many_async_requests_on_many_sites(load, owners):
+    """Together, or one after the other and kept open: no more files than with 20 connections, 10 not used, for each."""
+    async with sites(60) as (_, urls):
+        options = {} if load == "sessions" else {"domains": 60, "calls": 1}
+        result = await run(load, urls=[url + "?wait=0.1" for url in urls], owners=owners, kind="AsyncRequest", **options)
+        assert nobody_failed(result), result
 
 
 async def test_event_loops_in_threads():

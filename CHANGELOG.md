@@ -7,6 +7,12 @@ What to look for in a program:
 
 - A call cancelled as it began an HTTP/2 connection could make another to that site raise an error of `h2`: now it is
   repeated, as after any failure of the network.
+- An `AsyncRequest` is as fast as `make_request` with many sites: 1000 calls at once to 200 sites, that answer in
+  50-200 ms, take 1 to 2 s, and took 7 with http and 12 to 14 with https and HTTP/2. It has 20 connections for each
+  site and 200 in all, where it had 20 in all; with other `AsyncRequest` open in the process, fewer:
+  [Limits](https://github.com/IperGiove/essential/blob/main/docs/requests.md#limits).
+- One site that hangs no longer stops the other calls of its `AsyncRequest`: it takes 10 of them, or 200 with HTTP/2.
+- An `AsyncRequest` that was not closed can be used in another event loop: it lost the first calls.
 
 ## 0.39.0 — 2026-12-29
 

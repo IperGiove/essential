@@ -13,7 +13,7 @@ from ._errors import ClientClosedError
 from ._turns import _Turns
 
 if TYPE_CHECKING:
-    from ._httpx import _PooledClient
+    from ._sites import _PooledClient
     from ._playwright import _Chromium
 
 

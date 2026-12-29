@@ -451,7 +451,23 @@ has, for itself alone, the limits of `make_request`, `make_request_cffi` or
 
 - `make_request`: 20 connections for each domain. A call that waits longer than
   `timeout_request` for one fails that attempt.
-- `AsyncRequest`: 20 connections in all.
+- `AsyncRequest`: 20 connections for each site, wherever its calls come from,
+  redirects included, and 200 in all. Each `AsyncRequest` of the process that is
+  not closed has 20 of these 200 for itself, used or not: with 5 others one can
+  have 100, and from 10 on each has 20 in all. A program often cannot open
+  more than 1024 files, and each connection is one. One that has more than its
+  part, as the others came later, gives them back only as its next calls end.
+  - To a site of HTTP/2 there is one connection, for all the calls. It opens a
+    second one only when the site closes the first.
+  - When they are all taken, the calls to the other sites wait, in turn by site,
+    and one that waits longer than `timeout_request` fails that attempt. So 10
+    sites that hang, with 20 calls or more to each, stop the others, or 200 that
+    hang in HTTP/2 or before they have said if they speak it. With 20
+    connections in all it takes one, or 20.
+  - A connection that is not used is closed when another site needs its place, or
+    at the first call after 30 s.
+  - Through a proxy of the environment they all go to the proxy: up to 200, where
+    `make_request` has 20 for each domain.
 - `make_request_cffi`: 10 requests with `verify_ssl=True`, and 10 more with
   `False`.
 - `make_request_playwright`: no limit.
@@ -633,6 +649,10 @@ asyncio.run(main())
 | Before | Now | For the old behaviour |
 |---|---|---|
 | A call could raise `h2.exceptions.ProtocolError`, if another was cancelled as it began their HTTP/2 connection | It is repeated, as after any failure of the network | |
+| An `AsyncRequest` had 20 connections in all | 20 for each site and 200 in all, or fewer if there are others: see [Limits](#limits). Many calls at once to many sites end sooner, and each site gets more of them at once: 20, where it had its part of 20 | `limit=20` in `run_parallel`: 20 calls at a time |
+| An `AsyncRequest` had up to 20 open files, and 10 when it was not used | Up to 200 for one alone, also when it is not used | The same `limit`; and close it, or use `async with`, when its calls are over |
+| Through a proxy of the environment, `HTTPS_PROXY`, an `AsyncRequest` had 20 connections to the proxy | Up to 200. One tunnel carries the calls to a site of HTTP/2, where there were up to 20: if the site closes it just as they go, that attempt of all of them fails | The same `limit` |
+| An `AsyncRequest` used in a second event loop, without having been closed, lost the first calls with "Event loop is closed" | It opens new connections | |
 
 ## Upgrading from 0.37
 
