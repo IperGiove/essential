@@ -5,8 +5,9 @@
 What to look for in a program:
 [From 0.39](https://github.com/IperGiove/essential/blob/main/docs/requests.md#upgrading-from-039).
 
-- A call cancelled as it began an HTTP/2 connection could make another to that site raise an error of `h2`: now it is
-  repeated, as after any failure of the network.
+- A call could raise an error of `h2`, and stop a whole `gather`: if another was cancelled as it began their HTTP/2
+  connection, or if the site broke HTTP/2 while it sent the body. Now it is a failure of the network as any other:
+  repeated, POST and PATCH only with `retry_post=True`.
 
 ## 0.39.0 — 2026-12-29
 
