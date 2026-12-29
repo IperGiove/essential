@@ -302,7 +302,7 @@ def test_what_h2_refuses_is_refused_before():
     names = [b"te", b"TE", b" Te ", b"host", b" Host", b"x-a", b"connection", b"upgrade", b"transfer-encoding",
              b"", b" ", b":", b":path", b" :authority", b":status", b":protocol", b":x", b"content-length"]
     values = [b"", b" ", b"trailers", b" Trailers ", b"gzip", b"trailers, gzip", b"site.test", b"5", b"-1", b"a; b=c",
-              b"a\tb", b"\xe8", b"x" * 1200]
+              b"a\tb", b"a\0b", b"\xe8", b"x" * 1200, b"0", b" 007 "]
 
     def ours_alone(name, value):
         """What h2 takes, or takes off, and is refused all the same."""
