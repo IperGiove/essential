@@ -337,10 +337,13 @@ With `make_request`, `AsyncRequest` and `Client("httpx")`, of the wrong headers:
   a `:` or a control character (a tab, `\x01`, `\x7f`) in a name, and a line break or
   a `\0` in a value. The other calls on the connection go on.
 - `TE`, if it is not `trailers`, is the same with HTTP/2; a site of HTTP/1.1 is
-  sent it.
+  sent it. HTTP/1.1 refuses some more characters, as `(` in a name.
+- A `Content-Length` that is not a number is the same with both. With HTTP/2 one that
+  is not that of the body is sent, and the site may close the connection for all the
+  calls on it: leave it out, it is written for you.
 - Spaces and line breaks at the two ends of a name or of a value are taken off with
-  HTTP/2, and make the call fail with HTTP/1.1: `strip()` a token that you read from
-  a file.
+  HTTP/2, but not of the name `Host`, and make the call fail with HTTP/1.1: `strip()`
+  a token that you read from a file.
 
 ```python
 import asyncio
@@ -675,7 +678,7 @@ With HTTP/1.1 nothing changes.
 |---|---|---|
 | In `make_request` and `Client`, a header that is refused before it is sent, as `TE: gzip`, made its call fail, and could spoil the connection: the next calls on it, or those in progress, failed too | Only its call fails, with the same error | |
 | A header with an empty name raised `IndexError` | The call fails as with HTTP/1.1: it returns `None`, or raises `NetworkError` in a `Client`. See [When it fails](#when-it-fails) | |
-| A line break or a `\0` inside the value of a header, or a space, a `:` or a control character (a tab, `\x01`, `\x7f`) inside its name, was sent: the site could close the connection, for all the calls on it | It is not sent, and only its call fails, as with HTTP/1.1. Also with a site that accepted it | |
+| A line break or a `\0` inside the value of a header, or a space, a `:` or a control character (a tab, `\x01`, `\x7f`) inside its name, or a `Content-Length` that is not a number, was sent: the site could close the connection, for all the calls on it | It is not sent, and only its call fails, as with HTTP/1.1. Also with a site that accepted it | |
 
 ## Upgrading from 0.39
 

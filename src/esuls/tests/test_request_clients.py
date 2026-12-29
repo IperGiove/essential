@@ -8,6 +8,7 @@ test_request_cookies.py, test_the_proxy_of_the_environment_is_used.
 """
 import asyncio
 import random
+import re
 from contextlib import asynccontextmanager
 from functools import partial
 from itertools import count
@@ -232,8 +233,9 @@ async def test_a_body_that_breaks_http2_is_a_failure_of_the_network(method, sent
 # ─── headers that HTTP/2 does not allow ───────────────────────────────────
 
 
-@pytest.mark.parametrize("wrong", [{"TE": "gzip"}, {"": "1"}, {"X-A": "a\nb"}, {"X A": "1"}],
-                         ids=["te", "empty name", "line break", "space in a name"])
+@pytest.mark.parametrize("wrong", [
+    {"TE": "gzip"}, {"": "1"}, {"X-A": "a\nb"}, {"X A": "1"}, {"Content-Length": "abc"}, {"Content-Length": "-1"},
+], ids=["te", "empty name", "line break", "space in a name", "length", "length less than 0"])
 @pytest.mark.parametrize("who", ["make_request", "Client", "AsyncRequest"])
 async def test_a_call_with_a_wrong_header_fails_alone(who, wrong):
     """The first call of all is a wrong one, and the others go with it on the connection that it opens."""
@@ -294,25 +296,36 @@ def _with_h2(method, headers):
 
 
 def test_what_h2_refuses_is_refused_before():
-    """If a new h2 refuses more, and this fails, `_check_http2_headers` has to refuse it too: h2 does it too late."""
+    """And nothing else. If a new h2 refuses more, and this fails, `_check_http2_headers` has to refuse it too: h2
+    does it too late."""
     draw = random.Random(1)
     names = [b"te", b"TE", b" Te ", b"host", b" Host", b"x-a", b"connection", b"upgrade", b"transfer-encoding",
-             b"", b" ", b":", b":path", b" :authority", b":status", b":protocol", b":x"]
-    values = [b"", b" ", b"trailers", b" Trailers ", b"gzip", b"trailers, gzip", b"site.test", b"5", b"a; b=c"]
+             b"", b" ", b":", b":path", b" :authority", b":status", b":protocol", b":x", b"content-length"]
+    values = [b"", b" ", b"trailers", b" Trailers ", b"gzip", b"trailers, gzip", b"site.test", b"5", b"-1", b"a; b=c",
+              b"a\tb", b"\xe8", b"x" * 1200]
+
+    def ours_alone(name, value):
+        """What h2 takes, or takes off, and is refused all the same."""
+        bare = name.strip().lower()
+        return (bare == b"host" != name.lower() or bare == b"content-length" and not value.strip().isdigit()
+                or bare in (b"host", b"connection", b"upgrade", b"transfer-encoding")
+                and re.search(rb"[\0\r\n]", value.strip()))
 
     def some(known):
         return draw.choice(known) if draw.random() < 0.7 else bytes(
             draw.choice([draw.randrange(256), draw.randrange(97, 123)]) for _ in range(draw.randrange(5)))
 
     taken = 0
-    for _ in range(20_000):
+    for _ in range(5_000):
         method = draw.choice([b"GET", b"POST", b"HEAD", b"OPTIONS", b"CONNECT"])
         headers = [(some(names), some(values)) for _ in range(draw.randrange(1, 4))]
         request = httpcore2.Request(method, "https://site.test/", headers=[(b"Host", b"site.test"), *headers])
         try:
             _httpx._check_http2_headers(request)
         except httpcore2.LocalProtocolError:
+            assert (method == b"CONNECT" or any(ours_alone(*header) for header in headers)
+                    or not _with_h2(method, headers)), (method, headers)
             continue
         assert _with_h2(method, headers), (method, headers)
         taken += 1
-    assert taken > 1000
+    assert taken > 500

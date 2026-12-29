@@ -273,6 +273,8 @@ def _check_http2_headers(request: httpcore2.Request) -> None:
             raise httpcore2.LocalProtocolError(f"Illegal header value {value!r}")
         if bare == b"te" and inside.lower() != b"trailers":
             raise httpcore2.LocalProtocolError(f"Invalid value for TE header: {inside!r}")
+        if bare == b"content-length" and not inside.isdigit():
+            raise httpcore2.LocalProtocolError(f"Invalid value for Content-Length header: {inside!r}")
 
 
 async def _raise_bad_location(request: httpx2.Request, response: httpx2.Response) -> NoReturn:
