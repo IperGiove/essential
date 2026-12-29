@@ -15,7 +15,6 @@ import math
 import re
 import ssl
 import time
-from h2.connection import H2Connection
 from h2.exceptions import ProtocolError
 from loguru import logger
 import httpcore2
@@ -65,9 +64,7 @@ _USER_AGENT = (
     " (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
 )
 
-# What a site of HTTP/2 can close the connection for (RFC 9113, 8.2.1). A name with a ":" before is for h2 to refuse.
-_HTTP2_NAME = re.compile(rb":?[!-9;-~]+")
-_NOT_IN_A_VALUE = re.compile(rb"[\0\r\n]")
+_HTTP2_NAME = re.compile(rb"[!-9;-~]+")  # RFC 9113, 8.2.1
 
 
 @lru_cache(maxsize=1)
@@ -262,22 +259,20 @@ async def _stream_by_site(
 
 
 def _check_http2_headers(request: httpcore2.Request) -> None:
-    """An error for the headers that HTTP/2 does not allow, before the connection has them: there one call harms the
-    others. Of those that h2 refuses, as `TE: gzip`, the ones before the wrong one would already be in its
-    compression table and not in the site's. The others it sends, and the site may close the connection."""
-    for name, value in request.headers:  # without the spaces around, that h2 takes off
-        if not _HTTP2_NAME.fullmatch(name.strip()):
+    """An error for what HTTP/2 does not allow, before the connection has it: there one call harms the others. Some
+    h2 refuses, as `TE: gzip`, but it has already put the headers before in its compression table, and the site has
+    not. The rest it sends, and the site may close the connection. A test compares this with h2, that has no way to
+    ask it without compressing them all, and that takes longer than the rest of the call."""
+    if request.method.strip() == b"CONNECT":
+        raise httpcore2.LocalProtocolError("CONNECT is for a proxy")
+    for name, value in request.headers:
+        bare, inside = name.strip().lower(), value.strip()  # as h2 sends them
+        if not _HTTP2_NAME.fullmatch(bare) or bare == b"host" != name.lower():  # that httpcore2 does not take for it
             raise httpcore2.LocalProtocolError(f"Illegal header name {name!r}")
-        if _NOT_IN_A_VALUE.search(value.strip()):
+        if b"\n" in inside or b"\r" in inside or b"\0" in inside:
             raise httpcore2.LocalProtocolError(f"Illegal header value {value!r}")
-    host = next((value for name, value in request.headers if name.lower() == b"host"), b"")
-    try:
-        H2Connection().send_headers(1, [  # as httpcore2 does
-            (b":method", request.method), (b":authority", host),
-            (b":scheme", request.url.scheme), (b":path", request.url.target),
-            *((name, value) for name, value in request.headers if name.lower() != b"host")])
-    except ProtocolError as e:
-        raise httpcore2.LocalProtocolError(str(e)) from e
+        if bare == b"te" and inside.lower() != b"trailers":
+            raise httpcore2.LocalProtocolError(f"Invalid value for TE header: {inside!r}")
 
 
 async def _raise_bad_location(request: httpx2.Request, response: httpx2.Response) -> NoReturn:

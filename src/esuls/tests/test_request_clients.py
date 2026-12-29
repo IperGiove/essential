@@ -7,12 +7,16 @@ with smaller numbers; here are the numbers themselves. HTTP_PROXY is in
 test_request_cookies.py, test_the_proxy_of_the_environment_is_used.
 """
 import asyncio
+import random
 from contextlib import asynccontextmanager
 from functools import partial
 from itertools import count
 from types import SimpleNamespace
 
+import httpcore2
 import pytest
+from h2.config import H2Configuration
+from h2.connection import H2Connection
 from loguru import logger
 
 from esuls.request_cli import (
@@ -203,8 +207,6 @@ async def test_a_cancelled_call_does_not_stop_the_others_on_its_http2_connection
 @pytest.mark.parametrize("method, sent", [("GET", 3), ("POST", 1)])
 async def test_a_body_that_breaks_http2_is_a_failure_of_the_network(method, sent):
     """It is shorter than the site said: httpcore2 lets the error of h2 through, once it has the headers."""
-    from h2.config import H2Configuration
-    from h2.connection import H2Connection
     from h2.events import RequestReceived
 
     class Short(Http2Server):
@@ -276,3 +278,41 @@ async def test_the_spaces_around_a_header_are_no_error_with_http2():
     async with sites(tls=True, kind=Http2Server) as (server, [url]), Client(verify_ssl=False) as client:
         assert await client.get(url, headers={" X-A ": " token\n"})
         assert server.requests[0].headers["x-a"] == "token"
+
+
+def _with_h2(method, headers):
+    """Whether h2 sends them, as httpcore2 gives them to it, and h2 as a site takes them."""
+    site, client = H2Connection(H2Configuration(client_side=False, header_encoding=None)), H2Connection()
+    client.initiate_connection()
+    try:
+        client.send_headers(1, [(b":method", method), (b":authority", b"site.test"), (b":scheme", b"https"),
+                                (b":path", b"/"), *(h for h in headers if h[0].lower() != b"host")])
+        site.receive_data(client.data_to_send())
+    except Exception:
+        return False
+    return True
+
+
+def test_what_h2_refuses_is_refused_before():
+    """If a new h2 refuses more, and this fails, `_check_http2_headers` has to refuse it too: h2 does it too late."""
+    draw = random.Random(1)
+    names = [b"te", b"TE", b" Te ", b"host", b" Host", b"x-a", b"connection", b"upgrade", b"transfer-encoding",
+             b"", b" ", b":", b":path", b" :authority", b":status", b":protocol", b":x"]
+    values = [b"", b" ", b"trailers", b" Trailers ", b"gzip", b"trailers, gzip", b"site.test", b"5", b"a; b=c"]
+
+    def some(known):
+        return draw.choice(known) if draw.random() < 0.7 else bytes(
+            draw.choice([draw.randrange(256), draw.randrange(97, 123)]) for _ in range(draw.randrange(5)))
+
+    taken = 0
+    for _ in range(20_000):
+        method = draw.choice([b"GET", b"POST", b"HEAD", b"OPTIONS", b"CONNECT"])
+        headers = [(some(names), some(values)) for _ in range(draw.randrange(1, 4))]
+        request = httpcore2.Request(method, "https://site.test/", headers=[(b"Host", b"site.test"), *headers])
+        try:
+            _httpx._check_http2_headers(request)
+        except httpcore2.LocalProtocolError:
+            continue
+        assert _with_h2(method, headers), (method, headers)
+        taken += 1
+    assert taken > 1000
