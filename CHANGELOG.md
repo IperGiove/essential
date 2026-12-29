@@ -14,6 +14,8 @@ What to look for in a program:
   [Limits](https://github.com/IperGiove/essential/blob/main/docs/requests.md#limits).
 - 20 calls to a site that hangs took all the connections of an `AsyncRequest`, and its calls to the other sites
   failed. If no other `AsyncRequest` is open it now takes 10 such sites; from 10 open on, one is still enough.
+- In an `AsyncRequest`, a call with a header that HTTP/2 does not allow, as `TE: gzip`, could make the other calls on
+  its connection fail. Now it fails alone.
 - An `AsyncRequest` used in a second event loop without having been closed lost the first calls. It loses none.
 
 ## 0.39.0 — 2026-12-29

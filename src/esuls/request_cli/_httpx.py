@@ -5,7 +5,7 @@ from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from functools import lru_cache, partial
 from http.cookiejar import Cookie, CookieJar
-from typing import Union, Optional, Dict, Any, AsyncContextManager
+from typing import Union, Optional, Dict, Any, AsyncContextManager, NoReturn
 from urllib.parse import unquote
 import asyncio
 import copy
@@ -14,7 +14,7 @@ import json
 import math
 import ssl
 import time
-from h2.events import StreamReset
+from h2.connection import H2Connection
 from h2.exceptions import ProtocolError
 from loguru import logger
 import httpx2
@@ -220,7 +220,6 @@ async def _stream_by_site(
     while True:  # as in `_domain_client`, again if the client was replaced before it had sent anything
         waiting = asyncio.timeout_at(None)
         pooled: Optional[_SiteClient] = None
-        lost = False
         try:
             async with waiting:
                 pooled = await owner.take(
@@ -231,6 +230,8 @@ async def _stream_by_site(
                     request = client.build_request(method, url, timeout=timeout, **kwargs)
                 if apart is not None and not redirects:
                     trace = _at_a_distance(client, trace, owner.turns, _site(url), apart)
+                if pooled.shared:
+                    _check_http2_headers(request)
                 request.extensions = {**request.extensions, "trace": trace}
                 # Not the credentials in the URL of a redirect: httpx2 does not send them.
                 response = await client.send(
@@ -240,7 +241,7 @@ async def _stream_by_site(
                         yield response
                         return
                     if response.next_request is None:
-                        raise _bad_location(request, response)
+                        await _raise_bad_location(request, response)
                     if redirects == client.max_redirects:
                         raise httpx2.TooManyRedirects("Exceeded maximum allowed redirects.", request=request)
                     await response.aread()
@@ -251,23 +252,31 @@ async def _stream_by_site(
         except TimeoutError:
             if not waiting.expired():
                 raise
-        except (httpx2.TransportError, ProtocolError) as e:
-            reason = e.__cause__.args if e.__cause__ is not None else ()
-            lost = not (reason and isinstance(reason[0], StreamReset))  # that is of one request in HTTP/2
-            raise
         finally:
             if pooled is not None:
-                owner.leave(pooled, waiting, lost)
+                owner.leave(pooled, waiting)
 
 
-def _bad_location(request: httpx2.Request, response: httpx2.Response) -> httpx2.RemoteProtocolError:
-    """The error of httpx2, that does not raise it if it does not follow the redirects."""
-    why = "."
+def _check_http2_headers(request: httpx2.Request) -> None:
+    """The error of h2 for the headers that it refuses, as `TE: gzip`, before the connection has them. There, those
+    that come before the wrong one would already be in its compression table and not in the site's: the next
+    requests, of other calls, would arrive with wrong headers, or be the end of the connection."""
+    headers = [(name.lower(), value) for name, value in request.headers.raw
+               if name.lower() not in (b"host", b"transfer-encoding")]  # that httpcore2 does not send
     try:
-        request.url.join(response.headers["Location"])
-    except httpx2.InvalidURL as e:
-        why = f": {e}."
-    return httpx2.RemoteProtocolError(f"Invalid URL in location header{why}", request=request)
+        H2Connection().send_headers(1, [
+            (b":method", request.method.encode()), (b":authority", request.url.netloc),
+            (b":scheme", request.url.raw_scheme), (b":path", request.url.raw_path), *headers])
+    except ProtocolError as e:
+        raise httpx2.LocalProtocolError(str(e), request=request) from e
+
+
+async def _raise_bad_location(request: httpx2.Request, response: httpx2.Response) -> NoReturn:
+    """The error of httpx2, that raises it only if it follows the redirects: here it does, with the same answer."""
+    same = httpx2.MockTransport(lambda _: httpx2.Response(response.status_code, headers=response.headers))
+    async with httpx2.AsyncClient(transport=same, trust_env=False) as client:
+        await client.send(request, follow_redirects=True)
+    raise AssertionError("httpx2 followed it")
 
 
 def _close_idle_clients(owner: _Owner, most: float) -> None:

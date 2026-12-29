@@ -456,17 +456,18 @@ has, for itself alone, the limits of `make_request`, `make_request_cffi` or
   not closed has 20 of these 200 for itself, used or not: with 5 others one can
   have 100, and from 10 on each has 20 in all. A program often cannot open
   more than 1024 files, and each connection is one. One that has more than its
-  part, as the others came later, gives them back as its next calls end, or when
-  it is closed.
+  part, as the others came later, gives them back as its next calls end, when a
+  site needs a new one, or when it is closed.
   - To a site of HTTP/2 there is one connection, for all the calls, and a new one
-    when that fails or the site closes it.
+    when that fails or the site closes it. A call that fails alone, as for a
+    wrong redirect or a header that HTTP/2 does not allow, leaves it to the others.
   - When they are all taken, the calls to the other sites wait, in turn by site,
     and one that waits longer than `timeout_request` fails that attempt. So 10
     sites that hang, with 20 calls or more to each, stop the others, or 200 that
     hang in HTTP/2 or before they have said if they speak it. With 20
     connections in all it takes one, or 20.
-  - A connection that is not used is closed when another site needs its place, or
-    at the first call after 30 s.
+  - A connection that is not used is closed when another site needs its place, as
+    many as its calls can use, or at the first call after 30 s.
   - Through a proxy of the environment they all go to the proxy: up to 200, where
     `make_request` has 20 for each domain.
   - A call with `proxy=` has a connection of its own, out of all these limits:
@@ -652,6 +653,7 @@ asyncio.run(main())
 | Before | Now | For the old behaviour |
 |---|---|---|
 | A call could raise an error of `h2` (`ProtocolError`, or one of its subclasses): if another was cancelled as it began their HTTP/2 connection, or if the site broke HTTP/2 while it sent the body | It is a failure of the network as any other: repeated, POST and PATCH only with `retry_post=True`, and if no attempt is left the call returns `None`, or raises `NetworkError` in a `Client` | |
+| In an `AsyncRequest`, a header that HTTP/2 does not allow, as `TE: gzip`, made its call fail, and could spoil the connection: the next calls on it, or those in progress, failed too | Only its call fails | |
 | An `AsyncRequest` had 20 connections in all | 20 for each site and 200 in all, or fewer if there are others: see [Limits](#limits). Many calls at once to many sites end sooner, and each site gets more of them at once: 20, where it had its part of 20 | `limit=20` in `run_parallel`: 20 calls at a time |
 | An `AsyncRequest` had up to 20 open files, and 10 when it was not used | Up to 200 connections for one alone, also when it is not used, and each is an open file | The same `limit`; and close it, or use `async with`, when its calls are over |
 | Through a proxy of the environment, `HTTPS_PROXY`, an `AsyncRequest` had 20 connections to the proxy | Up to 200. One tunnel carries the calls to a site of HTTP/2, where there were up to 20: if the site closes it just as they go, that attempt of all of them fails | The same `limit` |

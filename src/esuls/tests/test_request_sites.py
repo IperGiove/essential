@@ -1,9 +1,11 @@
 """The connections of an AsyncRequest (`_sites.py`): how many to a site and in all, who waits for whom,
 and that none is lost. A call has one attempt: nothing is the work of a retry."""
 import asyncio
+import random
 import time
 from contextlib import asynccontextmanager
 from itertools import count
+from types import SimpleNamespace
 
 import httpcore2
 import httpx2
@@ -55,8 +57,7 @@ async def twenty_in_all():
     del others
 
 
-def is_empty(client):
-    owner = client._owner
+def is_empty(owner):
     return not (owner._count or owner._sites or owner._hungry or owner.domain_clients or owner.background)
 
 
@@ -157,6 +158,27 @@ async def test_an_http2_request_that_fails_alone_leaves_the_connection_to_the_ot
         for _ in range(3):
             assert not await asked(client, url + "bad")
             assert await asked(client, url)
+        assert server.accepted == 1
+
+
+@pytest.mark.parametrize("bad", [
+    {"headers": {"X-New": "one", "TE": "gzip"}}, {"method": "POST", "json_data": "x" * 50_000}, {"params": {"to": "bad"}},
+], ids=["a header that h2 refuses", "an upload that the site stops", "a bad Location"])
+async def test_a_call_that_fails_alone_does_not_open_a_connection(bad):
+    """While others are in progress. h2 would have compressed the header before the wrong one, that arrives later."""
+    def reply(request):
+        if "to=bad" in request.target:
+            return 302, ["Location: http://[bad"], b""
+        return DROP if request.method == "POST" else 200, [], b""
+
+    async with sites(**HTTP2, reply=reply) as (server, [url]), AsyncRequest(verify_ssl=False) as client:
+        long = asked(client, url + "?wait=0.5")
+        await soon(lambda: server.requests)
+        for _ in range(3):
+            assert not await asked(client, url, **bad)
+            assert await asked(client, url, headers={"X-New": "one"})
+            assert server.requests[-1].headers["x-new"] == "one"
+        assert await long
         assert server.accepted == 1
 
 
@@ -314,6 +336,29 @@ async def test_only_the_unused_connections_that_are_needed_are_closed(at_most):
         assert (server.connections, new.connections, new.accepted) == (8, 2, 2)
 
 
+async def test_a_new_https_site_has_its_connections_when_the_others_are_not_used(at_most):
+    """They wait to see if it speaks HTTP/2: when it does not, all together."""
+    at_most(5, 10)
+    async with (sites(10) as (_, urls), sites(tls=True, hold=asyncio.Event()) as (new, [url]),
+                AsyncRequest(verify_ssl=False) as client):
+        assert all(await asyncio.gather(*[asked(client, there + "?wait=0.1") for there in urls]))
+        calls = [asked(client, url) for _ in range(20)]
+        await soon(lambda: len(new.requests) == 5)
+        new.hold.set()
+        assert all(await asyncio.gather(*calls))
+
+
+async def test_an_async_request_with_more_than_its_part_gives_back_what_it_does_not_use(at_most):
+    """The others came later: it closes more than one connection to open one."""
+    at_most(2, 10)
+    async with sites(10) as (server, urls), sites() as (_, [new]), AsyncRequest() as client:
+        assert all(await asyncio.gather(*[asked(client, url + "?wait=0.1") for url in urls]))
+        others = [AsyncRequest() for _ in range(4)]
+        assert await asked(client, new, timeout_request=1)
+        assert server.connections == 1
+        del others
+
+
 async def test_a_redirect_does_not_wait_for_the_rate_limit(server):
     async with AsyncRequest(rate_limit=0.2) as client:
         server.reply = lambda request: (
@@ -370,7 +415,7 @@ async def test_a_call_cancelled_at_any_step(at_most, site, which):
                 results = await asyncio.gather(*calls, return_exceptions=True)
             if site != "http2":  # with it, a call cancelled as it writes closes the connection of all: httpcore2
                 assert all(results[:which] + results[which + 1:]), steps
-            assert is_empty(client), steps
+            assert is_empty(client._owner), steps
             if not isinstance(results[which], asyncio.CancelledError):
                 break
         assert steps > 10
@@ -382,7 +427,7 @@ async def test_a_client_closed_while_its_calls_wait():
         await soon(lambda: len(server.requests) == 60)
         await client.__aexit__(None, None, None)
         assert not any(await asyncio.gather(*calls))
-        await soon(lambda: is_empty(client))
+        await soon(lambda: is_empty(client._owner))
 
 
 def test_an_event_loop_after_another():
@@ -406,12 +451,113 @@ def test_an_event_loop_after_another():
     asyncio.run(main())
 
 
+class NoClient:
+    async def aclose(self):
+        for _ in range(random.randrange(4)):
+            await asyncio.sleep(0)
+
+
+def nobody_waits_for_nothing(owner):
+    in_pool = set(owner.domain_clients.values())
+    clients = [client for site in owner._sites.values() for client in site.clients]
+    assert owner._count == sum(client.connections for client in clients)
+    useful = 0
+    for site in owner._sites.values():
+        there = in_pool.intersection(site.clients)
+        used = sum(client.connections for client in site.clients)
+        # More if a client had many attempts on HTTP/2, that pass to HTTP/1.1, as another is not closed yet.
+        assert used <= _sites._MAX_CONNECTIONS or any(client.connections > 1 for client in site.clients)
+        if waiting := sum(not place.done() for place in site.waiting.values()):
+            assert not any(client.shared or not client.attempts for client in there)
+            most = waiting if site.http1 else int(not there)
+            useful += max(0, min(most, _sites._MAX_CONNECTIONS - used))
+    if useful:
+        excess = min(owner._count - _sites._MAX_CONNECTIONS, sum(_sites._in_all.values()) - _sites._MAX_OF_ALL)
+        assert excess >= 0, "there is a free place"
+        closing = sum(client.connections for client in clients if client not in in_pool and not client.attempts)
+        assert closing >= useful + excess or all(client.attempts for client in in_pool), "one is not used"
+
+
+@pytest.mark.parametrize("seed", [1, 2, 93])
+async def test_nobody_waits_who_could_have_a_connection(at_most, seed):
+    """After any step of calls that come, are answered, fail and are cancelled, as others take the connections
+    in all and sites pass from HTTP/2 to HTTP/1.1."""
+    at_most(4, 10)
+    random.seed(seed)
+    owner, other = _sites._SitesOwner(NoClient, http2=True), _sites._SitesOwner(NoClient, http2=True)
+    urls = [httpx2.URL(f"{scheme}://site{n}/") for n in range(6) for scheme in ("http", "https")]
+    http2 = set(urls[1::4])
+    steps, calls, wrong = [], [], []
+
+    async def step():
+        steps.append(done := asyncio.get_running_loop().create_future())
+        await done
+
+    async def may_fail(client, event):
+        if random.random() < 0.1:
+            owner.sees(client, event, {"exception": httpcore2.ReadError()})
+            await step()
+            raise httpcore2.ReadError
+
+    async def call(url):
+        client = await owner.take(url, attempt := asyncio.timeout_at(None), None)
+        try:
+            await step()
+            await may_fail(client, "connection.connect_tcp.failed")
+            if url in http2:
+                owner.sees(client, "http2.send_request_headers.complete", {})
+            else:
+                owner.sees(client, "http11.send_request_headers.started", {"request": SimpleNamespace(method=b"GET")})
+                assert client.connections >= min(_sites._MAX_CONNECTIONS, len(client.attempts))
+            await step()
+            await may_fail(client, "http2.receive_response_headers.failed")
+        finally:
+            owner.leave(client, attempt)
+
+    def ended(task):
+        calls.remove(task)
+        if not (task.cancelled() or isinstance(task.exception(), httpcore2.ReadError | None)):
+            wrong.append(task.exception())
+
+    for turn in range(3000):
+        match random.choices(["calls", "step", "cancel", "others", "protocol"], [3, 12, 1, 0.3, 0.6])[0]:
+            case "calls" if len(calls) < (60 if turn % 400 < 200 else 4):  # with 4 some are not used
+                url = random.choice(urls)
+                new = [asyncio.create_task(call(url)) for _ in range(random.choice([1, 1, 8]))]
+                calls += new
+                for task in new:
+                    task.add_done_callback(ended)
+            case "step" if steps:
+                done = steps.pop(random.randrange(len(steps)))
+                if not done.done():
+                    done.set_result(None)
+            case "cancel" if calls:
+                random.choice(calls).cancel()
+            case "others":
+                other._counts(random.randrange(11) - other._count)
+                owner._serve()  # as it does by itself every 0.1 s
+            case "protocol":
+                http2 ^= {random.choice(urls[1::2])}
+        for _ in range(random.randrange(3)):
+            await asyncio.sleep(0)
+            nobody_waits_for_nothing(owner)
+    while calls:
+        for done in steps:
+            if not done.done():
+                done.set_result(None)
+        steps.clear()
+        await asyncio.sleep(0)
+        nobody_waits_for_nothing(owner)
+    await owner.close()
+    assert is_empty(owner) and not wrong
+
+
 # ─── the same as httpx2 with one client ───────────────────────────────────
 
 
 @pytest.mark.parametrize("location, answers", [
     ("http://user:password@{host}/end", True),  # the credentials are not sent
-    ("http://{host}bad/", False), ("ftp://{host}/", False), ("/again", False), ("//{host}/end", True)])
+    ("http://{host}bad/", False), ("mailto:a@b", False), ("ftp://{host}/", False), ("/again", False), ("//{host}/end", True)])
 async def test_the_redirects_of_make_request(server, location, answers):
     """The errors in the log too."""
     seen, lines = [], []

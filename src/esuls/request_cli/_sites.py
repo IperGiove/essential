@@ -10,6 +10,9 @@ import asyncio
 import threading
 import time
 
+from h2.events import StreamReset
+from h2.exceptions import StreamClosedError
+import httpcore2
 import httpx2
 
 from ._state import _Owner
@@ -63,7 +66,6 @@ class _SiteClient(_PooledClient):
     opened: float = field(default_factory=time.monotonic)
     shared: bool = False    # an attempt in progress is on HTTP/2: others can join it
     connections: int = 1    # that it can have
-    closed_for: Optional[_Site] = None  # it was not used, and that needs its place
 
 
 @dataclass(eq=False)
@@ -72,7 +74,15 @@ class _Site:
     http1: bool             # it does not speak HTTP/2; if False, it does or nobody knows
     clients: list[_SiteClient] = field(default_factory=list)  # until they are closed
     waiting: OrderedDict[asyncio.Timeout, asyncio.Future[_SiteClient]] = field(default_factory=OrderedDict)
-    closing: int = 0        # clients that are being closed for it
+
+
+def _breaks(event: str, error: BaseException) -> bool:
+    """Whether a step that failed leaves a connection that cannot be used, and not only a request that failed."""
+    if event == "http2.send_request_body.failed" and isinstance(error, StreamClosedError):
+        return False  # the site has answered, or refused, before the end of the body
+    return (isinstance(error, Exception)  # not a cancelled call
+            and not isinstance(error, httpcore2.ConnectionNotAvailable)  # httpcore2 sends it again
+            and not (error.args and isinstance(error.args[0], StreamReset)))
 
 
 class _SitesOwner(_Owner):
@@ -92,7 +102,6 @@ class _SitesOwner(_Owner):
         self._first: Optional[httpx2.AsyncClient] = None
         self._timer: Optional[asyncio.TimerHandle] = None
         self._start(None)
-        self._counts(0)
 
     async def close(self, for_good: bool = False) -> None:
         await super().close(for_good)
@@ -104,10 +113,11 @@ class _SitesOwner(_Owner):
         self._loop = loop
         self._made = self._count = 0
         self._sites: dict[str, _Site] = {}
-        # Those that wait for the others, as the connections in all are taken, in turns.
+        # Those that could have one more client, as the connections in all are taken, in turns.
         self._hungry: OrderedDict[_Site, None] = OrderedDict()
-        self._timer = None
+        self._closing: set[_SiteClient] = set()  # out of the pool: they still have their places
         self.domain_clients.clear()
+        self._counts(0)
 
     def prepare(self) -> None:
         """Make the first client: if it cannot be, for the proxy in the environment, it is not a failed attempt."""
@@ -125,58 +135,54 @@ class _SitesOwner(_Owner):
         place = site.waiting[attempt] = loop.create_future()
         try:
             self._serve(site)
-            self._feed()
             async with asyncio.timeout(seconds):
                 return await place
         except BaseException as e:
             site.waiting.pop(attempt, None)
             if place.done() and not place.cancelled():
                 self.leave(place.result(), attempt)  # given just now
-            if not site.waiting:
-                self._hungry.pop(site, None)
-                self._forget(site)
-            self._looks()
+            self._serve(site)
+            self._forget(site)
             if isinstance(e, TimeoutError):
                 raise httpx2.PoolTimeout("no connection was free") from None
             raise
 
-    def leave(self, client: _SiteClient, attempt: asyncio.Timeout, lost: bool = False) -> None:
-        """`lost` if the attempt has lost its connection: httpcore2 keeps one of HTTP/2 open, with a
-        new one beside it, until the client is closed."""
+    def leave(self, client: _SiteClient, attempt: asyncio.Timeout) -> None:
         client.leaves(attempt)
-        if lost and self.domain_clients.get(client.key) is client:
-            self.retire(client.key)
         if client.attempts or self.domain_clients.get(client.key) is not client:
             return
         client.shared = False
         self.domain_clients[client.key] = self.domain_clients.pop(client.key)  # last: they go by last use
-        site = client.site
-        others_wait = len(self._hungry) > (site in self._hungry)
         if (client.connections > 1 or self._too_many()
-                or others_wait and (not site.waiting or time.monotonic() - client.opened > _KEPT_SECONDS)):
+                or time.monotonic() - client.opened > _KEPT_SECONDS and self._missing(but=client.site)):
             self.retire(client.key)
-        else:
-            self._serve(site)
+        self._serve(client.site)
 
     def sees(self, client: _PooledClient, event: str, info: dict[str, Any]) -> None:
-        if (not event.endswith(".send_request_headers.started")
-                or info["request"].method == b"CONNECT"):  # it asks a proxy for the way to the site
-            return
         assert isinstance(client, _SiteClient)
-        site, http2 = client.site, event.startswith("http2.")
-        if site.http1 or client.shared and http2:
-            return
-        client.shared = http2
-        if not http2:
-            site.http1 = True
+        site = client.site
+        if event.endswith(".failed"):
+            # httpcore2 keeps a broken connection of HTTP/2 open, with a new one beside it, until the client is closed.
+            if _breaks(event, info["exception"]) and self.domain_clients.get(client.key) is client:
+                self.retire(client.key)
+                self._serve(site)
+        elif event == "http2.send_request_headers.complete":  # not before: if h2 refuses them it is broken
+            if not site.http1 and not client.shared:
+                client.shared = True
+                self._serve(site)
+        elif (event == "http11.send_request_headers.started"
+                and info["request"].method != b"CONNECT"):  # it asks a proxy for the way to the site
             # The attempts that shared it, if it was seen on HTTP/2: httpcore2 gives them a connection each.
             more = min(_MAX_CONNECTIONS, len(client.attempts)) - client.connections
-            client.connections += more
-            self._counts(more)
-        self._serve(site)
+            if more > 0 or not site.http1:
+                site.http1, client.shared = True, False
+                client.connections += max(more, 0)
+                self._counts(max(more, 0))
+                self._serve(site)
 
     def retire(self, key: str) -> None:
         client = self.domain_clients.pop(key)
+        self._closing.add(client)
         self.in_background(self._close(client), key)
 
     def retire_unused(self, key: str) -> None:
@@ -184,77 +190,86 @@ class _SitesOwner(_Owner):
         for key in list(self.domain_clients):
             super().retire_unused(key)
 
-    async def _close(self, client: _PooledClient) -> None:
+    async def _close(self, client: _SiteClient) -> None:
         try:
             await client.close()
         finally:
-            assert isinstance(client, _SiteClient)
             site = client.site
-            if client.closed_for is not None:
-                client.closed_for.closing -= 1
             if self._sites.get(site.name) is site:  # not of another event loop
+                self._closing.remove(client)
                 site.clients.remove(client)
                 self._counts(-client.connections)
-                if site.waiting:
-                    self._hungry.setdefault(site)
-                self._feed()
+                self._serve(site)
                 self._forget(site)
 
-    def _serve(self, site: _Site) -> None:
-        """Give their client to those that wait for the site, first come first served."""
-        while self._gives(site):
-            pass
-
-    def _feed(self) -> None:
-        while self._hungry and self._room():
+    def _serve(self, site: Optional[_Site] = None) -> None:
+        """To call after every change, with the site that it is of. Then nobody waits who could have a client,
+        and if the connections in all are taken, those not used are being closed, as many as are of use."""
+        if site is not None:
+            while self._waits(site) and (free := self._to_join(site)) is not None:
+                self._give(site, free)
+            if self._wants(site):
+                self._hungry.setdefault(site)
+            else:
+                self._hungry.pop(site, None)
+        while self._hungry and self._places() > 0:
             site, _ = self._hungry.popitem(last=False)
-            if self._gives(site) and site.waiting:
+            if self._wants(site):
+                self._give(site, self._open(site))
+            if self._wants(site):
                 self._hungry[site] = None
-        self._looks()
-
-    def _looks(self) -> None:
-        """Again after a while, if somebody still waits for the others."""
+        while self._missing():
+            unused = next((client for client in self.domain_clients.values() if not client.attempts), None)
+            if unused is None:
+                break
+            self.retire(unused.key)
         if self._timer is not None and not self._hungry:
             self._timer.cancel()
             self._timer = None
         elif self._timer is None and self._hungry:
-            self._timer = asyncio.get_running_loop().call_later(_LOOK_SECONDS, self._looks_now)
+            self._timer = asyncio.get_running_loop().call_later(_LOOK_SECONDS, self._looks)
 
-    def _looks_now(self) -> None:
+    def _looks(self) -> None:
         self._timer = None
-        self._feed()
+        self._serve()
 
-    def _gives(self, site: _Site) -> bool:
-        while site.waiting:
-            attempt, place = next(iter(site.waiting.items()))
-            if not place.done():
-                client = self._client(site)
-                if client is None:
-                    return False
-                client.attempts[attempt] = False
-                place.set_result(client)
-            del site.waiting[attempt]
-            if not place.cancelled():
-                return True
+    def _waits(self, site: _Site) -> bool:
+        while site.waiting and next(iter(site.waiting.values())).done():  # cancelled just now
+            site.waiting.popitem(last=False)
+        return bool(site.waiting)
+
+    def _give(self, site: _Site, client: _SiteClient) -> None:
+        """To the first that waits."""
+        attempt, place = site.waiting.popitem(last=False)
+        client.attempts[attempt] = False
+        place.set_result(client)
+
+    def _there(self, site: _Site) -> list[_SiteClient]:
+        return [client for client in site.clients if self.domain_clients.get(client.key) is client]
+
+    def _to_join(self, site: _Site) -> Optional[_SiteClient]:
+        return next((client for client in reversed(self._there(site)) if client.shared or not client.attempts), None)
+
+    def _wants(self, site: _Site) -> int:
+        """How many more clients can be of use to those that wait for it, now."""
+        most = len(site.waiting) if self._waits(site) else 0
+        if not site.http1:  # the others wait to see what the first one speaks
+            most = 0 if self._there(site) else min(most, 1)
+        return max(0, min(most, _MAX_CONNECTIONS - sum(client.connections for client in site.clients)))
+
+    def _missing(self, but: Optional[_Site] = None) -> bool:
+        """Whether the hungry sites want more places than those of the clients that are being closed."""
+        if not self._hungry:
+            return False
+        places = self._places() + sum(client.connections for client in self._closing if not client.attempts)
+        for site in self._hungry:
+            if site is not but:
+                places -= self._wants(site)
+                if places < 0:
+                    return True
         return False
 
-    def _client(self, site: _Site) -> Optional[_SiteClient]:
-        there = [client for client in site.clients if self.domain_clients.get(client.key) is client]
-        for client in reversed(there):
-            if client.shared or not client.attempts:
-                return client
-        more = _MAX_CONNECTIONS - sum(client.connections for client in site.clients)
-        if there and not site.http1 or more <= 0:
-            return None
-        if not self._room():
-            self._hungry.setdefault(site)
-            self._looks()
-            idle = next((client for client in self.domain_clients.values() if not client.attempts), None)
-            if idle is not None and site.closing < min(more if site.http1 else 1, len(site.waiting)):
-                site.closing += 1
-                idle.closed_for = site
-                self.retire(idle.key)
-            return None
+    def _open(self, site: _Site) -> _SiteClient:
         self._made += 1
         made, self._first = self._first or self._new_client(), None
         client = _SiteClient(made, key=f"{site.name}#{self._made}", site=site)
@@ -272,8 +287,9 @@ class _SitesOwner(_Owner):
         with _guard:
             _in_all[self] = max(_MAX_CONNECTIONS, self._count)
 
-    def _room(self) -> bool:
-        return self._count < _MAX_CONNECTIONS or self._of_all() < _MAX_OF_ALL
+    def _places(self) -> int:
+        """How many connections can be opened; if less than 0, how many it has more than its part."""
+        return max(_MAX_CONNECTIONS - self._count, _MAX_OF_ALL - self._of_all())
 
     def _too_many(self) -> bool:
         return self._count > _MAX_IDLE and self._of_all() > _MAX_OF_ALL and (
