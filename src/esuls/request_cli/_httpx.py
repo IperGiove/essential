@@ -7,14 +7,11 @@ from functools import lru_cache, partial
 from http.cookiejar import Cookie, CookieJar
 from typing import Union, Optional, Dict, Any, AsyncContextManager, NoReturn
 from urllib.parse import unquote
-from urllib.request import getproxies
 import asyncio
 import copy
 import io
 import json
-import logging
 import math
-import re
 import ssl
 import time
 from h2.connection import H2Connection
@@ -22,6 +19,7 @@ from h2.exceptions import ProtocolError
 from loguru import logger
 import httpx2
 
+from .._proxy import check_environment_proxies, proxy_error
 from ._response import (
     _DEFAULT_MAX_BODY_BYTES,
     _SUCCESS_STATUS_RANGE,
@@ -36,9 +34,7 @@ from ._retry import _DEFAULT_TOTAL_TIMEOUT, Retry, _or_none, _with_retry
 from ._sites import _MAX_CONNECTIONS, _PooledClient, _SiteClient, _SitesOwner
 from ._state import _Owner, _req_loop_state
 from ._turns import _seconds_apart, _Turns
-from ._url import (
-    _check_url, _environment_proxies, _extract_domain, _is_cut, _site, _split_proxy, _with_params,
-)
+from ._url import _check_url, _extract_domain, _site, _split_proxy, _with_params
 
 # Errors that no new attempt can solve: a redirect to "ftp://" or in a loop, a
 # URL that `_check_url` lets through and httpx2 does not, a redirect to
@@ -129,61 +125,25 @@ def _client_key(domain: str, http2: bool, verify_ssl: bool) -> str:
     return f"{domain}:{'h2' if http2 else 'h1'}:{'v' if verify_ssl else 'nv'}"
 
 
-def _hide_socks_credentials(record: logging.LogRecord) -> bool:
-    """httpcore2 writes in its debug log the user and the password for a SOCKS proxy."""
-    record.msg = re.sub(r"auth=\(.*\)", "auth=(...)", str(record.msg), flags=re.DOTALL)
-    return True
-
-
-logging.getLogger("httpcore2.socks").addFilter(_hide_socks_credentials)
-
-
-def _httpx_proxy(
-    proxy: Union[str, httpx2.URL, httpx2.Proxy, None], name: str = "proxy",
-) -> Union[httpx2.URL, httpx2.Proxy, None]:
+def _httpx_proxy(proxy: Union[str, httpx2.URL, httpx2.Proxy, None]) -> Union[httpx2.URL, httpx2.Proxy, None]:
     """A proxy URL as httpx2 wants it, with the credentials apart. The error for
     one that cannot be is of the type httpx2 has for it, with a text of ours:
     that of httpx2 repeats what is wrong, "host:80:user:password" too."""
     if not isinstance(proxy, str):
         return proxy
     server, user, password = _split_proxy(proxy)
-    error: Callable[[str], Exception]
     try:
         made = httpx2.Proxy(server, auth=(unquote(user), unquote(password)) if user or password else None)
         f"{user}{password}".encode()  # as in `_check_proxy`
         return made
-    except httpx2.InvalidURL:
-        error = httpx2.InvalidURL
-    except UnicodeEncodeError:
-        error = partial(UnicodeEncodeError, "utf-8", "?", 0, 1)
-    except ValueError:
-        error = ValueError
-    raise error(f"{name} must be a URL as http://host:port or http://user:password@host:port")
-
-
-def _check_environment_proxies() -> None:
-    """Raise for a proxy of the environment that is wrong, before httpx2 does and repeats it."""
-    taken = getproxies()  # as httpx2 does
-    if "*" in (host.strip() for host in taken.get("no", "").split(",")):
-        return  # it does not read them
-    for name, url in _environment_proxies():
-        if taken.get(name.lower().removesuffix("_proxy")) != url:
-            continue
-        error: Optional[Exception] = None
-        try:
-            _httpx_proxy(url if "://" in url else f"http://{url}", name)
-        except (httpx2.InvalidURL, ValueError) as e:
-            error = e
-        if error is None and _is_cut(url):
-            error = httpx2.InvalidURL(
-                f"{name} must be a URL as http://user:password@host:port, with / ? # of the password as %2F %3F %23")
-        if error is not None:  # raised here: loguru shows the values in the lines of a traceback, and `url` is one
-            raise error.with_traceback(None)
+    except (httpx2.InvalidURL, ValueError) as e:
+        error = proxy_error(e, "proxy")
+    raise error
 
 
 def _new_client(proxy: Optional[str], http2: bool, verify_ssl: bool) -> httpx2.AsyncClient:
     if proxy is None:
-        _check_environment_proxies()
+        check_environment_proxies()
     client = httpx2.AsyncClient(
         verify=(_create_secure_ssl_context() if verify_ssl
                 else _create_insecure_ssl_context()),

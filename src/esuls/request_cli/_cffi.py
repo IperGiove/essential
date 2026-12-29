@@ -3,10 +3,13 @@ from __future__ import annotations
 
 from typing import Union, Optional, Dict, Any
 from urllib.parse import unquote_to_bytes
+import copy
 import json
 import os
+import re
 from loguru import logger
 
+from .._proxy import environment_proxies
 from ._response import (
     _check_size,
     _DEFAULT_MAX_BODY_BYTES,
@@ -18,7 +21,7 @@ from ._response import (
 )
 from ._retry import _DEFAULT_TOTAL_TIMEOUT, Retry, _or_none, _with_retry
 from ._state import _Owner, _req_loop_state, _take_cookies
-from ._url import _check_url, _environment_proxies, _is_cut, _split_proxy, _with_params
+from ._url import _check_url, _split_proxy, _with_params
 
 _MAX_REQUESTS = 10  # at once, of a session
 
@@ -67,17 +70,26 @@ def _get_session_cffi(owner: _Owner, verify_ssl: bool) -> Any:
     return owner.cffi_sessions[verify_ssl]
 
 
-def _without_password(error: Any) -> Any:
-    """`error`, a CurlError, or one of the same type without its text, if that
-    can have the password of a proxy of the environment: curl repeats a URL that
-    it does not take, and up to 256 bytes of text."""
-    for name, url in _environment_proxies():
-        quoted = "'" + os.fsencode(url[:50]).decode(errors="backslashreplace")
-        if quoted in str(error) or _is_cut(url):
-            return type(error)(
-                f"curl: ({error.code}), and its text is not shown: {name} is not a valid URL of a proxy, as"
-                " http://user:password@host:port, and its password could be there", error.code)
-    return error
+def _hide_proxies(text: str) -> str:
+    """An error of curl without the proxies of the environment. It quotes one that
+    it does not take, up to 256 bytes of text, and shows as the host what it takes
+    for it, that can be a part of the password."""
+    def as_shown(value: Union[str, bytes]) -> str:
+        return os.fsencode(value).decode(errors="backslashreplace")
+
+    for name, url in environment_proxies():
+        url = as_shown(url)
+        whole = f"'{url}'"
+        before, *quoted = text.split(whole[:100])
+        for rest in quoted:
+            before += f"'{name}=...'" + rest[len(os.path.commonprefix([rest, whole[100:]])):]
+        _, user, password = _split_proxy(url)
+        parts = {user, password, *re.split("[/?#@:]", f"{user}:{password}")}
+        parts |= {as_shown(unquote_to_bytes(part)) for part in parts}
+        shown = "|".join(re.escape(part[:100]) + r"\S*" * (len(part) > 100)
+                         for part in sorted(parts, key=len, reverse=True) if part)
+        text = re.sub(rf"(?<!\w)(?:{shown})(?!\w)", "...", before, flags=re.IGNORECASE) if shown else before
+    return text
 
 
 async def _request_cffi(
@@ -111,7 +123,11 @@ async def _request_cffi(
     # The cookies kept, by name, domain and path, as curl lists them.
     jar: Dict[tuple, CurlMorsel] = owner.cookies.setdefault(("cffi", verify_ssl), {}) if keep_cookies else {}
 
+    permanent = False  # the last error
+
     async def send() -> Response:
+        nonlocal permanent
+        permanent = False
         # At each attempt: the one before may have been closed in the meantime.
         session = _get_session_cffi(owner, verify_ssl)
         sent = dict(jar)
@@ -130,9 +146,11 @@ async def _request_cffi(
                 timeout=timeout_request,
             )
         except CurlError as e:
-            failure = _without_password(e)
-            if failure is e:
+            permanent = is_permanent(e)
+            if (text := _hide_proxies(str(e))) == str(e):
                 raise
+            failure = copy.copy(e)
+            failure.args = (text, *e.args[1:])
         if failure is not None:  # raised here, or it would have the other as its `__context__`
             raise failure
         if not cffi_resp.status_code:
@@ -166,7 +184,7 @@ async def _request_cffi(
         method=method,
         url=url,
         errors=(CurlError, OSError),
-        is_permanent=is_permanent,
+        is_permanent=lambda _: permanent,
         retry=retry,
         total_timeout=total_timeout,
         rate_limit=rate_limit,

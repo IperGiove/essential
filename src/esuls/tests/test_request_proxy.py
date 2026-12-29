@@ -17,7 +17,7 @@ import httpx2
 import pytest
 from loguru import logger
 
-from esuls.request_cli import AsyncRequest, Client, NetworkError, Retry, make_request
+from esuls.request_cli import AsyncRequest, Client, InvalidURLError, NetworkError, Retry, make_request
 from esuls.tests._server import Server
 
 every = pytest.mark.parametrize("who", ["httpx", "cffi", "playwright", "make_request", "AsyncRequest"])
@@ -211,6 +211,8 @@ WRONG = [
     "http://me:x@SEC.localhost/RET@127.0.0.1:1",
     "http://me:SEC\nRET@127.0.0.1:1",
     "ftp://me:SECRET@127.0.0.1:1",
+    "me:SECRET@http://127.0.0.1:1",
+    "me:SECRET@socks5://127.0.0.1:1",
     "http://me:SEC%40%2FRET@127.0.0.1:notaport",
     "http://me:SECRET" + "x" * 300 + "@127.0.0.1:notaport",
 ]
@@ -224,7 +226,7 @@ WRONG = [
 async def test_an_error_does_not_show_the_password_of_the_environment(who, proxy, caplog, monkeypatch):
     monkeypatch.setenv("http_proxy", proxy)
     shown = await check_nothing_shows_it(who, None, caplog)
-    if who != "playwright":  # Chromium does not say that it is wrong
+    if who not in ("cffi", "playwright"):  # curl does not know that it cut one, Chromium does not say it
         assert "http_proxy" in str(shown)
 
 
@@ -241,6 +243,36 @@ async def test_a_wrong_proxy_that_is_not_used_is_no_error(server, who, monkeypat
     monkeypatch.setenv("no_proxy", "*")
     server.reply = lambda request: (200, [], b"ok")
     assert (await ask(who, None, server.url)).status_code == 200
+
+
+@pytest.mark.parametrize("path", ["/path@x", "?a=@b", "/#@"])
+async def test_a_proxy_with_an_at_sign_after_the_host_is_taken(server, path, monkeypatch):
+    monkeypatch.setenv("http_proxy", server.url + path)
+    server.reply = lambda request: (200, [], b"ok")
+    assert (await ask("httpx", None)).status_code == 200
+
+
+@pytest.mark.parametrize("env", [
+    {"HTTP_PROXY": "http://me:p/w@host:1"},  # curl does not read this one
+    {"http_proxy": "http://me:p/w@host:1", "no_proxy": "*"},
+    {"https_proxy": "h"},
+])
+async def test_a_failure_without_the_proxy_keeps_its_text(env, monkeypatch):
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    with pytest.raises(NetworkError, match="Failed to connect to 127.0.0.1:1 after .* Could not connect") as caught:
+        await ask("cffi", None, "http://127.0.0.1:1/")
+    assert caught.value.__cause__.code == 7
+
+
+async def test_what_is_permanent_is_so_also_if_its_text_changes(server, monkeypatch):
+    monkeypatch.setenv("ALL_PROXY", "http://me:redirect/x@host:1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    server.reply = lambda request: (302, ["Location: ftp://site.test/"], b"")
+    async with Client("cffi", retry=Retry(attempts=2, exception_sleep=0)) as client:
+        with pytest.raises(InvalidURLError):
+            await client.get(server.url)
+    assert len(server.requests) == 1
 
 
 async def test_curl_takes_the_uppercase_one_if_the_other_is_empty(caplog, monkeypatch):
