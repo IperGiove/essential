@@ -412,7 +412,9 @@ password as `%2F`, `%3F` and `%23`, and for `make_request_cffi` a space as `%20`
 and `@` as `%40`. If one is not a valid URL, `make_request` and `AsyncRequest`
 raise an exception that names the variable, also for a request that would not use
 that proxy, unless `NO_PROXY` is `*`. With `make_request_cffi` the request that
-uses it fails, and where curl repeats the URL the error has `HTTP_PROXY=...`.
+uses it fails, and where curl repeats the URL the error has `HTTP_PROXY=...`. In
+all the errors of curl, the words that are the user or the password of a proxy of
+the environment, or a part of them, are `...`: with `curl` for a user, that word too.
 
 The password of a proxy is not in the errors, nor in the debug logs of esuls,
 httpx2 and httpcore2: of a SOCKS proxy the log has `auth=(...)`. It can be in two
@@ -677,8 +679,8 @@ asyncio.run(main())
 
 | Before | Now | For the old behaviour |
 |---|---|---|
-| A proxy of the environment that is not a valid URL, as `http://host:80:user:password` in `HTTP_PROXY`: the error could show the password | It names the variable, and does not show what it has. In `make_request` and `AsyncRequest` the exceptions have the same types; in `make_request_cffi` the text of curl stays, with `...` for the URL and for the parts of the user and of the password | |
-| A proxy of the environment whose password has digits and then `/`, `?` or `#`, as `http://user:12/34@host:80`: `make_request` and `AsyncRequest` looked for a proxy `user` at port 12, and failed | `httpx2.InvalidURL`, also for a request that would not use that proxy, unless `NO_PROXY` is `*` | `%2F`, `%3F`, `%23` |
+| A proxy of the environment that is not a valid URL, as `http://host:80:user:password` in `HTTP_PROXY`: the error could show the password | It names the variable, and does not show what it has. In `make_request` and `AsyncRequest` the exceptions have the same types; in `make_request_cffi` the text of curl stays, with `...` for the URL and for the words that are a part of the user or of the password, also if the URL is valid | |
+| A proxy of the environment whose password has digits and then `/`, `?` or `#`, as `http://user:12/34@host:80`: `make_request` and `AsyncRequest` looked for a proxy `user` at port 12, and failed | `httpx2.InvalidURL`, if the port is the end of the URL, also for a request that would not use that proxy, unless `NO_PROXY` is `*` | `%2F`, `%3F`, `%23` |
 | With a SOCKS proxy, the debug log `httpcore2.socks` had the user and the password | `auth=(...)`, in the whole process: also for the httpx2 clients that are not of esuls | |
 | The `name` that `download_icon` returns could have a path, `../` too, from a `%2F` in the URL or from `filename`, and characters that a file cannot have | It is one file name, of 255 bytes at most: of `../a.png` it is `a.png`. If nothing is left, as for `https://example.com/`, it is `icon.png`, that was `.png` | For a `filename` with a folder, add the folder to `name` |
 | `download_icon` took the extension away from a type that it does not know: `a` for `a.bmp` | `a.bmp` | |
