@@ -14,6 +14,7 @@ import json
 import math
 import ssl
 import time
+from h2.events import StreamReset
 from h2.exceptions import ProtocolError
 from loguru import logger
 import httpx2
@@ -197,7 +198,7 @@ async def _domain_client(
     try:
         async with waiting:
             pooled.attempts[waiting] = False
-            _close_idle_clients(owner)
+            _close_idle_clients(owner, _MAX_DOMAIN_CLIENTS)
             yield _with_cookies(pooled.client, jar), _watch(owner, key, pooled, waiting)
     except TimeoutError:
         if not waiting.expired():
@@ -219,11 +220,12 @@ async def _stream_by_site(
     while True:  # as in `_domain_client`, again if the client was replaced before it had sent anything
         waiting = asyncio.timeout_at(None)
         pooled: Optional[_SiteClient] = None
+        lost = False
         try:
             async with waiting:
                 pooled = await owner.take(
                     httpx2.URL(url) if request is None else request.url, waiting, httpx2.Timeout(timeout).pool)
-                _close_idle_clients(owner)
+                _close_idle_clients(owner, math.inf)  # it has a limit of its own
                 client, trace = _with_cookies(pooled.client, jar), _watch(owner, pooled.key, pooled, waiting)
                 if request is None:
                     request = client.build_request(method, url, timeout=timeout, **kwargs)
@@ -238,7 +240,7 @@ async def _stream_by_site(
                         yield response
                         return
                     if response.next_request is None:
-                        raise httpx2.RemoteProtocolError("Invalid URL in location header", request=request)
+                        raise _bad_location(request, response)
                     if redirects == client.max_redirects:
                         raise httpx2.TooManyRedirects("Exceeded maximum allowed redirects.", request=request)
                     await response.aread()
@@ -249,20 +251,33 @@ async def _stream_by_site(
         except TimeoutError:
             if not waiting.expired():
                 raise
+        except (httpx2.TransportError, ProtocolError) as e:
+            reason = e.__cause__.args if e.__cause__ is not None else ()
+            lost = not (reason and isinstance(reason[0], StreamReset))  # that is of one request in HTTP/2
+            raise
         finally:
             if pooled is not None:
-                owner.leave(pooled, waiting)
+                owner.leave(pooled, waiting, lost)
 
 
-def _close_idle_clients(owner: _Owner) -> None:
+def _bad_location(request: httpx2.Request, response: httpx2.Response) -> httpx2.RemoteProtocolError:
+    """The error of httpx2, that does not raise it if it does not follow the redirects."""
+    why = "."
+    try:
+        request.url.join(response.headers["Location"])
+    except httpx2.InvalidURL as e:
+        why = f": {e}."
+    return httpx2.RemoteProtocolError(f"Invalid URL in location header{why}", request=request)
+
+
+def _close_idle_clients(owner: _Owner, most: float) -> None:
     """Close the clients unused for `_KEEPALIVE_SECONDS`, and the least recently
-    used of the others while there are more than `_MAX_DOMAIN_CLIENTS`.
+    used of the others while there are more than `most`.
 
     A client looks at its idle connections only when it is used: that of a
     domain never asked again would keep them for ever, one socket each.
     """
     pool = owner.domain_clients
-    most = math.inf if isinstance(owner, _SitesOwner) else _MAX_DOMAIN_CLIENTS  # it has a limit of its own
     while (key := next((k for k, p in pool.items() if not p.attempts), None)) is not None:
         if (len(pool) <= most
                 and time.monotonic() - pool[key].last_used < _KEEPALIVE_SECONDS):
@@ -313,10 +328,7 @@ def _watch(
         if pooled.attempts.get(waiting) is False:
             pooled.attempts[waiting] = True
             waiting.reschedule(None)  # if it was about to go to another client, it does not
-        if (isinstance(owner, _SitesOwner) and event.endswith(".send_request_headers.started")
-                and info["request"].method != b"CONNECT"):  # it asks a proxy for the way to the site
-            assert isinstance(pooled, _SiteClient)
-            owner.sees(pooled, http2=event.startswith("http2."))
+        owner.sees(pooled, event, info)
         if event == "proxy.start_tls.failed":
             pooled.lost += 1
             if pooled.lost >= _MAX_LOST_CONNECTIONS and owner.domain_clients.get(key) is pooled:
@@ -438,15 +450,16 @@ async def _request_httpx(
     key = _client_key(domain, http2, verify_ssl)
     full_url = _with_params(url, params)
     # Now: a proxy that cannot be one is not a failed attempt.
-    if isinstance(owner, _SitesOwner):
-        owner.prepare()
+    by_site = owner if isinstance(owner, _SitesOwner) else None
+    if by_site is not None:
+        by_site.prepare()
     else:
         _pooled_client(owner, key, http2, verify_ssl)
 
     async def send() -> Response:
-        if isinstance(owner, _SitesOwner):
+        if by_site is not None:
             return await _read_with_body_cap(
-                _stream_by_site(owner, jar, apart, method, full_url, **request_kwargs), url, max_body_bytes)
+                _stream_by_site(by_site, jar, apart, method, full_url, **request_kwargs), url, max_body_bytes)
         while True:  # again if the client was replaced before it had sent anything
             async with _domain_client(owner, domain, jar, http2, verify_ssl) as (client, trace):
                 if apart is not None:
@@ -475,9 +488,7 @@ async def _request_httpx(
         # The closing may have been the last: what this call opened after it
         # would stay open.
         if owner.closings != closings:
-            for key in [key] if not isinstance(owner, _SitesOwner) else list(owner.domain_clients):
-                if key in owner.domain_clients and not owner.domain_clients[key].attempts:
-                    owner.retire(key)
+            owner.retire_unused(key)
 
 
 async def _response_or_none(

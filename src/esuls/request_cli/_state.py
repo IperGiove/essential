@@ -64,6 +64,14 @@ class _Owner:
         another. It is closed when those that have it are over."""
         self.in_background(self.domain_clients.pop(key).close(), key)
 
+    def retire_unused(self, key: str) -> None:
+        """That client, if no attempt has it."""
+        if key in self.domain_clients and not self.domain_clients[key].attempts:
+            self.retire(key)
+
+    def sees(self, client: _PooledClient, event: str, info: dict[str, Any]) -> None:
+        """What the `trace` of an attempt with `client` tells."""
+
     def close_domain_clients(self, prefixes: tuple[str, ...]) -> list[asyncio.Task]:
         """End the attempts in progress with the clients whose key begins with
         one of `prefixes`, and close these clients: the tasks that do it, also

@@ -12,8 +12,9 @@ What to look for in a program:
   50-200 ms, take 1 to 3 s, and took 7 with http, 17 to 19 with https, 14 with HTTP/2. It has 20 connections for each
   site and 200 in all, where it had 20 in all; with other `AsyncRequest` open in the process, fewer:
   [Limits](https://github.com/IperGiove/essential/blob/main/docs/requests.md#limits).
-- One site that hangs no longer stops the other calls of its `AsyncRequest`: it takes 10 of them, or 200 with HTTP/2.
-- An `AsyncRequest` that was not closed can be used in another event loop: it lost the first calls.
+- 20 calls to a site that hangs took all the connections of an `AsyncRequest`, and its calls to the other sites
+  failed. If no other `AsyncRequest` is open it now takes 10 such sites; from 10 open on, one is still enough.
+- An `AsyncRequest` used in a second event loop without having been closed lost the first calls. It loses none.
 
 ## 0.39.0 — 2026-12-29
 

@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from urllib.parse import parse_qs, urlsplit
 
-DROP = 0  # the server closes the connection without answering
+DROP = 0  # the server closes the connection without answering; with HTTP/2 it resets that request only
 DRIP = -1  # it answers 200, and sends the body a byte at a time, without end
 
 
@@ -151,6 +151,10 @@ class Http2Server(Server):
         async def answer(stream: int, request: Request) -> None:
             await self._wait(request)
             status, extra, body = self._answer(request)
+            if status == DROP:
+                http2.reset_stream(stream)
+                writer.write(http2.data_to_send())
+                return
             http2.send_headers(stream, [(":status", str(status)), *(line.lower().split(": ", 1) for line in extra)])
             http2.send_data(stream, body, end_stream=True)
             writer.write(http2.data_to_send())
