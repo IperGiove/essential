@@ -14,6 +14,7 @@ import io
 import json
 import ssl
 import time
+from h2.exceptions import ProtocolError
 from loguru import logger
 import httpx2
 
@@ -424,7 +425,8 @@ async def _request_httpx(
             send,
             method=method,
             url=url,
-            errors=(httpx2.HTTPError, OSError, *_PERMANENT_ERRORS),
+            # That of h2: of a connection closed as it began, if the call that began it was cancelled.
+            errors=(httpx2.HTTPError, OSError, ProtocolError, *_PERMANENT_ERRORS),
             is_permanent=lambda e: isinstance(e, _PERMANENT_ERRORS),
             retry=retry,
             total_timeout=total_timeout,

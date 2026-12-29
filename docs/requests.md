@@ -12,6 +12,7 @@ response. All take `http://` and `https://` URLs.
 - [Cookies and sessions](#cookies-and-sessions)
 - [Limits](#limits)
 - [Parameters](#parameters)
+- [Upgrading from 0.39](#upgrading-from-039)
 - [Upgrading from 0.37](#upgrading-from-037)
 - [Upgrading from 0.35](#upgrading-from-035)
 - [Upgrading from 0.34](#upgrading-from-034)
@@ -626,6 +627,12 @@ async def main():
 
 asyncio.run(main())
 ```
+
+## Upgrading from 0.39
+
+| Before | Now | For the old behaviour |
+|---|---|---|
+| A call could raise `h2.exceptions.ProtocolError`, if another was cancelled as it began their HTTP/2 connection | It is repeated, as after any failure of the network | |
 
 ## Upgrading from 0.37
 

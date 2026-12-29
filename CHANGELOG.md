@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+What to look for in a program:
+[From 0.39](https://github.com/IperGiove/essential/blob/main/docs/requests.md#upgrading-from-039).
+
+- A call cancelled as it began an HTTP/2 connection could make another to that site raise an error of `h2`: now it is
+  repeated, as after any failure of the network.
+
 ## 0.39.0 — 2026-12-29
 
 - `rate_limit`, in `make_request`, `make_request_cffi`, `make_request_playwright`, `Client` and `AsyncRequest`: at
