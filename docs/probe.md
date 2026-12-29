@@ -17,6 +17,7 @@ esuls-probe full    https://example.com --json -o report.json
 - [Reading a report](#reading-a-report)
 - [A full run](#a-full-run)
 - [From Python](#from-python)
+- [Upgrading from 0.40](#upgrading-from-040)
 - [Upgrading from 0.37](#upgrading-from-037)
 - [Upgrading from 0.35](#upgrading-from-035)
 
@@ -262,6 +263,13 @@ their own. `run_full_probe` takes `checks`, `client`, the arguments of
 `wordlist`, `extensions`, `recursive`, `depth`, `ports`, `banner`, `selectors`
 and `tls_port` (the `port` of `check_tls`). It does not take the `path` of
 `check_cors`, `plaintext_auth`, `check_open_relay` or `mx_port`.
+
+## Upgrading from 0.40
+
+| Before | Now | For the old behaviour |
+|---|---|---|
+| A proxy of the environment that is not a valid URL, as `http://host:80:user:password` in `HTTP_PROXY`: the report could show the password, in `errors` | It names the variable, and does not show what it has | |
+| With a SOCKS proxy, the debug log `httpcore2.socks` had the user and the password | `auth=(...)`: see [requests](requests.md#upgrading-from-040) | |
 
 ## Upgrading from 0.37
 

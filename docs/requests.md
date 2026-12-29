@@ -12,6 +12,7 @@ response. All take `http://` and `https://` URLs.
 - [Cookies and sessions](#cookies-and-sessions)
 - [Limits](#limits)
 - [Parameters](#parameters)
+- [Upgrading from 0.40](#upgrading-from-040)
 - [Upgrading from 0.39](#upgrading-from-039)
 - [Upgrading from 0.37](#upgrading-from-037)
 - [Upgrading from 0.35](#upgrading-from-035)
@@ -170,7 +171,7 @@ win over those of the client.
 
 | Parameter | Default | One request | |
 |---|---|---|---|
-| `proxy` | | | URL of the proxy for every request, `http://user:password@host:port`. The user and the password can be written as they are: only a `%` followed by two hexadecimal digits has to be `%25`. No error shows the password written here; one in a proxy of the environment, as `HTTP_PROXY`, can be shown if that is not a valid URL. A wrong port, no host or a scheme that the kind does not have raises `ValueError` here |
+| `proxy` | | | URL of the proxy for every request, `http://user:password@host:port`. The user and the password can be written as they are: only a `%` followed by two hexadecimal digits has to be `%25`. No error shows the password: see [Proxy](#cookies-and-sessions). A wrong port, no host or a scheme that the kind does not have raises `ValueError` here |
 | `verify_ssl` | `True` | | `False`: no certificate check, never with secrets |
 | `http2` | `True` | | `"httpx"` only |
 | `retry` | `Retry()` | x | What is repeated, below |
@@ -400,9 +401,26 @@ asyncio.run(main())
 **Proxy** (`make_request`, `AsyncRequest`): pass `proxy=`. Each such call opens
 its own connection and closes it. Cookies work as without a proxy. Without
 `proxy=`, `make_request`, `AsyncRequest` and `make_request_cffi` use
-`HTTP_PROXY` and `HTTPS_PROXY` of the environment. Do not count on them with
+`HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` of the environment, or the same in
+lowercase, that wins if there are both; of `HTTP_PROXY`, `make_request_cffi`
+reads only `http_proxy`. Do not count on them with
 `make_request_playwright`: Chromium ignores them in a GNOME session, where it
 takes the proxy of the desktop, and uses them with no desktop, as on a server.
+
+In a variable of the environment, unlike in `proxy=`, write `/`, `?` and `#` of the
+password as `%2F`, `%3F` and `%23`, and for `make_request_cffi` a space as `%20`
+and `@` as `%40`. If one is not a valid URL, `make_request` and `AsyncRequest`
+raise an exception that names the variable, whatever the URL of the request, and
+`make_request_cffi` names it in the reason of the failure.
+
+The password of a proxy is not in the errors, nor in the debug logs of esuls,
+httpx2 and httpcore2: of a SOCKS proxy the log has `auth=(...)`. It can be in two
+cases:
+
+- a proxy of the environment as `http://host:80:user:pass@word`, credentials last
+  and with an `@`: what follows it is taken for the host, and shown as such;
+- loguru, unless `diagnose=False`, writes in a traceback the values of the
+  variables: of your lines too, as the one with `proxy=proxy`.
 
 ```python
 import asyncio
@@ -651,6 +669,16 @@ async def main():
 
 asyncio.run(main())
 ```
+
+## Upgrading from 0.40
+
+| Before | Now | For the old behaviour |
+|---|---|---|
+| A proxy of the environment that is not a valid URL, as `http://host:80:user:password` in `HTTP_PROXY`: the error could show the password | It names the variable, and does not show what it has. In `make_request` and `AsyncRequest` the exceptions have the same types; in `make_request_cffi` the text of curl is left out, and its number stays | |
+| A proxy of the environment whose password has digits and then `/`, `?` or `#`, as `http://user:12/34@host:80`: `make_request` and `AsyncRequest` looked for a proxy `user` at port 12, and failed | `httpx2.InvalidURL`, also for a request that would not use that proxy | `%2F`, `%3F`, `%23` |
+| With a SOCKS proxy, the debug log `httpcore2.socks` had the user and the password | `auth=(...)`, in the whole process: also for the httpx2 clients that are not of esuls | `logging.getLogger("httpcore2.socks").filters.clear()` |
+| The `name` that `download_icon` returns could have a path, `../` too, from a `%2F` in the URL or from `filename`, and characters that a file cannot have | It is one file name, of 255 bytes at most: of `../a.png` it is `a.png`. If nothing is left, as for `https://example.com/`, it is `icon.png`, that was `.png` | For a `filename` with a folder, add the folder to `name` |
+| `download_icon` took the extension away from a type that it does not know: `a` for `a.bmp` | `a.bmp` | |
 
 ## Upgrading from 0.39
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Union, Optional, Dict, Any
 from urllib.parse import unquote_to_bytes
 import json
+import os
 from loguru import logger
 
 from ._response import (
@@ -17,7 +18,7 @@ from ._response import (
 )
 from ._retry import _DEFAULT_TOTAL_TIMEOUT, Retry, _or_none, _with_retry
 from ._state import _Owner, _req_loop_state, _take_cookies
-from ._url import _check_url, _split_proxy, _with_params
+from ._url import _check_url, _environment_proxies, _is_cut, _split_proxy, _with_params
 
 _MAX_REQUESTS = 10  # at once, of a session
 
@@ -66,6 +67,19 @@ def _get_session_cffi(owner: _Owner, verify_ssl: bool) -> Any:
     return owner.cffi_sessions[verify_ssl]
 
 
+def _without_password(error: Any) -> Any:
+    """`error`, a CurlError, or one of the same type without its text, if that
+    can have the password of a proxy of the environment: curl repeats a URL that
+    it does not take, and up to 256 bytes of text."""
+    for name, url in _environment_proxies():
+        quoted = "'" + os.fsencode(url[:50]).decode(errors="backslashreplace")
+        if quoted in str(error) or _is_cut(url):
+            return type(error)(
+                f"curl: ({error.code}), and its text is not shown: {name} is not a valid URL of a proxy, as"
+                " http://user:password@host:port, and its password could be there", error.code)
+    return error
+
+
 async def _request_cffi(
     owner: _Owner,
     url: str,
@@ -104,15 +118,23 @@ async def _request_cffi(
         given = Cookies()
         given.update_cookies_from_curl(list(sent.values()))
         given.update(cookies)
-        cffi_resp = await session.request(
-            method=method,
-            url=_with_params(url, params),
-            headers=headers,
-            cookies=given,
-            json=json_data,
-            data=data,
-            timeout=timeout_request,
-        )
+        failure = None
+        try:
+            cffi_resp = await session.request(
+                method=method,
+                url=_with_params(url, params),
+                headers=headers,
+                cookies=given,
+                json=json_data,
+                data=data,
+                timeout=timeout_request,
+            )
+        except CurlError as e:
+            failure = _without_password(e)
+            if failure is e:
+                raise
+        if failure is not None:  # raised here, or it would have the other as its `__context__`
+            raise failure
         if not cffi_resp.status_code:
             raise exceptions.SessionClosed("Session closed during the request.")
         left = {}

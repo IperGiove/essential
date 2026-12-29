@@ -16,6 +16,8 @@ from urllib.parse import urlsplit
 
 import httpx2
 
+from ..request_cli._httpx import _check_environment_proxies
+
 DEFAULT_USER_AGENT = "esuls-probe/1 (self-assessment)"
 # `timeout` bounds each connect and read, so a response that drips a byte at a
 # time never ends: a whole request is given this many times `timeout`.
@@ -100,6 +102,7 @@ def normalize_target(target: str) -> str:
 
 
 def new_client(options: ProbeOptions) -> httpx2.AsyncClient:
+    _check_environment_proxies()
     return httpx2.AsyncClient(
         follow_redirects=False,
         verify=not options.insecure,

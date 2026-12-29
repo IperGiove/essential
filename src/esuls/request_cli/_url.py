@@ -1,10 +1,11 @@
 """URLs: what can be requested, the domain a client is pooled for, and the query."""
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from typing import Optional, Dict, Any
 from urllib.parse import unquote_plus, urlparse, urlsplit
 import json
+import os
 import re
 
 import httpx2
@@ -78,6 +79,22 @@ def _check_proxy(proxy: str, schemes: Collection[str]) -> None:
         good = False
     if not good:
         raise ValueError(f"proxy must be a URL as http://host:port, with a scheme among {', '.join(schemes)}")
+
+
+def _environment_proxies() -> Iterator[tuple[str, str]]:
+    """The variables with a proxy, that the libraries read by themselves, and what
+    they have, which an error must not repeat. All: each library has its rule for
+    which one it takes, of those in lowercase and in uppercase."""
+    for name, url in os.environ.items():
+        if url and name.lower() in ("http_proxy", "https_proxy", "all_proxy"):
+            yield name, url
+
+
+def _is_cut(proxy: str) -> bool:
+    """Whether a library that is given `proxy` whole stops before the end of the
+    password, and takes a part of it for the host or the port."""
+    _, user, password = _split_proxy(proxy)
+    return re.search(r"[/?#\x00-\x1f\x7f]", user + password) is not None
 
 
 def _with_params(url: str, params: Optional[Dict[str, Any]]) -> str:

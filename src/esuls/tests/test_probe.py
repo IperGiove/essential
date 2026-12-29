@@ -286,3 +286,13 @@ async def test_ratelimit_loopback_with_xff_still_medium():
     rep = await check_ratelimit("http://127.0.0.1:8000", ProbeOptions(headers={"x-forwarded-for": "203.0.113.7"}),
                                 client=client_for(lambda r: httpx2.Response(200)), requests=10)
     assert [f.severity for f in rep.findings] == ["medium"]
+
+
+async def test_the_report_does_not_show_the_password_of_a_proxy(monkeypatch):
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:80:me:SECRET")
+    monkeypatch.delenv("http_proxy", raising=False)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    report = await run_full_probe("http://127.0.0.1:1", checks=["headers"])
+    assert "SECRET" not in str(report.to_dict())
+    assert "HTTP_PROXY" in report.errors[0]

@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+What to look for in a program:
+[From 0.40](https://github.com/IperGiove/essential/blob/main/docs/requests.md#upgrading-from-040).
+
+- The password of a proxy of the environment, as `HTTP_PROXY`, was in the errors, in the log and in the reports of the
+  probe if the URL was wrong. Now they name the variable, and do not show what it has.
+- With a SOCKS proxy, the debug log of httpcore2 had its user and password. They are left out.
+- `download_icon`: the `name` it returns could have a path, as `../../a.png`, from a `%2F` in the URL or from
+  `filename`, and who saves with it would write out of the folder. Now it is always one file name, of 255 bytes at
+  most. `a.bmp` keeps its extension, that was lost.
+
 ## 0.40.0 — 2026-12-29
 
 What to look for in a program:
