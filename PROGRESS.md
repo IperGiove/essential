@@ -9,10 +9,6 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
   (ruff and mypy, that CI runs on the database layer only). Candidates listed in `.audit/candidates-*.md` of the main
   checkout, none reproduced yet for icon and probe; the discovery on `request_cli/` is still to do.
 
-## Waiting
-- 0.40.0, branch `client-per-site`: a fast `AsyncRequest` on many sites (`_sites.py`), approved, full suite green; the
-  owner's ok to push and publish. 0.39.1, branch `h2-error` (in it too): approved, CI green; the same ok.
-
 ## Next steps
 - `AsyncRequest` (`_sites.py`), known and rare: a site that sends GOAWAY every few requests sees more than 20 (31); one
   closed during a call that is repeated counts 20 of the 200 until it is closed again; an idle one keeps its connections.
