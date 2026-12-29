@@ -166,7 +166,7 @@ class _SitesOwner(_Owner):
             if _breaks(event, info["exception"]) and self.domain_clients.get(client.key) is client:
                 self.retire(client.key)
                 self._serve(site)
-        elif event == "http2.send_request_headers.complete":  # not before: if h2 refuses them it is broken
+        elif event == "http2.send_request_headers.complete":  # not before: they can be refused
             if not site.http1 and not client.shared:
                 client.shared = True
                 self._serve(site)

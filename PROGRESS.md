@@ -12,8 +12,8 @@ Open items only, at most 60 lines. Rewrite, never prepend; a closed item is dele
 ## Next steps
 - `AsyncRequest` (`_sites.py`), known and rare: a site that sends GOAWAY every few requests sees more than 20 (31); one
   closed during a call that is repeated counts 20 of the 200 until it is closed again; an idle one keeps its connections.
-- `make_request`: a header that h2 refuses (`X-New: one` with `TE: gzip`) makes the next call to that domain fail;
-  `_check_http2_headers` does it for `AsyncRequest`. An empty header name raises an `IndexError` in both.
+- `make_request_cffi`: on HTTP/1.1 a line break in the value of a header is sent as it is, and can add headers; on HTTP/2
+  a space in a name makes the call beside it fail. In all: a wrong header is tried again, though it cannot succeed.
 - Audit, `request_cli/`: redirects to a URL that cannot be requested are not treated alike in every client;
   `make_request` 3% and `AsyncRequest` 9% slower per call than before the owner; socks5 proxies with httpx (no `socksio`
   in the extras, a socket left open, httpcore's debug log shows the password); a proxy of the environment that is

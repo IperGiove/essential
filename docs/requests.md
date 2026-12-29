@@ -12,6 +12,7 @@ response. All take `http://` and `https://` URLs.
 - [Cookies and sessions](#cookies-and-sessions)
 - [Limits](#limits)
 - [Parameters](#parameters)
+- [Upgrading from 0.40](#upgrading-from-040)
 - [Upgrading from 0.39](#upgrading-from-039)
 - [Upgrading from 0.37](#upgrading-from-037)
 - [Upgrading from 0.35](#upgrading-from-035)
@@ -327,6 +328,14 @@ mistakes in the call, such as a `url` that is not a `str` (`TypeError`) or
 `json_data` that cannot be JSON (`TypeError`; `ValueError` for NaN or a
 circular one).
 
+A header that HTTP does not allow does not raise: with `make_request` and
+`AsyncRequest` the call fails as for a network error, attempts included, and
+nothing is sent. It is one with an empty name, a space or a `:` in the name, or a
+line break in the value; with HTTP/2 also a `TE` that is not `trailers`, which a
+site of HTTP/1.1 is sent. The other calls on the connection go on. Spaces and
+line breaks at the two ends of a value are taken off with HTTP/2, and are an
+error with HTTP/1.1: `strip()` a token that you read from a file.
+
 ```python
 import asyncio
 from esuls import make_request
@@ -460,10 +469,9 @@ has, for itself alone, the limits of `make_request`, `make_request_cffi` or
   site needs a new one, or when it is closed.
   - To a site of HTTP/2 there is one connection, for all the calls, and a new one
     when that fails or the site closes it. A call that fails alone, as for a
-    wrong redirect or `TE: gzip`, leaves it to the others; with a line break in a
-    header, or a space in its name, the site may close it for all of them. A site
-    that closes it every few requests while others are in progress can see some
-    more than 20: they were 31 with 1000 calls at once.
+    wrong redirect or a [wrong header](#when-it-fails), leaves it to the others.
+    A site that closes it every few requests while others are in progress can see
+    some more than 20: they were 31 with 1000 calls at once.
   - When they are all taken, the calls to the other sites wait, in turn by site,
     and one that waits longer than `timeout_request` fails that attempt. So 10
     sites that hang, with 20 calls or more to each, stop the others, or 200 that
@@ -651,6 +659,17 @@ async def main():
 
 asyncio.run(main())
 ```
+
+## Upgrading from 0.40
+
+All this is with HTTP/2, in `make_request`, `AsyncRequest` and `Client("httpx")`.
+With HTTP/1.1 nothing changes.
+
+| Before | Now | For the old behaviour |
+|---|---|---|
+| In `make_request` and `Client`, a header that is refused before it is sent, as `TE: gzip`, made its call fail, and could spoil the connection: the next calls on it, or those in progress, failed too | Only its call fails, with the same error | |
+| A header with an empty name raised `IndexError` | The call fails as with HTTP/1.1: it returns `None`, or raises `NetworkError` in a `Client`. See [When it fails](#when-it-fails) | |
+| A line break or a zero byte inside the value of a header, or a space, a `:` or a character that is not ASCII in its name, was sent: the site could close the connection, for all the calls on it | It is not sent, and only its call fails, as with HTTP/1.1. Also with a site that accepted it | |
 
 ## Upgrading from 0.39
 

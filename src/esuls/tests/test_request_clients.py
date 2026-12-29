@@ -8,6 +8,7 @@ test_request_cookies.py, test_the_proxy_of_the_environment_is_used.
 """
 import asyncio
 from contextlib import asynccontextmanager
+from functools import partial
 from itertools import count
 from types import SimpleNamespace
 
@@ -16,6 +17,9 @@ from loguru import logger
 
 from esuls.request_cli import (
     AsyncRequest,
+    Client,
+    NetworkError,
+    Retry,
     _httpx,
     _sites,
     close_domain_client,
@@ -221,3 +225,54 @@ async def test_a_body_that_breaks_http2_is_a_failure_of_the_network(method, sent
     async with sites(tls=True, kind=Short) as (server, [url]), AsyncRequest(verify_ssl=False) as client:
         assert await client.request(url, method, exception_sleep=0.001) is None
         assert len(server.requests) == sent
+
+
+# ─── headers that HTTP/2 does not allow ───────────────────────────────────
+
+
+@pytest.mark.parametrize("wrong", [{"TE": "gzip"}, {"": "1"}, {"X-A": "a\nb"}, {"X A": "1"}],
+                         ids=["te", "empty name", "line break", "space in a name"])
+@pytest.mark.parametrize("who", ["make_request", "Client", "AsyncRequest"])
+async def test_a_call_with_a_wrong_header_fails_alone(who, wrong):
+    """The first call of all is a wrong one, and the others go with it on the connection that it opens."""
+    async with (sites(tls=True, kind=Http2Server) as (server, [url]), AsyncRequest(verify_ssl=False) as several,
+                Client(verify_ssl=False, retry=Retry(attempts=1), total_timeout=10) as client):
+        ask = {"make_request": partial(make_request, verify_ssl=False, max_attempt=1, total_timeout=10),
+               "Client": client.get, "AsyncRequest": partial(several.request, max_attempt=1, total_timeout=10)}[who]
+        for _ in range(2):
+            wrongs, good = [], []
+            for i in range(20):
+                wrongs.append(asyncio.ensure_future(ask(url, headers={"X-New": "one", **wrong})))
+                good.append(asyncio.ensure_future(ask(url, headers={"X-New": str(i)})))
+            assert all(await asyncio.gather(*good))
+            assert {type(e) for e in await asyncio.gather(*wrongs, return_exceptions=True)} == {
+                NetworkError if who == "Client" else type(None)}
+        assert sorted(request.headers["x-new"] for request in server.requests) == sorted([*map(str, range(20))] * 2)
+        assert server.accepted == 1
+
+
+async def test_a_site_of_http1_is_sent_the_header_that_http2_refuses():
+    async with sites(tls=True) as (server, [url]), Client(verify_ssl=False) as client:
+        assert await client.get(url, headers={"TE": "gzip"})
+        assert server.requests[0].headers["te"] == "gzip"
+
+
+@pytest.mark.parametrize("options, says", [
+    ({"headers": {"": "1"}}, "Illegal header name b''"),
+    ({"headers": {"X A": "1"}}, "Illegal header name b'X A'"),
+    ({"headers": {"X-A": "a\r\nb"}}, r"Illegal header value b'a\r\nb'"),
+    ({"cookies": {"a": "b\nc"}}, r"Illegal header value b'a=b\nc'"),
+])
+@pytest.mark.parametrize("site", [{}, {"kind": Http2Server}], ids=["http1", "http2"])
+async def test_a_wrong_header_is_the_same_error_with_http1_and_http2(site, options, says):
+    async with sites(tls=True, **site) as (server, [url]), Client(verify_ssl=False, retry=Retry(attempts=1)) as client:
+        with pytest.raises(NetworkError) as raised:
+            await client.get(url, **options)
+        assert says in str(raised.value) and not server.requests
+
+
+async def test_the_spaces_around_a_header_are_no_error_with_http2():
+    """h2 takes them off: a token read from a file has a line break at its end."""
+    async with sites(tls=True, kind=Http2Server) as (server, [url]), Client(verify_ssl=False) as client:
+        assert await client.get(url, headers={" X-A ": " token\n"})
+        assert server.requests[0].headers["x-a"] == "token"

@@ -12,11 +12,13 @@ import copy
 import io
 import json
 import math
+import re
 import ssl
 import time
 from h2.connection import H2Connection
 from h2.exceptions import ProtocolError
 from loguru import logger
+import httpcore2
 import httpx2
 
 from ._response import (
@@ -62,6 +64,10 @@ _USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
     " (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
 )
+
+# What a site of HTTP/2 can close the connection for (RFC 9113, 8.2.1). A name with a ":" before is for h2 to refuse.
+_HTTP2_NAME = re.compile(rb":?[!-9;-~]+")
+_NOT_IN_A_VALUE = re.compile(rb"[\0\r\n]")
 
 
 @lru_cache(maxsize=1)
@@ -230,8 +236,6 @@ async def _stream_by_site(
                     request = client.build_request(method, url, timeout=timeout, **kwargs)
                 if apart is not None and not redirects:
                     trace = _at_a_distance(client, trace, owner.turns, _site(url), apart)
-                if pooled.shared:
-                    _check_http2_headers(request)
                 request.extensions = {**request.extensions, "trace": trace}
                 # Not the credentials in the URL of a redirect: httpx2 does not send them.
                 response = await client.send(
@@ -257,18 +261,23 @@ async def _stream_by_site(
                 owner.leave(pooled, waiting)
 
 
-def _check_http2_headers(request: httpx2.Request) -> None:
-    """The error of h2 for the headers that it refuses, as `TE: gzip`, before the connection has them. There, those
-    that come before the wrong one would already be in its compression table and not in the site's: the next
-    requests, of other calls, would arrive with wrong headers, or be the end of the connection."""
-    headers = [(name.lower(), value) for name, value in request.headers.raw
-               if name.lower() not in (b"host", b"transfer-encoding")]  # that httpcore2 does not send
+def _check_http2_headers(request: httpcore2.Request) -> None:
+    """An error for the headers that HTTP/2 does not allow, before the connection has them: there one call harms the
+    others. Of those that h2 refuses, as `TE: gzip`, the ones before the wrong one would already be in its
+    compression table and not in the site's. The others it sends, and the site may close the connection."""
+    for name, value in request.headers:  # without the spaces around, that h2 takes off
+        if not _HTTP2_NAME.fullmatch(name.strip()):
+            raise httpcore2.LocalProtocolError(f"Illegal header name {name!r}")
+        if _NOT_IN_A_VALUE.search(value.strip()):
+            raise httpcore2.LocalProtocolError(f"Illegal header value {value!r}")
+    host = next((value for name, value in request.headers if name.lower() == b"host"), b"")
     try:
-        H2Connection().send_headers(1, [
-            (b":method", request.method.encode()), (b":authority", request.url.netloc),
-            (b":scheme", request.url.raw_scheme), (b":path", request.url.raw_path), *headers])
+        H2Connection().send_headers(1, [  # as httpcore2 does
+            (b":method", request.method), (b":authority", host),
+            (b":scheme", request.url.scheme), (b":path", request.url.target),
+            *((name, value) for name, value in request.headers if name.lower() != b"host")])
     except ProtocolError as e:
-        raise httpx2.LocalProtocolError(str(e), request=request) from e
+        raise httpcore2.LocalProtocolError(str(e)) from e
 
 
 async def _raise_bad_location(request: httpx2.Request, response: httpx2.Response) -> NoReturn:
@@ -332,12 +341,18 @@ def _watch(
     through a proxy, a connection whose TLS handshake fails keeps its place in the
     client for ever, one of 20. When half are lost the client is replaced, and the
     attempts that still wait for a connection go to the new one.
+
+    It also checks the headers, as only here it is known that the connection is of
+    HTTP/2. The request has a number that is not used yet: httpcore2 frees it, and
+    its place, without waiting for anything, so no other can have taken the same.
     """
     async def trace(event: str, info: Dict[str, Any]) -> None:
         if pooled.attempts.get(waiting) is False:
             pooled.attempts[waiting] = True
             waiting.reschedule(None)  # if it was about to go to another client, it does not
         owner.sees(pooled, event, info)
+        if event == "http2.send_request_headers.started":
+            _check_http2_headers(info["request"])
         if event == "proxy.start_tls.failed":
             pooled.lost += 1
             if pooled.lost >= _MAX_LOST_CONNECTIONS and owner.domain_clients.get(key) is pooled:

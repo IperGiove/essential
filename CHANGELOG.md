@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+What to look for in a program:
+[From 0.40](https://github.com/IperGiove/essential/blob/main/docs/requests.md#upgrading-from-040).
+
+- In `make_request` and `Client`, a call with a header that is refused before it is sent with HTTP/2, as `TE: gzip`,
+  could make the other calls on its connection fail. Now it fails alone, as in an `AsyncRequest` since 0.40.0.
+- With HTTP/2 a line break in the value of a header, or a space in its name, was sent, and the site could close the
+  connection for all the calls on it. Now it is refused before, as with HTTP/1.1, and only its call fails.
+- With HTTP/2 a header with an empty name raised `IndexError`. Now the call fails as with HTTP/1.1: `None`, or a
+  `NetworkError` in a `Client`.
+
 ## 0.40.0 — 2026-12-29
 
 What to look for in a program:
