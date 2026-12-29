@@ -461,7 +461,8 @@ async def _request_httpx(
             send,
             method=method,
             url=url,
-            # That of h2: of a connection closed as it began, if the call that began it was cancelled.
+            # That of h2, that httpcore2 lets through: of a connection closed as it began, if the call that
+            # began it was cancelled, and of a body that breaks HTTP/2.
             errors=(httpx2.HTTPError, OSError, ProtocolError, *_PERMANENT_ERRORS),
             is_permanent=lambda e: isinstance(e, _PERMANENT_ERRORS),
             retry=retry,

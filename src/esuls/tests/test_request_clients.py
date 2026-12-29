@@ -194,3 +194,30 @@ async def test_a_cancelled_call_does_not_stop_the_others_on_its_http2_connection
                 if not (await asyncio.wait([first]))[0].pop().cancelled():
                     break
         assert steps > 10
+
+
+@pytest.mark.parametrize("method, sent", [("GET", 3), ("POST", 1)])
+async def test_a_body_that_breaks_http2_is_a_failure_of_the_network(method, sent):
+    """It is shorter than the site said: httpcore2 lets the error of h2 through, once it has the headers."""
+    from h2.config import H2Configuration
+    from h2.connection import H2Connection
+    from h2.events import RequestReceived
+
+    class Short(Http2Server):
+        async def _handle(self, reader, writer):
+            http2 = H2Connection(H2Configuration(client_side=False))
+            http2.initiate_connection()
+            while data := await reader.read(65536):
+                for event in http2.receive_data(data):
+                    if isinstance(event, RequestReceived):
+                        self.requests.append(event)
+                        http2.send_headers(event.stream_id, [(":status", "200"), ("content-length", "100")])
+                        writer.write(http2.data_to_send())
+                        await asyncio.sleep(0.05)
+                        http2.send_data(event.stream_id, b"{}", end_stream=True)
+                writer.write(http2.data_to_send())
+            writer.close()
+
+    async with sites(tls=True, kind=Short) as (server, [url]), AsyncRequest(verify_ssl=False) as client:
+        assert await client.request(url, method, exception_sleep=0.001) is None
+        assert len(server.requests) == sent

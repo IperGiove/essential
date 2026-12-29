@@ -648,7 +648,7 @@ asyncio.run(main())
 
 | Before | Now | For the old behaviour |
 |---|---|---|
-| A call could raise `h2.exceptions.ProtocolError`, if another was cancelled as it began their HTTP/2 connection | It is repeated, as after any failure of the network | |
+| A call could raise an error of `h2` (`ProtocolError`, or one of its subclasses): if another was cancelled as it began their HTTP/2 connection, or if the site broke HTTP/2 while it sent the body | It is a failure of the network as any other: repeated, POST and PATCH only with `retry_post=True`, and if no attempt is left the call returns `None`, or raises `NetworkError` in a `Client` | |
 | An `AsyncRequest` had 20 connections in all | 20 for each site and 200 in all, or fewer if there are others: see [Limits](#limits). Many calls at once to many sites end sooner, and each site gets more of them at once: 20, where it had its part of 20 | `limit=20` in `run_parallel`: 20 calls at a time |
 | An `AsyncRequest` had up to 20 open files, and 10 when it was not used | Up to 200 for one alone, also when it is not used | The same `limit`; and close it, or use `async with`, when its calls are over |
 | Through a proxy of the environment, `HTTPS_PROXY`, an `AsyncRequest` had 20 connections to the proxy | Up to 200. One tunnel carries the calls to a site of HTTP/2, where there were up to 20: if the site closes it just as they go, that attempt of all of them fails | The same `limit` |

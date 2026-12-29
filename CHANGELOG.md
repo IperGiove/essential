@@ -5,10 +5,11 @@
 What to look for in a program:
 [From 0.39](https://github.com/IperGiove/essential/blob/main/docs/requests.md#upgrading-from-039).
 
-- A call cancelled as it began an HTTP/2 connection could make another to that site raise an error of `h2`: now it is
-  repeated, as after any failure of the network.
+- A call could raise an error of `h2`, and stop a whole `gather`: if another was cancelled as it began their HTTP/2
+  connection, or if the site broke HTTP/2 while it sent the body. Now it is a failure of the network as any other:
+  repeated, POST and PATCH only with `retry_post=True`.
 - An `AsyncRequest` is as fast as `make_request` with many sites: 1000 calls at once to 200 sites, that answer in
-  50-200 ms, take 1 to 2 s, and took 7 with http and 12 to 14 with https and HTTP/2. It has 20 connections for each
+  50-200 ms, take 1 to 3 s, and took 7 with http, 17 to 19 with https, 14 with HTTP/2. It has 20 connections for each
   site and 200 in all, where it had 20 in all; with other `AsyncRequest` open in the process, fewer:
   [Limits](https://github.com/IperGiove/essential/blob/main/docs/requests.md#limits).
 - One site that hangs no longer stops the other calls of its `AsyncRequest`: it takes 10 of them, or 200 with HTTP/2.
