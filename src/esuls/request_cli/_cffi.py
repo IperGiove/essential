@@ -3,9 +3,13 @@ from __future__ import annotations
 
 from typing import Union, Optional, Dict, Any
 from urllib.parse import unquote_to_bytes
+import copy
 import json
+import os
+import re
 from loguru import logger
 
+from .._proxy import environment_proxies
 from ._response import (
     _check_size,
     _DEFAULT_MAX_BODY_BYTES,
@@ -66,6 +70,28 @@ def _get_session_cffi(owner: _Owner, verify_ssl: bool) -> Any:
     return owner.cffi_sessions[verify_ssl]
 
 
+def _hide_proxies(text: str) -> str:
+    """An error of curl without the proxies of the environment. It quotes one that
+    it does not take, up to 256 bytes of text, and shows as the host what it takes
+    for it, that can be a part of the password."""
+    def as_shown(value: Union[str, bytes]) -> str:
+        return os.fsencode(value).decode(errors="backslashreplace")
+
+    for name, url in environment_proxies():
+        url = as_shown(url)
+        whole = f"'{url}'"
+        before, *quoted = text.split(whole[:100])
+        for rest in quoted:
+            before += f"'{name}=...'" + rest[len(os.path.commonprefix([rest, whole[100:]])):]
+        _, user, password = _split_proxy(url)
+        parts = {user, password, *re.split("[/?#@:]", f"{user}:{password}")}
+        parts |= {as_shown(unquote_to_bytes(part)) for part in parts}
+        shown = "|".join(re.escape(part[:100]) + r"\S*" * (len(part) > 100)
+                         for part in sorted(parts, key=len, reverse=True) if part)
+        text = re.sub(rf"(?<!\w)(?:{shown})(?!\w)", "...", before, flags=re.IGNORECASE) if shown else before
+    return text
+
+
 async def _request_cffi(
     owner: _Owner,
     url: str,
@@ -97,22 +123,36 @@ async def _request_cffi(
     # The cookies kept, by name, domain and path, as curl lists them.
     jar: Dict[tuple, CurlMorsel] = owner.cookies.setdefault(("cffi", verify_ssl), {}) if keep_cookies else {}
 
+    permanent = False  # the last error
+
     async def send() -> Response:
+        nonlocal permanent
+        permanent = False
         # At each attempt: the one before may have been closed in the meantime.
         session = _get_session_cffi(owner, verify_ssl)
         sent = dict(jar)
         given = Cookies()
         given.update_cookies_from_curl(list(sent.values()))
         given.update(cookies)
-        cffi_resp = await session.request(
-            method=method,
-            url=_with_params(url, params),
-            headers=headers,
-            cookies=given,
-            json=json_data,
-            data=data,
-            timeout=timeout_request,
-        )
+        failure = None
+        try:
+            cffi_resp = await session.request(
+                method=method,
+                url=_with_params(url, params),
+                headers=headers,
+                cookies=given,
+                json=json_data,
+                data=data,
+                timeout=timeout_request,
+            )
+        except CurlError as e:
+            permanent = is_permanent(e)
+            if (text := _hide_proxies(str(e))) == str(e):
+                raise
+            failure = copy.copy(e)
+            failure.args = (text, *e.args[1:])
+        if failure is not None:  # raised here, or it would have the other as its `__context__`
+            raise failure
         if not cffi_resp.status_code:
             raise exceptions.SessionClosed("Session closed during the request.")
         left = {}
@@ -144,7 +184,7 @@ async def _request_cffi(
         method=method,
         url=url,
         errors=(CurlError, OSError),
-        is_permanent=is_permanent,
+        is_permanent=lambda _: permanent,
         retry=retry,
         total_timeout=total_timeout,
         rate_limit=rate_limit,

@@ -20,6 +20,7 @@ from loguru import logger
 import httpcore2
 import httpx2
 
+from .._proxy import check_environment_proxies, proxy_error
 from ._response import (
     _DEFAULT_MAX_BODY_BYTES,
     _SUCCESS_STATUS_RANGE,
@@ -134,21 +135,18 @@ def _httpx_proxy(proxy: Union[str, httpx2.URL, httpx2.Proxy, None]) -> Union[htt
     if not isinstance(proxy, str):
         return proxy
     server, user, password = _split_proxy(proxy)
-    error: Callable[[str], Exception]
     try:
         made = httpx2.Proxy(server, auth=(unquote(user), unquote(password)) if user or password else None)
         f"{user}{password}".encode()  # as in `_check_proxy`
         return made
-    except httpx2.InvalidURL:
-        error = httpx2.InvalidURL
-    except UnicodeEncodeError:
-        error = partial(UnicodeEncodeError, "utf-8", "?", 0, 1)
-    except ValueError:
-        error = ValueError
-    raise error("proxy must be a URL as http://host:port or http://user:password@host:port")
+    except (httpx2.InvalidURL, ValueError) as e:
+        error = proxy_error(e, "proxy")
+    raise error
 
 
 def _new_client(proxy: Optional[str], http2: bool, verify_ssl: bool) -> httpx2.AsyncClient:
+    if proxy is None:
+        check_environment_proxies()
     client = httpx2.AsyncClient(
         verify=(_create_secure_ssl_context() if verify_ssl
                 else _create_insecure_ssl_context()),

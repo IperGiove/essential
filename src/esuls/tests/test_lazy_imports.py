@@ -239,3 +239,12 @@ def test_public_api_is_advertised_in_dir():
     listing = dir(esuls)
     for name in ("AsyncDB", "make_request", "read_pdf_metadata", "download_icon"):
         assert name in listing
+
+
+def test_the_probe_does_not_load_the_clients():
+    proc = _run("""
+        import sys
+        import esuls.probe
+        assert not {"esuls.request_cli", "h2", "loguru"} & set(sys.modules)
+        """)
+    assert proc.returncode == 0, proc.stderr

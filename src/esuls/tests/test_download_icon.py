@@ -46,9 +46,9 @@ def serving(body: bytes, *, declare=True, times=1):
         srv.server_close()
 
 
-def png() -> bytes:
+def png(format="PNG") -> bytes:
     buf = io.BytesIO()
-    Image.new("RGB", (16, 16), "red").save(buf, "PNG")
+    Image.new("RGB", (16, 16), "red").save(buf, format)
     return buf.getvalue()
 
 
@@ -65,3 +65,36 @@ async def test_stops_reading_a_body_over_the_limit(declare):
         assert done.wait(10)
     assert sent[0] < 30 * MB                    # the socket buffers hold some
     assert len(requests) == 1
+
+
+@pytest.mark.parametrize("path, filename, name", [
+    ("/..%2F..%2Fetc%2Fcron.d%2Fjob.png", None, "job.png"),
+    ("/a.png", "../../etc/cron.d/job.png", "job.png"),
+    ("/a.png", "/abs/", "abs.png"),
+    ("/..%5C..%5Cjob.png", None, "job.png"),
+    ("/a%00b%0A%7F%C2%85.png", None, "ab.png"),
+    ("/a.png", "a\udce9.png", "a.png"),
+    ("/My%20logo%20%C3%A0.v2.png", None, "My logo \u00e0.v2.png"),
+    ("/", None, "icon.png"),
+])
+async def test_the_name_is_one_file_name(path, filename, name):
+    with serving(png()) as (url, *_):
+        assert (await download_icon(url + path, filename))["name"] == name
+
+
+@pytest.mark.parametrize("filename, name", [
+    ("a.bmp", "a.bmp"), ("a", "a"), ("..", "icon"), (".", "icon"), ("/", "icon"), ("\0", "icon"),
+])
+async def test_the_name_of_a_type_without_an_extension_of_ours(filename, name):
+    with serving(png("BMP")) as (url, *_):
+        assert (await download_icon(url + "/x", filename))["name"] == name
+
+
+@pytest.mark.parametrize("format, extension", [("PNG", ".png"), ("BMP", ".bmp")])
+@pytest.mark.parametrize("letter", ["a", "\u00e0", "\u6f22", "\U0001f600"])
+async def test_a_long_name_can_be_saved(tmp_path, format, extension, letter):
+    with serving(png(format)) as (url, *_):
+        name = (await download_icon(url + "/x", letter * 300 + extension))["name"]
+    (tmp_path / name).write_bytes(b"")
+    assert name.strip(letter) == extension
+    assert 255 - 4 < len(name.encode()) <= 255

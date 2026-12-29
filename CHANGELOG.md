@@ -12,6 +12,12 @@ What to look for in a program:
   all the calls on it. Now it is refused before, as with HTTP/1.1, and only its call fails.
 - With HTTP/2 a header with an empty name raised `IndexError`. Now the call fails as with HTTP/1.1: `None`, or a
   `NetworkError` in a `Client`.
+- The password of a proxy of the environment, as `HTTP_PROXY`, was in the errors, in the log and in the reports of the
+  probe if the URL was wrong. Now they do not show it, and those of httpx2 name the variable.
+- With a SOCKS proxy, the debug log of httpcore2 had its user and password. They are left out.
+- `download_icon`: the `name` it returns could have a path, as `../../a.png`, from a `%2F` in the URL or from
+  `filename`, and who saves with it would write out of the folder. Now it is always one file name, of 255 bytes at
+  most. `a.bmp` keeps its extension, that was lost.
 
 ## 0.40.0 — 2026-12-29
 

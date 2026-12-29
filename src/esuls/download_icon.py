@@ -2,6 +2,9 @@ from urllib.parse import urlparse, unquote
 from typing import TypedDict, Optional, Dict
 import asyncio
 import io
+import os
+import re
+import unicodedata
 import magic
 from PIL import Image
 from .request_cli import make_request
@@ -53,10 +56,13 @@ async def download_icon(url: str, filename: Optional[str] = None) -> Optional[Ic
     
     Args:
         url: Target image URL
-        filename: Optional custom filename
+        filename: Optional custom filename. Not a path: of "icons/a.png" the name is "a.png"
         
     Returns:
-        IconData object or None if download/validation fails
+        IconData object or None if download/validation fails. Its `name` is always
+        one file name, that can be saved in a folder: no path, no control
+        characters, 255 bytes at most, "icon" and the extension if nothing is left. The extension is
+        that of the image, or the one of the filename for a type not in MIME_TO_EXT
     """
     if not url:
         return None
@@ -85,16 +91,11 @@ async def download_icon(url: str, filename: Optional[str] = None) -> Optional[Ic
     if not verify_image(file_buffer, mime_type):
         return None
         
-    # Generate filename with correct extension
-    base_name = filename.rsplit('.', 1)[0]
-    extension = MIME_TO_EXT.get(mime_type, '')
-    final_filename = f"{base_name}{extension}"
-    
     return {
         "data": file_buffer,
         "size": len(file_buffer),
         "mimetype": mime_type,
-        "name": final_filename,
+        "name": _file_name(filename, mime_type),
     }
 
 def _extract_filename(url: str) -> str:
@@ -105,6 +106,22 @@ def _extract_filename(url: str) -> str:
     path_components = parsed_url.path.split('/')
     filename = next((comp for comp in reversed(path_components) if comp), "")
     return unquote(filename)
+
+def _file_name(filename: str, mime_type: str) -> str:
+    """One file name, of 255 bytes at most, with the extension of the image."""
+    last = next((part for part in reversed(re.split(r"[/\\]", filename)) if part), "")
+    # Cc are the control characters; Cs the surrogates, that no file system can encode.
+    name = "".join(char for char in last if unicodedata.category(char) not in ("Cc", "Cs"))
+    if mime_type in MIME_TO_EXT:
+        base_name, extension = name.rsplit('.', 1)[0], MIME_TO_EXT[mime_type]
+    else:
+        base_name, extension = os.path.splitext(name)
+    base_name = base_name if base_name.strip(".") else "icon"
+    return _first_bytes(_first_bytes(base_name, 255 - len(extension.encode())) + extension, 255)
+
+def _first_bytes(text: str, most: int) -> str:
+    """The characters that are whole in the first `most` bytes."""
+    return text.encode()[:max(most, 0)].decode(errors="ignore")
 
 def _detect_mime_type(data: bytes) -> Optional[str]:
     """Detect MIME type from file content via the module-level singleton."""
