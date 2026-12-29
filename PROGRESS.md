@@ -3,17 +3,21 @@
 Open items only, at most 60 lines. Rewrite, never prepend; a closed item is deleted (git log keeps it).
 
 ## In progress
-- An `AsyncRequest` fast on many sites, for 0.40.0, on branch `client-per-site`: one client for each connection
-  (`_sites.py`), 20 for each site and 200 in the process. It waits for its review. `many-sites`, that counted the
-  connections from outside, was rejected three times and is only a store: `.audit/httpx2.md`.
-- h2's errors as failures of the network, for 0.39.1, on branch `h2-error`: approved, CI green; the owner's ok to publish.
 - Then, in a version of its own (tests in branch `speed-request`, a store): a GET sent again if its connection had just
   been closed (with `rate_limit` at its distance: below httpx2, in the transport); queues longer than `timeout_request`.
 - Audit of `request_cli/`, `download_icon.py` and the HTTP part of `probe/`: bugs, speed (measured), Python quality
   (ruff and mypy, that CI runs on the database layer only). Candidates listed in `.audit/candidates-*.md` of the main
   checkout, none reproduced yet for icon and probe; the discovery on `request_cli/` is still to do.
 
+## Waiting
+- 0.40.0, branch `client-per-site`: a fast `AsyncRequest` on many sites (`_sites.py`), approved, full suite green; the
+  owner's ok to push and publish. 0.39.1, branch `h2-error` (in it too): approved, CI green; the same ok.
+
 ## Next steps
+- `AsyncRequest` (`_sites.py`), known and rare: a site that sends GOAWAY every few requests sees more than 20 (31); one
+  closed during a call that is repeated counts 20 of the 200 until it is closed again; an idle one keeps its connections.
+- `make_request`: a header that h2 refuses (`X-New: one` with `TE: gzip`) makes the next call to that domain fail;
+  `_check_http2_headers` does it for `AsyncRequest`. An empty header name raises an `IndexError` in both.
 - Audit, `request_cli/`: redirects to a URL that cannot be requested are not treated alike in every client;
   `make_request` 3% and `AsyncRequest` 9% slower per call than before the owner; socks5 proxies with httpx (no `socksio`
   in the extras, a socket left open, httpcore's debug log shows the password); a proxy of the environment that is
