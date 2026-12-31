@@ -3,8 +3,7 @@
 Open items only, at most 60 lines. Rewrite, never prepend; a closed item is deleted (git log keeps it).
 
 ## In progress
-- Then, in a version of its own (tests in branch `speed-request`, a store): a GET sent again if its connection had just
-  been closed (with `rate_limit` at its distance: below httpx2, in the transport); queues longer than `timeout_request`.
+- Fewer calls lost under load (branch `lost-calls`): approved, to merge on 0.40.1; it goes out as 0.41.0.
 - Audit of `request_cli/`, `download_icon.py` and the HTTP part of `probe/`: bugs, speed (measured), Python quality
   (ruff and mypy, that CI runs on the database layer only). Candidates listed in `.audit/candidates-*.md` of the main
   checkout, none reproduced yet for icon and probe; the discovery on `request_cli/` is still to do.
